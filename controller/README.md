@@ -15,7 +15,6 @@ sudo apt install -y docker.io docker-compose-v2
 sudo systemctl enable --now docker
 sudo usermod -aG docker $USER && newgrp docker
 docker run --rm hello-world        # must succeed before retrying the controller
-Open http://localhost:8000/docs to try the requests in the browser.
  ```
 
 ```bash
