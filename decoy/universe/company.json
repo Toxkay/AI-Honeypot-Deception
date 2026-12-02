@@ -1,0 +1,180 @@
+{
+  "schema_version": 2,
+  "origin": "hand-authored-placeholder",
+  "seed": 20261203,
+  "generated_at": "2026-12-03",
+  "growth_policy": "additive-only",
+
+  "identity": {
+    "legal_name": "Vessara Logistics S.A.E.",
+    "short_name": "Vessara",
+    "sector": "freight forwarding and customs brokerage",
+    "domain": "vessara.com",
+    "internal_domain": "corp.vessara.com",
+    "founded": "2016-03-14",
+    "headquarters": "Alexandria, EG",
+    "tagline": "Alexandria to the Mediterranean, cleared and delivered.",
+    "tax_id": "EG-317-442-905",
+    "customs_broker_licence": "EG-CB-2017-0884"
+  },
+
+  "sites": [
+    { "code": "alex", "city": "Alexandria", "country": "EG", "role": "hq", "opened": "2016-03-14" },
+    { "code": "cai",  "city": "Cairo",      "country": "EG", "role": "office", "opened": "2018-09-01" },
+    { "code": "psd",  "city": "Port Said",  "country": "EG", "role": "port_desk", "opened": "2020-06-01" }
+  ],
+
+  "patterns": {
+    "username": "{first_initial}{last}",
+    "username_normalisation": "lowercase ASCII, no diacritics, no spaces",
+    "username_collision_rule": "append middle initial, then a numeric suffix from 2",
+    "email": "{first}.{last}@{domain}",
+    "hostname": "{site}-{role}{nn}",
+    "fqdn": "{hostname}.{internal_domain}",
+    "project_code": "VSP-{YYYY}-{NN}",
+    "customer_code": "CUS-{NNNN}",
+    "order_ref": "VSL{YY}{MM}-{NNNN}",
+    "invoice_no": "INV-{YYYY}-{NNNN}",
+    "aws_key": "AKIA[0-9A-Z]{16}",
+    "internal_api_key": "vsk_live_[0-9a-z]{24}"
+  },
+
+  "generation": {
+    "build_time_source": "constructive-only",
+    "build_time_llm": false,
+    "anchors": "the customers array holds curated anchor accounts; the builder extends from them",
+    "population_record": "manifest.json -> World State",
+    "customer_name": {
+      "form": "{root} {sector}",
+      "roots": [
+        "Solvane", "Mirath", "Tellora", "Vantari", "Brinova", "Delvara",
+        "Galvenna", "Halvora", "Istmara", "Kelvara", "Marvane", "Nordanne",
+        "Palvenor", "Quelmara", "Rethani", "Solvenn", "Ulmara", "Vandrelle",
+        "Westara", "Zephara", "Amroth", "Belvane", "Corvane", "Demara",
+        "Elvaris", "Gildora", "Hestara", "Iovane", "Jorvel", "Lumeq"
+      ],
+      "sectors": [
+        "Textiles", "Foods", "Chemicals", "Ceramics", "Pharma", "Agro",
+        "Paper", "Electronics", "Marine", "Furniture", "Steel", "Plastics",
+        "Glass", "Home Goods", "Dates"
+      ],
+      "constraints": [
+        "coined compounds only, no dictionary word as the whole name",
+        "no exact place name and no surname as the whole name",
+        "ASCII only",
+        "must not collide with an anchor name or an already generated name"
+      ],
+      "domain": "{slug(root)}.com",
+      "safety_check": "bulk DNS/WHOIS on every generated domain; regenerate on resolve"
+    },
+    "contact_name": "locale-matched to the customer country",
+    "phone_pattern": "country code + area code + a 555-style block, documented as fictional",
+    "primary_keys": "assigned explicitly by the seeder, never by autoincrement"
+  },
+
+  "departments": [
+    { "code": "ops",  "name": "Operations" },
+    { "code": "fin",  "name": "Finance" },
+    { "code": "it",   "name": "IT" },
+    { "code": "sal",  "name": "Accounts and Sales" },
+    { "code": "exec", "name": "Management" }
+  ],
+
+  "staff": [
+    { "id": "s01", "first": "Mariam",  "last": "Fahmy",   "username": "mfahmy",   "email": "mariam.fahmy@vessara.com",   "role": "Systems Administrator",  "dept": "it",   "site": "alex", "started": "2019-02-04", "shell_access": true,  "reports_to": "s12" },
+    { "id": "s02", "first": "Youssef", "last": "Adel",    "username": "yadel",    "email": "youssef.adel@vessara.com",   "role": "DevOps Engineer",        "dept": "it",   "site": "alex", "started": "2021-08-16", "shell_access": true,  "reports_to": "s01" },
+    { "id": "s03", "first": "Hana",    "last": "Sherif",  "username": "hsherif",  "email": "hana.sherif@vessara.com",    "role": "Operations Manager",     "dept": "ops",  "site": "alex", "started": "2017-05-02", "shell_access": true,  "reports_to": "s12" },
+    { "id": "s04", "first": "Karim",   "last": "Nabil",   "username": "knabil",   "email": "karim.nabil@vessara.com",    "role": "Operations Coordinator", "dept": "ops",  "site": "alex", "started": "2022-01-10", "shell_access": true,  "reports_to": "s03" },
+    { "id": "s05", "first": "Salma",   "last": "Ezzat",   "username": "sezzat",   "email": "salma.ezzat@vessara.com",    "role": "Finance Manager",        "dept": "fin",  "site": "cai",  "started": "2018-09-03", "shell_access": false, "reports_to": "s12" },
+    { "id": "s06", "first": "Omar",    "last": "Gaber",   "username": "ogaber",   "email": "omar.gaber@vessara.com",     "role": "Accountant",             "dept": "fin",  "site": "cai",  "started": "2023-03-01", "shell_access": false, "reports_to": "s05" },
+    { "id": "s07", "first": "Nourhan", "last": "Sabry",   "username": "nsabry",   "email": "nourhan.sabry@vessara.com",  "role": "Account Manager",        "dept": "sal",  "site": "cai",  "started": "2020-10-12", "shell_access": false, "reports_to": "s08" },
+    { "id": "s08", "first": "Tarek",   "last": "Mansour", "username": "tmansour", "email": "tarek.mansour@vessara.com",  "role": "Sales Lead",             "dept": "sal",  "site": "cai",  "started": "2018-11-05", "shell_access": false, "reports_to": "s12" },
+    { "id": "s09", "first": "Dina",    "last": "Rashad",  "username": "drashad",  "email": "dina.rashad@vessara.com",    "role": "Customer Support",       "dept": "sal",  "site": "psd",  "started": "2021-04-19", "shell_access": false, "reports_to": "s07" },
+    { "id": "s10", "first": "Ahmed",   "last": "Lotfy",   "username": "alotfy",   "email": "ahmed.lotfy@vessara.com",    "role": "Warehouse Supervisor",   "dept": "ops",  "site": "alex", "started": "2019-07-08", "shell_access": true,  "reports_to": "s03" },
+    { "id": "s11", "first": "Ingy",    "last": "Hamdy",   "username": "ihamdy",   "email": "ingy.hamdy@vessara.com",     "role": "Compliance Officer",     "dept": "fin",  "site": "cai",  "started": "2022-09-12", "shell_access": false, "reports_to": "s05" },
+    { "id": "s12", "first": "Mostafa", "last": "Kamel",   "username": "mkamel",   "email": "mostafa.kamel@vessara.com",  "role": "Managing Director",      "dept": "exec", "site": "alex", "started": "2016-03-14", "shell_access": false, "reports_to": null }
+  ],
+
+  "service_accounts": [
+    { "username": "deploy", "kind": "shell",  "purpose": "portal deployment and nightly backup upload", "shell_access": true,  "privileged": false, "created": "2021-11-15", "note": "SSH user for the per-visitor credential issued at /.env" },
+    { "username": "admin",  "kind": "portal", "purpose": "shared portal administrator login",           "shell_access": false, "privileged": false, "created": "2023-02-06", "note": "fixed bait pair; the password is owned by the registry, never stored here" }
+  ],
+
+  "projects": [
+    { "code": "VSP-2023-01", "name": "Operations Portal v2",         "lead": "s02", "dept": "it",  "started": "2023-02-06", "status": "live" },
+    { "code": "VSP-2024-02", "name": "Customs e-filing integration", "lead": "s03", "dept": "ops", "started": "2024-05-20", "status": "live" },
+    { "code": "VSP-2025-01", "name": "Cold chain pilot",             "lead": "s10", "dept": "ops", "started": "2025-03-10", "status": "pilot" },
+    { "code": "VSP-2026-01", "name": "Carrier API consolidation",    "lead": "s02", "dept": "it",  "started": "2026-01-19", "status": "in_progress" }
+  ],
+
+  "customers": [
+    { "code": "CUS-0001", "name": "Nileweave Textiles",   "city": "Alexandria", "country": "EG", "contact": "Rania Sobhy",    "email": "rania.sobhy@nileweave.com",   "phone": "+20 3 5550 101",  "tier": "gold",   "since": "2017-04-03" },
+    { "code": "CUS-0002", "name": "Fayra Foods",          "city": "Cairo",      "country": "EG", "contact": "Hisham Badr",    "email": "hisham.badr@fayra.com",       "phone": "+20 2 5550 102",  "tier": "gold",   "since": "2018-02-19" },
+    { "code": "CUS-0003", "name": "Petrawell Chemicals",  "city": "Suez",       "country": "EG", "contact": "Mai Abdelaziz",  "email": "mai.aziz@petrawell.com",      "phone": "+20 62 555 103",  "tier": "silver", "since": "2019-06-11" },
+    { "code": "CUS-0004", "name": "Marmed Ceramics",      "city": "Damietta",   "country": "EG", "contact": "Sherif Dowidar", "email": "sherif.d@marmed.com",         "phone": "+20 57 555 104",  "tier": "silver", "since": "2019-11-25" },
+    { "code": "CUS-0005", "name": "Levantia Pharma",      "city": "Beirut",     "country": "LB", "contact": "Elie Khoury",    "email": "elie.khoury@levantia.com",    "phone": "+961 1 555 105",  "tier": "gold",   "since": "2020-08-07" },
+    { "code": "CUS-0006", "name": "Tessara Home Goods",   "city": "Izmir",      "country": "TR", "contact": "Deniz Yilmaz",   "email": "deniz.yilmaz@tessara.com",    "phone": "+90 232 555 106", "tier": "silver", "since": "2021-03-16" },
+    { "code": "CUS-0007", "name": "Adriaport Marine",     "city": "Trieste",    "country": "IT", "contact": "Giulia Ferri",   "email": "giulia.ferri@adriaport.com",  "phone": "+39 040 555 107", "tier": "bronze", "since": "2021-09-02" },
+    { "code": "CUS-0008", "name": "Cedarside Furniture",  "city": "Limassol",   "country": "CY", "contact": "Andreas Petrou", "email": "a.petrou@cedarside.com",      "phone": "+357 25 555 108", "tier": "bronze", "since": "2022-02-14" },
+    { "code": "CUS-0009", "name": "Orasynth Electronics", "city": "Cairo",      "country": "EG", "contact": "Yara Helmy",     "email": "yara.helmy@orasynth.com",     "phone": "+20 2 5550 109",  "tier": "gold",   "since": "2022-10-30" },
+    { "code": "CUS-0010", "name": "Bahriya Dates",        "city": "Tunis",      "country": "TN", "contact": "Slim Ben Amor",  "email": "slim.benamor@bahriya.com",    "phone": "+216 71 555 110", "tier": "bronze", "since": "2023-05-22" },
+    { "code": "CUS-0011", "name": "Verdemar Agro",        "city": "Valencia",   "country": "ES", "contact": "Nuria Bosch",    "email": "nuria.bosch@verdemar.com",    "phone": "+34 96 555 0111", "tier": "silver", "since": "2024-01-08" },
+    { "code": "CUS-0012", "name": "Karnex Paper",         "city": "Qena",       "country": "EG", "contact": "Amr Zeidan",     "email": "amr.zeidan@karnex.com",       "phone": "+20 96 555 112",  "tier": "bronze", "since": "2025-07-15" }
+  ],
+
+  "services": [
+    { "label": "portal_admin_api", "purpose": "internal portal automation",   "key_format": "internal_api_key", "owner": "s02", "introduced": "2023-02-06" },
+    { "label": "carrier_tracking", "purpose": "Sealink Tracking partner API", "key_format": "internal_api_key", "owner": "s04", "introduced": "2024-05-20" },
+    { "label": "customs_efile",    "purpose": "EG-Trade customs gateway",     "key_format": "internal_api_key", "owner": "s03", "introduced": "2024-05-20" },
+    { "label": "s3_backups",       "purpose": "nightly backup upload",        "key_format": "aws_key",          "owner": "s02", "introduced": "2021-11-15" },
+    { "label": "sms_notify",       "purpose": "Telnotify delivery alerts",    "key_format": "internal_api_key", "owner": "s07", "introduced": "2025-03-10" }
+  ],
+
+  "hosts": [
+    { "hostname": "alex-app01", "fqdn": "alex-app01.corp.vessara.com", "role": "operations portal and ops SSH", "site": "alex", "os": "Debian 12", "presence": "local",      "since": "2023-02-06" },
+    { "hostname": "alex-db01",  "fqdn": "alex-db01.corp.vessara.com",  "role": "ERP database",                  "site": "alex", "os": "Debian 12", "presence": "referenced", "since": "2019-02-04" },
+    { "hostname": "alex-bak01", "fqdn": "alex-bak01.corp.vessara.com", "role": "backup target",                 "site": "alex", "os": "Debian 12", "presence": "referenced", "since": "2021-11-15" },
+    { "hostname": "cai-file01", "fqdn": "cai-file01.corp.vessara.com", "role": "office file share",             "site": "cai",  "os": "Debian 11", "presence": "referenced", "since": "2018-09-03" },
+    { "hostname": "psd-ops01",  "fqdn": "psd-ops01.corp.vessara.com",  "role": "port desk workstation",         "site": "psd",  "os": "Debian 11", "presence": "referenced", "since": "2020-06-01" }
+  ],
+
+  "cloud": {
+    "provider": "aws",
+    "region": "eu-central-1",
+    "backup_bucket": "vessara-backups-alex",
+    "backup_prefix": "nightly/alex-app01/",
+    "adopted": "2021-11-15"
+  },
+
+  "timeline": [
+    { "date": "2016-03-14", "event": "Company founded in Alexandria" },
+    { "date": "2018-09-01", "event": "Cairo office opened" },
+    { "date": "2020-06-01", "event": "Port Said desk opened" },
+    { "date": "2021-11-15", "event": "Nightly backups moved to S3; deploy account created" },
+    { "date": "2023-02-06", "event": "Operations Portal v2 go-live on alex-app01; admin account created" },
+    { "date": "2024-05-20", "event": "Customs e-filing integration live" },
+    { "date": "2025-03-10", "event": "Cold chain pilot started" },
+    { "date": "2026-01-19", "event": "Carrier API consolidation kickoff" },
+    { "date": "2026-11-28", "event": "Quarterly access review completed" }
+  ],
+
+  "vocabulary": {
+    "ports": ["Alexandria", "Port Said", "Damietta", "Sokhna", "Piraeus", "Izmir", "Trieste", "Valencia", "Limassol", "Beirut"],
+    "order_status": ["booked", "in_transit", "at_customs", "cleared", "delivered", "delayed"],
+    "invoice_status": ["draft", "issued", "paid", "overdue"],
+    "currencies": ["EGP", "USD", "EUR"],
+    "customer_tiers": ["gold", "silver", "bronze"],
+    "audit_actions": ["login_success", "login_failed", "customer_search", "order_view", "invoice_export", "api_key_created", "api_key_revoked", "settings_update"],
+    "container_types": ["20GP", "40GP", "40HC", "20RF"]
+  },
+
+  "forbidden": {
+    "real_org_names": true,
+    "real_domains": true,
+    "real_carrier_names": true,
+    "real_government_systems": true,
+    "external_urls": true,
+    "engine_names_for_local_host": true,
+    "note": "Generated customer and partner names must pass the same checks as the anchors. Prose must not name the portal database engine, so an engine swap does not invalidate any artifact."
+  }
+}
