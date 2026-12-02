@@ -10,12 +10,19 @@ limit. Never use it for cage tests.
 ## Run
 
 ```bash
+sudo apt update
+sudo apt install -y docker.io docker-compose-v2
+sudo systemctl enable --now docker
+sudo usermod -aG docker $USER && newgrp docker
+docker run --rm hello-world        # must succeed before retrying the controller
+Open http://localhost:8000/docs to try the requests in the browser.
+ ```
+
+```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 BACKEND=docker uvicorn app.main:app --port 8000
 ```
-
-Open http://localhost:8000/docs to try the requests in the browser.
 
 ```bash
 curl -s -X POST localhost:8000/allocate -H 'content-type: application/json' \
