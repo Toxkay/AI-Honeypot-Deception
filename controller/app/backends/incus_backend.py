@@ -12,6 +12,7 @@ from ..models import (
     DestroyResponse,
     InjectRequest,
     InjectResponse,
+    ListContainersResponse,
     ReportResponse,
 )
 
@@ -27,4 +28,7 @@ class IncusBackend:
         raise NotImplementedError("IncusBackend is built in Phase 1")
 
     def destroy(self, container_id: str) -> DestroyResponse:
+        raise NotImplementedError("IncusBackend is built in Phase 1")
+
+    def list_containers(self) -> ListContainersResponse:
         raise NotImplementedError("IncusBackend is built in Phase 1")

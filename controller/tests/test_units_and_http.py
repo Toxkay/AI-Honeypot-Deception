@@ -138,10 +138,31 @@ def test_http_flow(http):
     assert http.get(f"/containers/{cid}/report").status_code == 404
 
 
+def test_http_list_containers(http):
+    empty = http.get("/containers")
+    assert empty.status_code == 200
+    assert empty.json() == {"containers": []}
+
+    c1 = http.post("/allocate", json={"identity_id": "pytest-list-1"}).json()
+    c2 = http.post("/allocate", json={"identity_id": "pytest-list-2"}).json()
+
+    r = http.get("/containers")
+    assert r.status_code == 200
+    by_id = {c["container_id"]: c for c in r.json()["containers"]}
+    assert set(by_id) == {c1["container_id"], c2["container_id"]}
+    assert by_id[c1["container_id"]]["identity_id"] == "pytest-list-1"
+    assert by_id[c1["container_id"]]["state"] == "running"
+    assert by_id[c1["container_id"]]["ip"] == c1["ip"]
+    assert by_id[c1["container_id"]]["created_at"]
+
+    assert http.delete(f"/containers/{c1['container_id']}").status_code == 200
+    after = http.get("/containers").json()["containers"]
+    assert [c["container_id"] for c in after] == [c2["container_id"]]
+
+
 def test_http_incus_backend_is_not_built_yet(monkeypatch):
     from app.backends.incus_backend import IncusBackend
 
-    r = TestClient(create_app(IncusBackend())).post(
-        "/allocate", json={"identity_id": "x"}
-    )
-    assert r.status_code == 501
+    client = TestClient(create_app(IncusBackend()))
+    assert client.post("/allocate", json={"identity_id": "x"}).status_code == 501
+    assert client.get("/containers").status_code == 501

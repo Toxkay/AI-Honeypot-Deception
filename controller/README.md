@@ -1,7 +1,7 @@
 # Controller (Backend contract, Docker stand-in)
 
-FastAPI service that implements the four requests of the Backend contract
-(`allocate`, `inject`, `report`, `destroy`). `BACKEND=docker` is the development
+FastAPI service that implements the Backend contract
+(`allocate`, `inject`, `report`, `destroy`, `list_containers`). `BACKEND=docker` is the development
 stand-in. `BACKEND=incus` is built in Phase 1 (it answers 501 for now).
 
 Docker version is NOT a real decoy: no init system, no sshd, no real isolation, no disk
@@ -27,6 +27,7 @@ curl -s -X POST localhost:8000/containers/decoy-3fa91c2e/inject -H 'content-type
      -d "{\"path\":\"/home/notes.txt\",\"content_b64\":\"$B64\",\"mode\":\"0600\",
           \"owner\":\"1001\",\"group\":\"1001\",\"mtime\":\"2026-10-12T09:14:00Z\"}"
 
+curl -s localhost:8000/containers
 curl -s localhost:8000/containers/decoy-3fa91c2e/report
 curl -s -X DELETE localhost:8000/containers/decoy-3fa91c2e
 ```

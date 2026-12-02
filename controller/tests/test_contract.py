@@ -195,6 +195,27 @@ def test_report_shape(backend):
         backend.destroy(cid)
 
 
+# ----------------------------------------------------------- list_containers
+def test_list_containers_returns_running_managed_decoys(backend):
+    id_a, id_b = ident(), ident()
+    a, b = backend.allocate(id_a), backend.allocate(id_b)
+    try:
+        listed = {c.container_id: c for c in backend.list_containers().containers}
+        assert a.container_id in listed and b.container_id in listed
+        assert listed[a.container_id].identity_id == id_a
+        assert listed[a.container_id].state == "running"
+        assert listed[a.container_id].ip
+        assert listed[a.container_id].created_at
+
+        backend.destroy(a.container_id)
+        after = {c.container_id for c in backend.list_containers().containers}
+        assert a.container_id not in after
+        assert b.container_id in after
+    finally:
+        backend.destroy(a.container_id)
+        backend.destroy(b.container_id)
+
+
 # ------------------------------------------------------------------- destroy
 def test_destroy_is_idempotent_and_ends_the_container(backend):
     cid = backend.allocate(ident()).container_id

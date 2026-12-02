@@ -51,3 +51,17 @@ def test_destroy_during_report_shows_destroying(fake):
     assert backend.report(cid).state == "destroying"
     with pytest.raises(BackendError):  # inject is refused while destroying
         backend.inject(cid, inject_req("/opt/a.txt"))
+
+
+def test_list_containers_excludes_stopped_unmanaged_and_destroying(fake):
+    backend, client = fake
+    running_cid = backend.allocate("pytest-run").container_id
+    stopped_cid = backend.allocate("pytest-stop").container_id
+    destroying_cid = backend.allocate("pytest-dest").container_id
+
+    client.containers.items[stopped_cid].status = "exited"
+    backend._destroying.add(destroying_cid)
+    client.containers.run("ubuntu:24.04", name="unmanaged-box", labels={})
+
+    listed = backend.list_containers().containers
+    assert [c.container_id for c in listed] == [running_cid]

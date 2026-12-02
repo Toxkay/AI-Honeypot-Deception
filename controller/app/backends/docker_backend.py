@@ -23,9 +23,11 @@ from ..errors import BackendError
 from ..events import emit
 from ..models import (
     AllocateResponse,
+    ContainerSummary,
     DestroyResponse,
     InjectRequest,
     InjectResponse,
+    ListContainersResponse,
     ReportResponse,
     Resources,
 )
@@ -307,6 +309,41 @@ class DockerBackend:
                 {"container_id": container_id, "diff_saved": diff_saved},
             )  # 4.
             return DestroyResponse(destroyed=True, diff_saved=diff_saved)
+
+    # --------------------------------------------------------- list_containers
+    def list_containers(self) -> ListContainersResponse:
+        """Return currently running managed decoy containers."""
+        try:
+            containers = self.client.containers.list(
+                all=False,
+                filters={"label": [f"{LABEL_MANAGED}=true"]},
+            )
+        except DockerException as e:
+            raise BackendError("list_failed", str(e))
+
+        items: list[ContainerSummary] = []
+        for c in containers:
+            if c.name in self._destroying:
+                continue
+            try:
+                ip = self._ip(c)
+            except NotFound:
+                continue
+            except DockerException as e:
+                raise BackendError("list_failed", str(e))
+            if c.status != "running" or c.name in self._destroying:
+                continue
+            created = _parse_docker_time(c.attrs["Created"])
+            items.append(
+                ContainerSummary(
+                    container_id=c.name,
+                    identity_id=c.labels.get(LABEL_IDENTITY, ""),
+                    ip=ip,
+                    state="running",
+                    created_at=created.isoformat(),
+                )
+            )
+        return ListContainersResponse(containers=items)
 
     # ----------------------------------------------------------------- helpers
     def _get(self, container_id: str, allow_destroying: bool = False):

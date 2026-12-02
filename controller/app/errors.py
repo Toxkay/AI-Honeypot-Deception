@@ -9,6 +9,7 @@ ERRORS = {
     "path_exists": (409, False),
     "inject_failed": (502, True),
     "destroy_failed": (500, True),
+    "list_failed": (502, True),
 }
 
 

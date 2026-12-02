@@ -14,6 +14,7 @@ from .models import (
     DestroyResponse,
     InjectRequest,
     InjectResponse,
+    ListContainersResponse,
     ReportResponse,
 )
 
@@ -58,6 +59,10 @@ def create_app(backend=None) -> FastAPI:
     @app.post("/containers/{container_id}/inject", response_model=InjectResponse)
     def inject(container_id: str, req: InjectRequest):
         return backend_().inject(container_id, req)
+
+    @app.get("/containers", response_model=ListContainersResponse)
+    def list_containers():
+        return backend_().list_containers()
 
     @app.get("/containers/{container_id}/report", response_model=ReportResponse)
     def report(container_id: str):

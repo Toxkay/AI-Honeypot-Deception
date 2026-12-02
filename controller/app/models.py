@@ -68,3 +68,15 @@ class ReportResponse(BaseModel):
 class DestroyResponse(BaseModel):
     destroyed: bool
     diff_saved: bool
+
+
+class ContainerSummary(BaseModel):
+    container_id: str
+    identity_id: str
+    ip: str
+    state: str
+    created_at: str
+
+
+class ListContainersResponse(BaseModel):
+    containers: list[ContainerSummary]

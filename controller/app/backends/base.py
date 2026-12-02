@@ -7,6 +7,7 @@ from ..models import (
     DestroyResponse,
     InjectRequest,
     InjectResponse,
+    ListContainersResponse,
     ReportResponse,
 )
 
@@ -19,3 +20,5 @@ class Backend(Protocol):
     def report(self, container_id: str) -> ReportResponse: ...
 
     def destroy(self, container_id: str) -> DestroyResponse: ...
+
+    def list_containers(self) -> ListContainersResponse: ...
