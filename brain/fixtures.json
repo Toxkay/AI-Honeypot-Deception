@@ -1,0 +1,59 @@
+{
+  "profile_update": {
+    "default": {
+      "schema_version": "0.1",
+      "actor_type": "human",
+      "goal": "credential_hunting",
+      "target_keywords": ["aws", ".ssh", "database"],
+      "skill_level": "medium",
+      "domain": "both",
+      "environment": "linux_server",
+      "confidence": 0.72,
+      "events_seen": 4
+    },
+    "recon": {
+      "schema_version": "0.1",
+      "actor_type": "bot",
+      "goal": "reconnaissance",
+      "target_keywords": ["whoami", "uname", "network"],
+      "skill_level": "low",
+      "domain": "network",
+      "environment": "linux_server",
+      "confidence": 0.65,
+      "events_seen": 5
+    }
+  },
+  "propose_action": {
+    "default": {
+      "schema_version": "0.1",
+      "action": "add_file",
+      "rationale": "Attacker is looking for cloud credentials and has not checked the home directory yet."
+    },
+    "honeytoken": {
+      "schema_version": "0.1",
+      "action": "plant_honeytoken",
+      "rationale": "Credential hunter, so plant a registered key in a path he has not seen."
+    }
+  },
+  "generate_artifact": {
+    "default": {
+      "filename": ".env.backup",
+      "content": "APP_ENV=production\nDB_HOST=10.0.4.12\nDB_USER=reporting_ro\nDB_PASSWORD=Qx7mRt29LpVz4N\n"
+    }
+  },
+  "reason_unlabelled": {
+    "default": {
+      "technique_id": "T1083",
+      "goal_hint": "reconnaissance",
+      "confidence": 0.55
+    }
+  },
+  "soc_summary": {
+    "default": {
+      "headline": "Credential hunter got in with a generated /.env credential.",
+      "goal": "credential_hunting",
+      "key_events": ["GET /.env", "SSH login with issued credential", "read ~/.aws/credentials"],
+      "severity": "high"
+    }
+  }
+}
