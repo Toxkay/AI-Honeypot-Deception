@@ -1,0 +1,21 @@
+"""The Backend interface. DockerBackend and IncusBackend both implement it."""
+
+from typing import Protocol
+
+from ..models import (
+    AllocateResponse,
+    DestroyResponse,
+    InjectRequest,
+    InjectResponse,
+    ReportResponse,
+)
+
+
+class Backend(Protocol):
+    def allocate(self, identity_id: str) -> AllocateResponse: ...
+
+    def inject(self, container_id: str, req: InjectRequest) -> InjectResponse: ...
+
+    def report(self, container_id: str) -> ReportResponse: ...
+
+    def destroy(self, container_id: str) -> DestroyResponse: ...

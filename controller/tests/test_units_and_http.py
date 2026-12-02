@@ -1,0 +1,147 @@
+"""Pure functions, request validation and the HTTP layer. No Docker needed."""
+
+import base64
+import io
+import tarfile
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from app.backends.docker_backend import DockerBackend, _parse_docker_time, build_tar
+from app.errors import BackendError
+from app.main import create_app
+from app.models import InjectRequest
+from app.paths import validate_path
+
+from .fakes import FakeClient
+
+
+# --------------------------------------------------------------------- paths
+@pytest.mark.parametrize(
+    "ok",
+    [
+        "/home/deploy/notes.txt",
+        "/opt/backups/db.sql",
+        "/var/www/index.html",
+        "/tmp/x",
+        "/srv/a/b/c",
+    ],
+)
+def test_valid_paths(ok):
+    assert validate_path(ok) == ok
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "x",
+        "/",
+        "/etc/x",
+        "/home",
+        "/home/",
+        "/home/../x",
+        "/home//x",
+        "/opt/a\x00b",
+        "/var/x",
+    ],
+)
+def test_invalid_paths(bad):
+    with pytest.raises(BackendError) as e:
+        validate_path(bad)
+    assert e.value.code == "path_invalid"
+
+
+# -------------------------------------------------------------------- models
+def test_inject_request_validation():
+    good = {"path": "/opt/a", "content_b64": base64.b64encode(b"x").decode()}
+    assert InjectRequest(**good).mode == "0644"
+    for bad in (
+        {"mode": "4755"},
+        {"mode": "0999"},
+        {"owner": "-x"},
+        {"owner": "Root"},
+        {"group": "a b"},
+        {"content_b64": "not base64!!"},
+    ):
+        with pytest.raises(ValidationError):
+            InjectRequest(**{**good, **bad})
+
+
+# ----------------------------------------------------------------- build_tar
+def test_build_tar_contents():
+    data = build_tar(
+        "/home/deploy/new/x.txt",
+        b"hi",
+        0o600,
+        1001,
+        1002,
+        1_700_000_000,
+        ["/home/deploy/new"],
+    )
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        members = {m.name: m for m in tar.getmembers()}
+    assert list(members) == ["home/deploy/new", "home/deploy/new/x.txt"]
+    d, f = members["home/deploy/new"], members["home/deploy/new/x.txt"]
+    assert d.isdir() and d.mode == 0o750 and (d.uid, d.gid) == (1001, 1002)
+    assert f.isfile() and f.mode == 0o600 and f.size == 2 and f.mtime == 1_700_000_000
+
+
+def test_parse_docker_time():
+    assert _parse_docker_time("2026-12-01T06:52:00.123456789Z").year == 2026
+    assert _parse_docker_time("2026-12-01T06:52:00Z").tzinfo is not None
+
+
+# ---------------------------------------------------------------------- HTTP
+@pytest.fixture
+def http(tmp_path):
+    backend = DockerBackend(
+        client=FakeClient(str(tmp_path)), evidence_dir=str(tmp_path / "ev")
+    )
+    return TestClient(create_app(backend))
+
+
+def body(text="hi", **kw):
+    return {
+        "path": "/opt/a.txt",
+        "content_b64": base64.b64encode(text.encode()).decode(),
+        **kw,
+    }
+
+
+def test_http_flow(http):
+    r = http.post("/allocate", json={"identity_id": "pytest-http"})
+    assert r.status_code == 200
+    cid = r.json()["container_id"]
+    assert (
+        http.post("/allocate", json={"identity_id": "pytest-http"}).json()["reused"]
+        is True
+    )
+
+    assert http.post(f"/containers/{cid}/inject", json=body()).json()["ok"] is True
+    dup = http.post(f"/containers/{cid}/inject", json=body("again"))
+    assert dup.status_code == 409
+    assert dup.json() == {
+        "error": {
+            "code": "path_exists",
+            "message": "/opt/a.txt already exists",
+            "retryable": False,
+        }
+    }
+    bad = http.post(f"/containers/{cid}/inject", json={**body(), "path": "/etc/passwd"})
+    assert bad.status_code == 422 and bad.json()["error"]["code"] == "path_invalid"
+
+    assert http.get(f"/containers/{cid}/report").json()["state"] == "running"
+    assert http.delete(f"/containers/{cid}").json()["destroyed"] is True
+    assert http.delete(f"/containers/{cid}").json()["destroyed"] is True
+    assert http.get(f"/containers/{cid}/report").status_code == 404
+
+
+def test_http_incus_backend_is_not_built_yet(monkeypatch):
+    from app.backends.incus_backend import IncusBackend
+
+    r = TestClient(create_app(IncusBackend())).post(
+        "/allocate", json={"identity_id": "x"}
+    )
+    assert r.status_code == 501
