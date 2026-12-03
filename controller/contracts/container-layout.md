@@ -130,4 +130,4 @@ key the proxies present. To discuss with A.
 
 | Version | Date | Change |
 | --- | --- | --- |
-| 0.1 | 2026-11-29 | First draft |
+| 0.1 | 2026-11-29 | First draft | 

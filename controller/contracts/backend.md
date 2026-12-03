@@ -205,4 +205,4 @@ Open question for D: does the seen-ledger need any event from the Backend? In th
 
 | Version | Date | Change |
 | --- | --- | --- |
-| 0.1 | 2026-11-30 | First draft |
+| 0.1 | 2026-11-30 | First draft | 
