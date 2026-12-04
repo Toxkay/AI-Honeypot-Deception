@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 
 from common.events import Door, Event, EventType
+from edge.events import build_sync_publisher_from_env
 from registry.models import (
     AuthCheckRequest,
     AuthCheckResponse,
@@ -33,6 +34,8 @@ def create_app(
 ) -> FastAPI:
     """Create the Registry FastAPI application."""
     state: dict[str, RegistryStore | None] = {"store": None}
+    publisher = None if on_event is not None else build_sync_publisher_from_env()
+    emit_event = on_event or (publisher.publish if publisher is not None else None)
 
     def get_store() -> RegistryStore:
         if state["store"] is None:
@@ -66,8 +69,8 @@ def create_app(
     @app.post("/credentials/issue", response_model=IssueCredentialResponse)
     def issue_credential(req: IssueCredentialRequest) -> IssueCredentialResponse:
         res = get_store().issue_credential(req)
-        if not res.reused and on_event is not None:
-            on_event(
+        if not res.reused and emit_event is not None:
+            emit_event(
                 Event(
                     identity_id=res.identity_id,
                     door=Door.WEB,
