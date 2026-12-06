@@ -15,7 +15,7 @@ isolation, and no disk limit (containers are created with `1g` memory limit,
 - `app/models.py` — Pydantic request/response schemas and input validation
 - `app/errors.py` — `BackendError` and contract error codes
 - `app/paths.py` — path normalization/allowlist validation and `decoy-<8 hex>` ID check
-- `app/events.py` — lifecycle event emitter (JSON lines in D's `schema_version: 1` envelope)
+- `app/events.py` — lifecycle events in D's envelope (`schema_version` `"1.0"`, `door` `internal`). Only `container_allocated` and `container_destroyed` are published, to the Redis stream `events` when `REDIS_URL` is set; other events are log-only until D adds their types
 - `app/backends/base.py` — `Backend` `Protocol` interface
 - `app/backends/docker_backend.py` — `DockerBackend` development stand-in
 - `app/backends/incus_backend.py` — `IncusBackend` Phase 1 stub
@@ -93,9 +93,10 @@ curl -s -X DELETE localhost:8000/containers/decoy-3fa91c2e
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `BACKEND` | `docker` | `docker` or `incus` |
-| `DECOY_IMAGE` | `ubuntu:24.04` | Image used for decoys |
+| `DECOY_IMAGE` | `debian:12` | Image used for decoys |
 | `DECOY_NETWORK` | unset (default bridge) | Docker network to attach decoys to (compose can pass an internal one) |
 | `EVIDENCE_DIR` | `/tmp/honey-evidence` | Where `destroy` saves the filesystem diff |
+| `REDIS_URL` | unset | Redis for the `events` stream (compose sets it). Unset: events are logged only |
 
 ## Error codes
 
@@ -111,6 +112,7 @@ All backend errors return `{"error": {"code", "message", "retryable"}}`:
 | `inject_failed` | `502` | `true` |
 | `destroy_failed` | `500` | `true` |
 | `list_failed` | `502` | `true` |
+| `backend_unavailable` | `503` | `true` |
 | `not_implemented` | `501` | `false` |
 
 ## Lifecycle events

@@ -97,7 +97,7 @@ class DockerBackend:
         self, client=None, image: str | None = None, evidence_dir: str | None = None
     ):
         self.client = client or docker.from_env()
-        self.image = image or os.getenv("DECOY_IMAGE", "ubuntu:24.04")
+        self.image = image or os.getenv("DECOY_IMAGE", "debian:12")
         self.evidence_dir = evidence_dir or os.getenv(
             "EVIDENCE_DIR", "/tmp/honey-evidence"
         )

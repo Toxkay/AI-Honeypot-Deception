@@ -61,7 +61,7 @@ def test_list_containers_excludes_stopped_unmanaged_and_destroying(fake):
 
     client.containers.items[stopped_cid].status = "exited"
     backend._destroying.add(destroying_cid)
-    client.containers.run("ubuntu:24.04", name="unmanaged-box", labels={})
+    client.containers.run("debian:12", name="unmanaged-box", labels={})
 
     listed = backend.list_containers().containers
     assert [c.container_id for c in listed] == [running_cid]

@@ -166,3 +166,33 @@ def test_http_incus_backend_is_not_built_yet(monkeypatch):
     client = TestClient(create_app(IncusBackend()))
     assert client.post("/allocate", json={"identity_id": "x"}).status_code == 501
     assert client.get("/containers").status_code == 501
+
+
+# ------------------------------------------------- runtime not reachable
+def test_no_docker_daemon_gives_clear_error(monkeypatch):
+    """No Docker daemon: a 503 in the contract's error format, not a stack trace."""
+    from docker.errors import DockerException
+
+    def boom():
+        raise DockerException("Error while fetching server API version")
+
+    monkeypatch.setattr("app.main.get_backend", boom)
+    http = TestClient(create_app())
+    r = http.post("/allocate", json={"identity_id": "x"})
+    assert r.status_code == 503
+    err = r.json()["error"]
+    assert err["code"] == "backend_unavailable"
+    assert err["retryable"] is True
+    assert "docker ps" in err["message"]
+
+
+def test_health_reports_backend_not_ready(monkeypatch):
+    from docker.errors import DockerException
+
+    def boom():
+        raise DockerException("no socket")
+
+    monkeypatch.setattr("app.main.get_backend", boom)
+    body = TestClient(create_app()).get("/health").json()
+    assert body["status"] == "degraded"
+    assert body["backend_ready"] is False

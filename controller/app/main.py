@@ -3,6 +3,7 @@
 import logging
 import os
 
+from docker.errors import DockerException
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
@@ -26,8 +27,16 @@ def create_app(backend=None) -> FastAPI:
     app.state.backend = backend
 
     def backend_():
-        if app.state.backend is None:  # created on first use
-            app.state.backend = get_backend()
+        if app.state.backend is None:  # created on first use, retried until it works
+            try:
+                app.state.backend = get_backend()
+            except (DockerException, OSError) as exc:
+                raise BackendError(
+                    "backend_unavailable",
+                    "Docker is not reachable. Is it installed and running, and is "
+                    "your user in the 'docker' group? Check with: docker ps "
+                    f"({exc.__class__.__name__})",
+                )
         return app.state.backend
 
     @app.exception_handler(BackendError)
@@ -50,7 +59,18 @@ def create_app(backend=None) -> FastAPI:
     # Plain `def` routes: the Docker SDK blocks, FastAPI runs these in a thread pool.
     @app.get("/health")
     def health():
-        return {"status": "ok", "backend": os.getenv("BACKEND", "docker")}
+        """The controller is up. `backend_ready` says whether the runtime answers."""
+        kind = os.getenv("BACKEND", "docker")
+        try:
+            backend_()
+        except BackendError as exc:
+            return {
+                "status": "degraded",
+                "backend": kind,
+                "backend_ready": False,
+                "detail": exc.message,
+            }
+        return {"status": "ok", "backend": kind, "backend_ready": True}
 
     @app.post("/allocate", response_model=AllocateResponse)
     def allocate(req: AllocateRequest):
