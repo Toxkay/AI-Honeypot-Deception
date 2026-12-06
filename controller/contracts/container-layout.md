@@ -1,133 +1,149 @@
-# Decoy container layout (DRAFT v0.1)
-
-Owner: B (Karen)
-Needed by: C (Flask app, injector, Universe), D (seen-ledger web paths), A (bait users)
-Status: draft. Everything marked **PROPOSAL** is a suggestion to confirm, not a decision.
+Owner: B (Karen). Needed by: C (portal app, injector, Universe), D (seen-ledger web paths), A (login accounts).
+Status: v0.1 updated with what C's files in `decoy/` (Universe, routes, schema) and D's event contract already decide. Items marked **PROPOSAL** are still suggestions. **OPEN** needs a named person.
 
 ## What this is
 
-A description of what is inside every decoy container, so that C knows where to
-put files and A and D know which accounts and paths exist. 
+A description of what is inside every decoy container, so C knows where to put files and A and D know which accounts and paths exist. Every decoy is a clone of one golden image, so this layout is the same for every attacker.
 
-Every decoy is a clone of one golden image, so this layout is the same for every attacker.
+The fiction (from `decoy/universe`): the container is **`alex-app01.corp.vessara.com`**, the Operations Portal host of **Vessara Logistics S.A.E.**, which also gives SSH to operations staff. Everything below must agree with `decoy/universe/company.json`, which is the source of truth for names. If this file and `company.json` disagree, `company.json` wins and this file is fixed.
 
 ## 1. Base image
 
 | Item | Value |
 | --- | --- |
 | Runtime | Incus system container (real init system) |
-| OS | Ubuntu 24.04 LTS  |
-| Services inside | `sshd` and the Flask decoy app, running together |
-| Network | One interface on the isolated bridge, no route out, no internet |
-| Limits | A CPU, B GiB RAM, X processes, Y GiB disk |
+| OS | **Debian 12** *(changed from Ubuntu 24.04: `company.json` says `alex-app01` runs Debian 12, and an attacker can read `/etc/os-release`)* |
+| Hostname | `alex-app01`, FQDN `alex-app01.corp.vessara.com` |
+| Services inside | `sshd` and the portal app, running together |
+| Network | One interface on the isolated bridge, no route out, no internet, no DNS |
+| Limits | 2 CPU, 1 GiB RAM, 512 processes, 5 GiB disk (as in the Backend contract) |
 
-Nothing else runs inside the container. No agents. Logging and capture happen
-outside it.
+Nothing else runs inside the container. No agents. Logging and capture happen outside it.
+
+**CODE:** the Docker stand-in image default (`DECOY_IMAGE`) is still `ubuntu:24.04`; change it to `debian:12` so development matches.
 
 ## 2. User accounts
 
-| Account | Purpose | Home | Shell | sudo | Status |
+From `company.json` (`service_accounts`, `staff`). Only people with `shell_access: true` have a login on this host.
+
+| Account | Kind | Home | Shell | sudo | Source |
 | --- | --- | --- | --- | --- | --- |
-| `deploy` | The bait user. Its credential is the one written into the generated `.env`. | `/home/deploy` | `/bin/bash` | ? | name comes from the proposal's demo story |
-| `admin` | Second bait user | `/home/admin` | `/bin/bash` | yes  | A to confirm |
-| `backup` | Third bait user | `/home/backup` | `/bin/bash` | no **PROPOSAL** | A to confirm |
+| `deploy` | Bait user. Its per-visitor credential is the one issued at `/.env`. Created 2021-11-15, used for portal deployment and the nightly backup upload. | `/home/deploy` | `/bin/bash` | **no** (`privileged: false`) | Universe |
+| `mfahmy` (Systems Administrator) | Staff | `/home/mfahmy` | `/bin/bash` | **PROPOSAL** yes (IT) | Universe |
+| `yadel` (DevOps Engineer) | Staff | `/home/yadel` | `/bin/bash` | **PROPOSAL** yes (IT) | Universe |
+| `hsherif` (Operations Manager) | Staff | `/home/hsherif` | `/bin/bash` | no | Universe |
+| `knabil` (Operations Coordinator) | Staff | `/home/knabil` | `/bin/bash` | no | Universe |
+| `alotfy` (Warehouse Supervisor) | Staff | `/home/alotfy` | `/bin/bash` | no | Universe |
 | `root` | Exists as on any server. **Never accepted for login** (gate rule). | `/root` | `/bin/bash` | n/a | fixed |
 
-Notes:
+Changes from v0.1:
 
-- A owns the final names and passwords. The names above, apart from `deploy`, are suggestions
-- The user's password is set at `allocation` so `sudo` and `su` behave normally
-(Phase 2). Who supplies the password is still open (contract question Q1).
+- **`admin` is not an OS account.** In the Universe it is the shared *portal* login (`kind: portal`, `shell_access: false`). It exists only as a row in the portal's `users` table, with a password owned by A's registry.
+- **`backup` is removed.** The Universe has no such account; the nightly backup upload is done by `deploy`.
+- The staff list is exactly the five `shell_access: true` people. Staff without shell access (finance, sales, support, the director) have no account here.
+
+Open points:
+
+- **OPEN (A, C):** which accounts besides `deploy` can be logged into with the generated credentials, and do `mfahmy` and `yadel` get `sudo`? The gate decides who can log in; this file only says who exists.
+- **OPEN Q1 (A):** the `deploy` password is per visitor, issued by the registry (D's `credential_issued` event) and set inside the container at allocation, so `sudo`/`su` behave normally. Who passes the password to `allocate` is still being decided (see the Backend contract).
 
 ## 3. Where the app lives
 
+The Universe describes a **read-only reporting mirror** of the ERP on `alex-db01`. It renders synced data and writes nothing locally. That is why the database is read-only, sessions are signed cookies, and the audit log is seeded content.
+
 | Thing | Path | Notes |
 | --- | --- | --- |
-| Flask app | `/opt/portal` | **PROPOSAL**, C owns the app |
-| SQLite database | `/opt/portal/data/portal.db` | **PROPOSAL** |
-| `.env` file | `/opt/portal/.env` | Exposed through the front proxy as `/.env` (deliberate flaw 1) |
-| App owner | `www-data` or a dedicated `portal` user | **PROPOSAL**, C to decide |
+| Portal app | `/opt/portal` | **PROPOSAL**, C owns the app |
+| Portal database | `/opt/portal/data/portal.db` | **PROPOSAL.** Say "the portal database" everywhere. **Never name the engine** in a file name, config or note (Universe rule 8), so the engine can change. A neutral `.db` name is fine; `.sqlite` is not. |
+| Sync-status file | `/opt/portal/data/sync_status.json` | **OPEN Q8.** The dashboard reads its "last sync" time from a static file. C names path and format. |
+| App owner | a dedicated `portal` user (no login shell) | **PROPOSAL**, C to decide |
+| Health check | `GET /healthz` returns plain `ok` | In C's routes. The controller uses it to decide that a container is ready. |
 
-The app opens the database with a **read-only account** (per the proposal), and
-must not contain any flaw that allows code execution or outbound access.
+The app opens the database with a **read-only account** and must not contain any flaw that allows code execution or outbound access.
 
-C: if the app needs a different layout (static files, templates, virtualenv),
-change this table. It should stay the single source for paths.
+**`.env` is not a file on the web side.** v0.1 listed `/opt/portal/.env`. C's routes file says the opposite: `/.env` is an **Edge-owned URL**, never forwarded to the app, and "the app's web root contains no `.env`". The `.env` the attacker downloads is generated by A's Edge. Whether the container also holds a separate `.env`-style config file on disk is up to C (**OPEN**). If it does, it is bait content, injected like any other file.
 
-## 4. Where injection may write
+## 4. Web paths (for D's seen-ledger)
 
-Contract question Q3. `inject` rejects any path outside these roots.
+C's `decoy/app/routes.md` lists them. Nine pages plus a few endpoints:
 
-| Root | Used for | Owner of injected files |
+| Path | Auth | Notes |
 | --- | --- | --- |
-| `/home/<user>/` | files in a user's home (keys, notes, history) | that user |
-| `/opt/` | backups, scripts, config next to the app | caller sets it |
-| `/var/www/` | web content | `www-data` **PROPOSAL** |
-| `/srv/` | data folders | caller sets it |
-| `/tmp/` | temporary files | caller sets it |
+| `GET /login` | no | Edge serves it **before** allocation, the app **after**; the two responses must be byte-identical |
+| `GET /` | yes | Dashboard; reads no database |
+| `GET /customers?q=&page=` | yes | The injectable route; page size 25 |
+| `GET /customers/<code>` | yes |  |
+| `GET /orders?status=&page=` | yes |  |
+| `GET /orders/<ref>` | yes |  |
+| `GET /invoices?status=&page=` | yes |  |
+| `GET /invoices/<invoice_no>` | yes |  |
+| `GET /admin` | yes + admin | Gated by the weak `admin` login |
+| `POST /login`, `GET /logout`, `GET /static/<path>`, `GET /healthz`, any unmatched path (404 page) | n/a |  |
+| `/.env`, `/robots.txt` | Edge only | Never reach the container |
 
-Rules:
-
-- The caller (C's injector) sets `owner`, `group` and `mode` on each request.
-The backend applies them as given.
-- Injection only adds. It never overwrites or deletes. Missing parent folders
-are created, owned like the nearest existing parent (to be confirmed in the
-spike).
-- C's freeze rule against the seen-ledger is still the main check. The backend
-refusing to overwrite is a second, independent check.
+**L6 answered.** D can build the seen-ledger from this list. The freeze unit of each page is in C's routes file.
 
 ## 5. What exists before the Brain adds anything
 
-A fresh container must not look empty. These must exist in the golden image, so
-the Brain only adds to them:
+A fresh container must not look empty. These must exist in the golden image, so the Brain only adds to them.
 
 | Path | Content | Who fills it |
 | --- | --- | --- |
-| `/home/<user>/` | ordinary dotfiles, a small `.bash_history` | C **PROPOSAL** |
+| `/home/<user>/` for each account in section 2 | ordinary dotfiles, a small `.bash_history` | C **PROPOSAL** |
 | `/opt/backups/` | folder exists, may be empty | B creates, C fills |
 | `/var/log/` | normal system logs | comes with the OS |
-| `/opt/portal/` | the app, `.env`, database | C |
+| `/opt/portal/` | the app and its database | C |
 
-The database is seeded by C (about 150 customers, 600 orders and 600 invoices
-per the Phase 1 plan). The Universe file is the single source for names.
+The portal database is seeded at build time by C (about 150 customers, 600 orders, 600 invoices; the 12 anchor customers come from `company.json`). Build time is constructive only; the LLM is never called there.
 
-## 6. Web paths (for D's seen-ledger)
+## 6. Timezone
 
-The seen-ledger records pages served per attacker, so D needs the list of web
-paths the decoy exposes. C owns the list.
+**UTC.** Reasons: normal for servers, no daylight-saving changes, and the rest of the system already uses it (D's events, C's `schema.sql` timestamps as ISO-8601 UTC).
 
-Known from the proposal: `/robots.txt`, `/.env`, `/login`, and a customer
-search at `/customers?q=`. The Phase 1 plan says the app has X pages, so
-**C: please send the full list.**
+Timestamps on injected files must be consistent with it, because an attacker can compare `date` with `ls -l`. Dates must fall between 2016-03-14 (company founded) and the deployment date, and never precede the event they describe (Universe rule 3). Injected transactional database rows are dated at or before the last sync (C's routes file).
 
-## 7. Timezone
+## 7. Where injection may write
 
-| Option | Pro |
-| --- | --- |
-| UTC  | normal for servers, no daylight-saving changes |
+`inject` rejects any path outside these roots (Backend contract section 3.2).
 
-Timestamps on injected files must match it, because an attacker can compare `date` with `ls -l`. 
+| Root | Used for | Owner of injected files |
+| --- | --- | --- |
+| `/home/<user>/` | keys, notes, history | that user |
+| `/opt/` | backups, scripts, config next to the app | caller sets it |
+| `/var/www/` | web content | caller sets it (`www-data` **PROPOSAL**) |
+| `/srv/` | data folders | caller sets it |
+| `/tmp/` | temporary files | caller sets it |
+
+Rules (all enforced by the backend, from the Phase 0 spike):
+
+- The caller (C's injector) sends `owner`, `group` and `mode` on every request; the backend applies them as given.
+- **Injection only adds.** An existing path gives `path_exists`. The freeze rule against the seen-ledger is the main check; the backend's check is the second, independent one.
+- Missing parent folders are created with the **file's uid/gid and mode `0750`**.
+- `mtime` can be set; **`ctime` and birth time cannot be backdated.**
+- Paths must be absolute and normalized, with no `..`. A path that reaches a root **through a symlink is refused**, because the decoy filesystem is attacker-controlled. Setuid/setgid modes are refused. Maximum 5 MiB per file.
 
 ## 8. Not decided here
 
-- `ctime` (change time) cannot be backdated from outside. What `stat` shows is
-being tested in the Phase 0 spike and will be documented there.
-- SSH host keys inside each container, and how they relate to the fixed host
-key the proxies present. To discuss with A.
+- **SSH host keys** inside each container, and how they relate to the fixed host key the proxies present. To discuss with A.
+- Realistic `last`/`lastlog`/`auth.log` content for the five accounts (a fresh container shows no logins). Owner: C; B only provides the injection path.
 
-## Questions to confirm
+## Questions and status
 
-| # | Question | Ask | Proposed answer |
+| # | Question | Ask | Status |
 | --- | --- | --- | --- |
-| L1 | Ubuntu 24.04 as the base image? | C | yes |
-| L2 | Final bait user names, sudo for each | A | `deploy`, `admin`, `backup`; sudo for first two |
-| L3 | App paths under `/opt/portal` and which user owns them | C | as in section 3 |
-| L4 | Allowed injection roots | C | as in section 4 |
-| L5 | What must exist in the base image (section 5) | C | as in section 5 |
-| L6 | Full list of web paths | C | C supplies it |
+| L1 | Base image | C | **ANSWERED by the Universe: Debian 12** (not Ubuntu 24.04). C to tick. |
+| L2 | Final accounts and sudo | A, C | **PARTLY ANSWERED:** `deploy`, 5 staff, no `admin`/`backup` shell users. **OPEN:** sudo for `mfahmy`, `yadel`; which accounts can log in. |
+| L3 | App paths and owner | C | **OPEN**, proposal in section 3 |
+| L4 | Injection roots | C | Proposal in section 7, in the code since Phase 0. C to tick. |
+| L5 | What exists in the base image | C | **OPEN**, proposal in section 5 |
+| L6 | Full list of web paths | C | **ANSWERED** (section 4) |
+| L7 | Timezone | B, C | **ANSWERED: UTC** |
+| L8 | Is there a `.env`-style file on the container disk? | C | **OPEN** (section 3) |
+| L9 | Sync-status file path, format and who refreshes it (Backend Q8) | C | **OPEN** |
 
 ## Change log
 
 | Version | Date | Change |
 | --- | --- | --- |
-| 0.1 | 2026-11-29 | First draft | 
+| 0.1 | 2026-11-29 | First draft |
+| 0.2 | 2026-12-06 | Debian 12; hostname and company from the Universe; accounts rebuilt from `company.json` (no `admin` or `backup` OS users, five staff added); `.env` is Edge-owned; database naming rule; web paths from C's routes (L6); UTC (L7); spike rules for injection; open points L8, L9 |
