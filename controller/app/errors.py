@@ -10,6 +10,7 @@ ERRORS = {
     "inject_failed": (502, True),
     "destroy_failed": (500, True),
     "list_failed": (502, True),
+    "backend_unavailable": (503, True),
 }
 
 
