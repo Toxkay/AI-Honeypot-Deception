@@ -59,7 +59,7 @@ class Resources(BaseModel):
 class ReportResponse(BaseModel):
     container_id: str
     identity_id: str
-    state: str  # starting, running, destroying (and "stopped", see README)
+    state: str  # starting, running, stopped, destroying
     created_at: str
     uptime_s: int
     resources: Resources

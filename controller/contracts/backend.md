@@ -97,7 +97,7 @@ Behavior (updated with the Phase 0 spike):
 
 Response (200): `container_id`, `identity_id`, `state`, `created_at` (ISO 8601), `uptime_s`, `resources` (`cpu_pct`, `mem_bytes`, `disk_bytes`, `processes`).
 
-- `state` is `starting`, `running` or `destroying`. The Docker stand-in can also return `stopped` for a container that exited. **CODE/OPEN:** either add `stopped` to the contract (proposal: yes) or map it to `destroying`.
+- `state` is `starting`, `running`, `stopped` or `destroying`. `stopped` means the container exited by itself (v0.4).
 - A snapshot for debugging and for D. Periodic resource events are **not** in D's event list yet (see section 6).
 - Errors: `not_found`.
 
@@ -183,8 +183,8 @@ D's allowed `type` list contains exactly two Backend events:
 - One container per identity.
 - Profile caps: 2 CPU, 1 GiB RAM, 512 processes, 5 GiB disk. The Docker stand-in applies CPU, memory and PIDs only.
 - Idle (15 min) and hard cap (2 h) are enforced by A's proxies, which call `destroy`. Fixed bait logins (`bait_fixed`) get a shorter cap of 30 min in the proxy. **Q6 answered: yes**, the controller also enforces the 2 h cap as a backstop, and it does not need to know the login kind.
-- Maximum number of containers: **2** (`limits.max_containers` in A's `gate.yaml`). The controller enforces the same number as a second check. **CODE (Phase 1):** read it from an env var, `MAX_CONTAINERS`, default 2.
-- Base image: **Debian 12** (matches C's Universe: `alex-app01` runs Debian 12). Default `DECOY_IMAGE` in the code is still `ubuntu:24.04` **CODE:** change to `debian:12`.
+- Maximum number of containers: **2** (`limits.max_containers` in A's `gate.yaml`). The controller enforces the same number as a second check, read from the env var `MAX_CONTAINERS` (default 2). At the limit, `allocate` returns `pool_empty`.
+- Base image: **Debian 12** (matches C's Universe: `alex-app01` runs Debian 12). Default `DECOY_IMAGE` in the code is `debian:12`.
 
 ## 8. Questions and status
 

@@ -94,6 +94,7 @@ curl -s -X DELETE localhost:8000/containers/decoy-3fa91c2e
 | --- | --- | --- |
 | `BACKEND` | `docker` | `docker` or `incus` |
 | `DECOY_IMAGE` | `debian:12` | Image used for decoys |
+| `MAX_CONTAINERS` | `2` | Most decoys alive at once. Allocation beyond it returns `pool_empty` (503). Same value as `limits.max_containers` in A's `gate.yaml` |
 | `DECOY_NETWORK` | unset (default bridge) | Docker network to attach decoys to (compose can pass an internal one) |
 | `EVIDENCE_DIR` | `/tmp/honey-evidence` | Where `destroy` saves the filesystem diff |
 | `REDIS_URL` | unset | Redis for the `events` stream (compose sets it). Unset: events are logged only |
@@ -150,5 +151,4 @@ Note: `FakeClient` executes Linux utilities (`sh`, `test`, `readlink`, `getent`,
 
 - Events are written to the log as JSON lines (D's envelope). Redis Streams integration comes later.
 - `ssh_port` is always `22`, but the Docker stand-in has no `sshd` yet.
-- `report` can return `stopped` for a container that exited (not in the contract's list).
 - Race: a file created inside the decoy between the existence check and the write is not detected.

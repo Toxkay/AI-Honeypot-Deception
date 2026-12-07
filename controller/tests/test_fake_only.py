@@ -55,6 +55,7 @@ def test_destroy_during_report_shows_destroying(fake):
 
 def test_list_containers_excludes_stopped_unmanaged_and_destroying(fake):
     backend, client = fake
+    backend.max_containers = 5  # this test needs three live decoys plus an unmanaged one
     running_cid = backend.allocate("pytest-run").container_id
     stopped_cid = backend.allocate("pytest-stop").container_id
     destroying_cid = backend.allocate("pytest-dest").container_id
@@ -65,3 +66,27 @@ def test_list_containers_excludes_stopped_unmanaged_and_destroying(fake):
 
     listed = backend.list_containers().containers
     assert [c.container_id for c in listed] == [running_cid]
+
+
+def test_allocate_refuses_beyond_max_containers(fake):
+    backend, _ = fake
+    backend.max_containers = 2
+    backend.allocate("id-1")
+    backend.allocate("id-2")
+    assert backend.allocate("id-1").reused is True  # same identity still reuses
+    with pytest.raises(BackendError) as err:
+        backend.allocate("id-3")
+    assert err.value.code == "pool_empty"
+
+
+def test_max_containers_env(monkeypatch):
+    from app.backends.docker_backend import _max_containers
+
+    monkeypatch.delenv("MAX_CONTAINERS", raising=False)
+    assert _max_containers() == 2
+    monkeypatch.setenv("MAX_CONTAINERS", "3")
+    assert _max_containers() == 3
+    for bad in ("0", "abc"):
+        monkeypatch.setenv("MAX_CONTAINERS", bad)
+        with pytest.raises(ValueError):
+            _max_containers()

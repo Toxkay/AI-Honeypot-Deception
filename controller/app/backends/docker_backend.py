@@ -92,6 +92,18 @@ def _cpu_pct(stats: dict) -> float:
     return 0.0
 
 
+def _max_containers() -> int:
+    """MAX_CONTAINERS env var, default 2. Must be a whole number of at least 1."""
+    raw = os.getenv("MAX_CONTAINERS", "2")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"MAX_CONTAINERS must be a whole number, got {raw!r}")
+    if value < 1:
+        raise ValueError(f"MAX_CONTAINERS must be at least 1, got {value}")
+    return value
+
+
 class DockerBackend:
     def __init__(
         self, client=None, image: str | None = None, evidence_dir: str | None = None
@@ -104,6 +116,8 @@ class DockerBackend:
         # Optional: attach decoys to this Docker network (for example an internal one
         # created by docker compose). Unset means Docker's default bridge.
         self.network = os.getenv("DECOY_NETWORK") or None
+        # Second check for A's limits.max_containers (Backend contract section 7).
+        self.max_containers = _max_containers()
         self._lock = threading.Lock()  # allocate: one container per identity
         self._destroy_lock = threading.Lock()  # destroy: one at a time
         self._inject_lock = threading.Lock()  # inject: check and write as one step
@@ -143,6 +157,14 @@ class DockerBackend:
                 raise BackendError(
                     "allocate_failed", f"could not replace stale container: {e}"
                 )
+
+        live = self.client.containers.list(
+            all=False, filters={"label": [f"{LABEL_MANAGED}=true"]}
+        )
+        if len(live) >= self.max_containers:
+            raise BackendError(
+                "pool_empty", f"already at the maximum of {self.max_containers} containers"
+            )
 
         container_id = "decoy-" + secrets.token_hex(4)
         c = self.client.containers.run(
