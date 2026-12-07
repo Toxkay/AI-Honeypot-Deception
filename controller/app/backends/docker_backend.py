@@ -163,7 +163,8 @@ class DockerBackend:
         )
         if len(live) >= self.max_containers:
             raise BackendError(
-                "pool_empty", f"already at the maximum of {self.max_containers} containers"
+                "pool_empty",
+                f"already at the maximum of {self.max_containers} containers",
             )
 
         container_id = "decoy-" + secrets.token_hex(4)
