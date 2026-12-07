@@ -55,7 +55,9 @@ def test_destroy_during_report_shows_destroying(fake):
 
 def test_list_containers_excludes_stopped_unmanaged_and_destroying(fake):
     backend, client = fake
-    backend.max_containers = 5  # this test needs three live decoys plus an unmanaged one
+    backend.max_containers = (
+        5  # this test needs three live decoys plus an unmanaged one
+    )
     running_cid = backend.allocate("pytest-run").container_id
     stopped_cid = backend.allocate("pytest-stop").container_id
     destroying_cid = backend.allocate("pytest-dest").container_id
