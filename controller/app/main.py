@@ -2,6 +2,7 @@
 
 import logging
 import os
+import threading
 
 from docker.errors import DockerException
 from fastapi import FastAPI, Request
@@ -25,18 +26,20 @@ logging.basicConfig(level=logging.INFO, format="%(message)s")
 def create_app(backend=None) -> FastAPI:
     app = FastAPI(title="Honey Agent controller", version="0.2-draft")
     app.state.backend = backend
+    init_lock = threading.Lock()
 
     def backend_():
-        if app.state.backend is None:  # created on first use, retried until it works
-            try:
-                app.state.backend = get_backend()
-            except (DockerException, OSError) as exc:
-                raise BackendError(
-                    "backend_unavailable",
-                    "Docker is not reachable. Is it installed and running, and is "
-                    "your user in the 'docker' group? Check with: docker ps "
-                    f"({exc.__class__.__name__})",
-                )
+        with init_lock:  # two first requests must not both build a backend
+            if app.state.backend is None:
+                try:
+                    app.state.backend = get_backend()
+                except (DockerException, OSError) as exc:
+                    raise BackendError(
+                        "backend_unavailable",
+                        "Docker is not reachable. Is it installed and running, and is "
+                        "your user in the 'docker' group? Check with: docker ps "
+                        f"({exc.__class__.__name__})",
+                    )
         return app.state.backend
 
     @app.exception_handler(BackendError)
