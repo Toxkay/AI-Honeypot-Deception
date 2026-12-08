@@ -7,10 +7,12 @@ Notes from the Phase 0 spike (see spike-results.md):
 - store the identity with `incus config set <name> user.identity_id=<id>`
 """
 
+import base64
 import http.client
 import json
 import logging
 import os
+import posixpath
 import secrets
 import socket
 import subprocess
@@ -32,10 +34,13 @@ from ..models import (
     ReportResponse,
     Resources,
 )
-from ..paths import is_container_id
+from ..paths import is_container_id, validate_path
 
 log = logging.getLogger("backend.incus")
 
+ALLOCATED_AT_KEY = "user.allocated_at"
+ZFS_DATASET = os.getenv("ZFS_CONTAINERS_DATASET", "")  # e.g. "default/containers"
+BASELINE = "baseline"
 INCUS_BIN = os.getenv("INCUS_BIN", "incus")
 GOLDEN_IMAGE = os.getenv("GOLDEN_IMAGE", "golden-base")
 DECOY_PROFILE = os.getenv("DECOY_PROFILE", "decoy")
@@ -123,6 +128,7 @@ def _state_of(row: dict) -> str:
         return "running" if _ip_of(row) else "starting"
     return "starting" if row["status"] == "Starting" else "stopped"
 
+
 def _iso(raw: str) -> str:
     return datetime.fromisoformat(raw).astimezone(UTC).isoformat()
 
@@ -207,6 +213,7 @@ def _create_warm() -> str:
         _wait(lambda: _ssh_ready(ip), "sshd")
         _wait(lambda: _healthz_ok(ip), "/healthz")
         _install_proxy_key(name, key)
+        _incus("snapshot", "create", name, BASELINE)
         _incus("config", "set", name, f"{POOL_KEY}=warm")  # last: now it is claimable
     except Exception:
         _delete(name)
@@ -214,13 +221,65 @@ def _create_warm() -> str:
     return name
 
 
+def _exec(name: str, *cmd: str, timeout: int = 30) -> str:
+    return _incus("exec", name, "--", *cmd, timeout=timeout)
+
+
+def _yes(name: str, script: str, path: str) -> bool:
+    out = _exec(name, "sh", "-c", f"if {script}; then echo yes; else echo no; fi", "sh", path)
+    return out.strip() == "yes"
+
+
+def _exists(name: str, path: str) -> bool:  # true for a dangling symlink too
+    return _yes(name, 'test -e "$1" || test -L "$1"', path)
+
+
+def _is_dir(name: str, path: str) -> bool:
+    return _yes(name, 'test -d "$1"', path)
+
+
+def _missing_dirs(name: str, parent: str) -> list[str]:
+    missing, current = [], ""
+    for part in [p for p in parent.split("/") if p]:
+        current += "/" + part
+        if missing:
+            missing.append(current)
+        elif not _is_dir(name, current):
+            if _exists(name, current):
+                raise BackendError("inject_failed", f"{current} exists and is not a folder")
+            missing.append(current)
+    return missing
+
+
+def _check_no_symlink(name: str, ancestor: str) -> None:
+    if _exec(name, "readlink", "-f", "--", ancestor).strip() != ancestor:
+        raise BackendError("path_invalid", "path goes through a symlink")
+
+
+def _resolve_id(name: str, kind: str, value: str) -> int:
+    if value.isdigit():
+        return int(value)
+    db, what = ("passwd", "user") if kind == "u" else ("group", "group")
+    try:
+        out = _exec(name, "getent", db, value)
+    except IncusError:
+        raise BackendError("inject_failed", f"unknown {what} {value!r} in the container")
+    return int(out.strip().split(":")[2])
+
+
 class IncusBackend:
     def __init__(self):
         self.pool_size = _int_env("POOL_SIZE", 2, 0)
         self.max_containers = _int_env("MAX_CONTAINERS", 2, 1)
+        self.max_age_s = _int_env("MAX_SESSION_SECONDS", 7200, 60)
+        self.evidence_dir = os.getenv("EVIDENCE_DIR", "/var/lib/decoy-evidence")
         self._lock = threading.Lock()  # allocate: one container per identity
         self._wake = threading.Event()  # "please check the pool now"
         self._stop = threading.Event()
+        self._inject_lock = threading.Lock()
+        self._destroy_lock = threading.Lock()
+        threading.Thread(target=self._backstop_loop, name="backstop", daemon=True).start()
+
         try:
             for r in _list_decoys():  # leftovers from a crashed build
                 if r["config"].get(POOL_KEY) == "creating":
@@ -234,9 +293,33 @@ class IncusBackend:
         self._wake.set()  # fill the pool right away
 
     def close(self) -> None:
-        """Stop the refill thread (used by tests)."""
+        """Stop background threads (used by tests)."""
         self._stop.set()
         self._wake.set()
+
+    def _backstop_loop(self) -> None:
+        while not self._stop.wait(60):
+            try:
+                self._backstop_once()
+            except Exception as e:  # noqa: BLE001
+                log.warning("backstop failed: %s", e)
+
+    def _backstop_once(self) -> None:
+        now = datetime.now(UTC)
+        for r in _list_decoys():
+            pool, raw = r["config"].get(POOL_KEY), r["config"].get(ALLOCATED_AT_KEY)
+            if pool == "destroying":  # a destroy that failed earlier: retry it
+                due = True
+            elif pool == "allocated" and raw:
+                due = (now - datetime.fromisoformat(raw)).total_seconds() > self.max_age_s
+            else:
+                continue
+            if due:
+                log.warning("backstop: destroying %s", r["name"])
+                try:
+                    self.destroy(r["name"])
+                except BackendError as e:
+                    log.warning("backstop destroy failed: %s", e)
 
     def _refill_loop(self) -> None:
         while not self._stop.is_set():
@@ -306,6 +389,7 @@ class IncusBackend:
         name, ip = self._take_warm(rows) or self._build_now()
 
         _incus("config", "set", name, f"{IDENTITY_KEY}={identity_id}")
+        _incus("config", "set", name, f"{ALLOCATED_AT_KEY}={datetime.now(UTC).isoformat()}")
         _incus("config", "set", name, f"{POOL_KEY}=allocated")
         emit(
             "container.allocated",
@@ -333,7 +417,66 @@ class IncusBackend:
         return name, _ip_of(_row(name))
 
     def inject(self, container_id: str, req: InjectRequest) -> InjectResponse:
-        raise NotImplementedError("IncusBackend is built in Phase 1")
+        path = validate_path(req.path)
+        with self._inject_lock:  # check and write as one step
+            row = self._get(container_id)  # not_found if unknown, warm or destroying
+            try:
+                return self._inject(container_id, row, path, req)
+            except IncusError as e:
+                raise BackendError("inject_failed", str(e))
+
+    def _inject(
+        self, name: str, row: dict, path: str, req: InjectRequest
+    ) -> InjectResponse:
+        data = base64.b64decode(req.content_b64)
+        uid, gid = _resolve_id(name, "u", req.owner), _resolve_id(name, "g", req.group)
+        if _exists(name, path):
+            raise BackendError("path_exists", f"{path} already exists")
+        parent = posixpath.dirname(path)
+        missing = _missing_dirs(name, parent)
+        _check_no_symlink(name, posixpath.dirname(missing[0]) if missing else parent)
+
+        with tempfile.NamedTemporaryFile() as f:  # temp file is 0600 on the host
+            f.write(data)
+            f.flush()
+            args = [
+                "file",
+                "push",
+                f.name,
+                f"{name}{path}",
+                "--uid",
+                str(uid),
+                "--gid",
+                str(gid),
+                "--mode",
+                req.mode,
+            ]
+            if missing:
+                args.append("--create-dirs")
+            try:
+                _incus(*args, timeout=60)
+            except IncusError:
+                try:
+                    _exec(name, "rm", "-rf", "--", (missing or [path])[0])  # undo partial work
+                except IncusError:
+                    pass
+                raise
+
+        mtime_set = None
+        if req.mtime is not None:  # best effort, never an error
+            m = req.mtime if req.mtime.tzinfo else req.mtime.replace(tzinfo=UTC)
+            try:
+                _exec(name, "touch", "-d", f"@{int(m.timestamp())}", "--", path)
+                mtime_set = True
+            except IncusError:
+                mtime_set = False
+
+        emit(
+            "container.injected",
+            row["config"].get(IDENTITY_KEY),
+            {"container_id": name, "path": path, "mode": req.mode, "owner": req.owner},
+        )
+        return InjectResponse(ok=True, path=path, mtime_set=mtime_set)
 
     def _get(self, container_id: str, allow_destroying: bool = False) -> dict:
         if not is_container_id(container_id):
@@ -383,7 +526,66 @@ class IncusBackend:
         )
 
     def destroy(self, container_id: str) -> DestroyResponse:
-        raise NotImplementedError("IncusBackend is built in Phase 1")
+        if not is_container_id(container_id):
+            return DestroyResponse(destroyed=True, diff_saved=False)
+        with self._destroy_lock:  # a second call waits, then finds it gone
+            try:
+                row = _row(container_id)
+            except IncusError as e:
+                raise BackendError("destroy_failed", str(e))
+            if not row:
+                return DestroyResponse(destroyed=True, diff_saved=False)  # idempotent
+            if row["config"].get(POOL_KEY) not in ("allocated", "destroying"):
+                raise BackendError("not_found", "not an allocated decoy")  # never touch pool members
+            identity = row["config"].get(IDENTITY_KEY)
+
+            try:  # 1. refuse new injects
+                _incus("config", "set", container_id, f"{POOL_KEY}=destroying")
+            except IncusError as e:
+                log.warning("could not mark %s destroying: %s", container_id, e)
+            diff_saved = self._save_diff(container_id, identity)  # 2. evidence first
+            for attempt in range(3):  # 3. delete anyway
+                try:
+                    _incus("delete", "-f", container_id, timeout=60)
+                    break
+                except IncusError as e:
+                    if not _row(container_id):
+                        break  # it is gone
+                    if attempt == 2:
+                        raise BackendError("destroy_failed", str(e))
+                    time.sleep(1)
+            emit(
+                "container.destroyed",
+                identity,
+                {"container_id": container_id, "diff_saved": diff_saved},
+            )
+            return DestroyResponse(destroyed=True, diff_saved=diff_saved)
+
+    def _save_diff(self, name: str, identity) -> bool:
+        try:
+            if not ZFS_DATASET:
+                raise IncusError("ZFS_CONTAINERS_DATASET is not set")
+            r = subprocess.run(
+                ["zfs", "diff", "-H", f"{ZFS_DATASET}/{name}@snapshot-{BASELINE}"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=True,
+            )
+            kinds = {"M": 0, "+": 1, "-": 2, "R": 0}  # same Kind numbers as the Docker diff
+            items = []
+            for line in r.stdout.splitlines():
+                parts = line.split("\t")  # time, change, path
+                i = parts[2].find("/rootfs/") if len(parts) > 2 else -1
+                if i >= 0:
+                    items.append({"Path": parts[2][i + 7 :], "Kind": kinds.get(parts[1], 0)})
+            os.makedirs(self.evidence_dir, exist_ok=True)
+            with open(os.path.join(self.evidence_dir, f"{name}.diff.json"), "w") as f:
+                json.dump(items, f)
+            return True
+        except Exception as e:  # noqa: BLE001 - evidence must never block the delete
+            log.warning("diff failed for %s: %s", name, e)
+            return False
 
     def list_containers(self) -> ListContainersResponse:
         try:
