@@ -619,7 +619,13 @@ class IncusBackend:
             if not ZFS_DATASET:
                 raise IncusError("ZFS_CONTAINERS_DATASET is not set")
             r = subprocess.run(
-                ["zfs", "diff", "-H", "-t", f"{ZFS_DATASET}/{name}@snapshot-{BASELINE}"],
+                [
+                    "zfs",
+                    "diff",
+                    "-H",
+                    "-t",
+                    f"{ZFS_DATASET}/{name}@snapshot-{BASELINE}",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -633,7 +639,6 @@ class IncusBackend:
             }  # same Kind numbers as the Docker diff
             items = []
             for line in r.stdout.splitlines():
-<<<<<<< HEAD
                 parts = line.split("\t")
                 if len(parts) < 3:
                     continue
@@ -651,14 +656,6 @@ class IncusBackend:
 
             if not items:  # a used container always changes something
                 raise IncusError(f"zfs diff gave no usable lines: {r.stdout[:200]!r}")
-=======
-                parts = line.split("\t")  # time, change, path
-                i = parts[2].find("/rootfs/") if len(parts) > 2 else -1
-                if i >= 0:
-                    items.append(
-                        {"Path": parts[2][i + 7 :], "Kind": kinds.get(parts[1], 0)}
-                    )
->>>>>>> 88248e26219980b24c7865c02ffdfe0bfa74b466
             os.makedirs(self.evidence_dir, exist_ok=True)
             with open(os.path.join(self.evidence_dir, f"{name}.diff.json"), "w") as f:
                 json.dump(items, f)
