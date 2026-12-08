@@ -160,8 +160,8 @@ def test_http_list_containers(http):
     assert [c["container_id"] for c in after] == [c2["container_id"]]
 
 
-def test_http_incus_methods_not_built_yet(monkeypatch):
-    """allocate and the pool are built. The other four methods are still stubs."""
+def test_http_incus_unknown_container_is_404(monkeypatch):
+    """With BACKEND=incus the four Task 5 routes answer in the contract error format."""
     from app.backends import incus_backend
 
     monkeypatch.setenv("POOL_SIZE", "0")  # the pool builds nothing
@@ -170,12 +170,13 @@ def test_http_incus_methods_not_built_yet(monkeypatch):
     try:
         client = TestClient(create_app(backend))
         body = {"path": "/home/x.txt", "content_b64": "eA=="}
-        assert client.post("/containers/decoy-0000a001/inject", json=body).status_code == 501
-        assert client.get("/containers").status_code == 501
-        assert client.get("/containers/decoy-0000a001/report").status_code == 501
-        assert client.delete("/containers/decoy-0000a001").status_code == 501
+        assert client.post("/containers/decoy-0000a001/inject", json=body).status_code == 404
+        assert client.get("/containers").json() == {"containers": []}
+        assert client.get("/containers/decoy-0000a001/report").status_code == 404
+        r = client.delete("/containers/decoy-0000a001")  # idempotent
+        assert r.status_code == 200 and r.json()["destroyed"] is True
     finally:
-        backend.close()  # stop the refill thread
+        backend.close()  # stop the background threads
 
 
 # ------------------------------------------------- runtime not reachable

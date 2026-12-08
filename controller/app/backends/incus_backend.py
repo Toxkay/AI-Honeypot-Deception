@@ -430,37 +430,30 @@ class IncusBackend:
     ) -> InjectResponse:
         data = base64.b64decode(req.content_b64)
         uid, gid = _resolve_id(name, "u", req.owner), _resolve_id(name, "g", req.group)
-        if _exists(name, path):
-            raise BackendError("path_exists", f"{path} already exists")
         parent = posixpath.dirname(path)
         missing = _missing_dirs(name, parent)
+        # the deepest folder that already exists must not be, or sit behind, a symlink
         _check_no_symlink(name, posixpath.dirname(missing[0]) if missing else parent)
+        if _exists(name, path):
+            raise BackendError("path_exists", f"{path} already exists")
 
-        with tempfile.NamedTemporaryFile() as f:  # temp file is 0600 on the host
-            f.write(data)
-            f.flush()
-            args = [
-                "file",
-                "push",
-                f.name,
-                f"{name}{path}",
-                "--uid",
-                str(uid),
-                "--gid",
-                str(gid),
-                "--mode",
-                req.mode,
-            ]
-            if missing:
-                args.append("--create-dirs")
-            try:
-                _incus(*args, timeout=60)
+        try:
+            for d in missing:  # contract 3.2: parents get the file's uid/gid and mode 0750
+                _exec(name, "install", "-d", "-m", "0750", "-o", str(uid), "-g", str(gid), d)
+            with tempfile.NamedTemporaryFile() as f:  # temp file is 0600 on the host
+                f.write(data)
+                f.flush()
+                _incus(
+                    "file", "push", f.name, f"{name}{path}",
+                    "--uid", str(uid), "--gid", str(gid), "--mode", req.mode,
+                    timeout=60,
+                )
+        except IncusError:
+            try:  # undo partial work: the first folder we created, or the file itself
+                _exec(name, "rm", "-rf", "--", (missing or [path])[0])
             except IncusError:
-                try:
-                    _exec(name, "rm", "-rf", "--", (missing or [path])[0])  # undo partial work
-                except IncusError:
-                    pass
-                raise
+                pass
+            raise
 
         mtime_set = None
         if req.mtime is not None:  # best effort, never an error
@@ -549,8 +542,11 @@ class IncusBackend:
                     _incus("delete", "-f", container_id, timeout=60)
                     break
                 except IncusError as e:
-                    if not _row(container_id):
-                        break  # it is gone
+                    try:
+                        if not _row(container_id):
+                            break  # it is gone
+                    except IncusError:
+                        pass  # cannot tell: keep retrying
                     if attempt == 2:
                         raise BackendError("destroy_failed", str(e))
                     time.sleep(1)
