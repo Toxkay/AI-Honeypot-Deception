@@ -31,12 +31,30 @@ class FakeIncus:
 
     def rows(self):
         return [
-            {"name": n, "status": "Running", "config": c,
-             "created_at": "2026-12-08T10:00:00Z", "last_used_at": "2026-12-08T10:00:00Z",
-             "state": {"network": {"eth0": {"addresses": [
-                 {"family": "inet", "scope": "global", "address": "10.77.0.5"}]}},
-                 "cpu": {"usage": 0}, "memory": {"usage": 1234},
-                 "disk": {"root": {"usage": 5678}}, "processes": 7}}
+            {
+                "name": n,
+                "status": "Running",
+                "config": c,
+                "created_at": "2026-12-08T10:00:00Z",
+                "last_used_at": "2026-12-08T10:00:00Z",
+                "state": {
+                    "network": {
+                        "eth0": {
+                            "addresses": [
+                                {
+                                    "family": "inet",
+                                    "scope": "global",
+                                    "address": "10.77.0.5",
+                                }
+                            ]
+                        }
+                    },
+                    "cpu": {"usage": 0},
+                    "memory": {"usage": 1234},
+                    "disk": {"root": {"usage": 5678}},
+                    "processes": 7,
+                },
+            }
             for n, c in self.cfg.items()
         ]
 
@@ -62,11 +80,17 @@ class FakeIncus:
             src, dest = a[2], a[3]
             path = "/" + dest.split("/", 1)[1]
             opt = {a[i]: a[i + 1] for i in range(4, len(a), 2)}
-            self.files[path] = {"mode": opt["--mode"], "uid": int(opt["--uid"]),
-                                "gid": int(opt["--gid"]), "data": open(src, "rb").read()}
+            with open(src, "rb") as source_file:
+                data = source_file.read()
+            self.files[path] = {
+                "mode": opt["--mode"],
+                "uid": int(opt["--uid"]),
+                "gid": int(opt["--gid"]),
+                "data": data,
+            }
             return ""
         if a[0] == "exec":
-            return self._exec(a[a.index("--") + 1:])
+            return self._exec(a[a.index("--") + 1 :])
         raise AssertionError(f"unexpected incus call {a}")
 
     def _exec(self, c):
@@ -93,7 +117,9 @@ class FakeIncus:
         if c[0] == "rm":
             target = c[-1]
             self.dirs = {d for d in self.dirs if not d.startswith(target)}
-            self.files = {f: v for f, v in self.files.items() if not f.startswith(target)}
+            self.files = {
+                f: v for f, v in self.files.items() if not f.startswith(target)
+            }
             return ""
         if c[0] == "touch":
             self.files[c[-1]]["mtime"] = int(c[2].lstrip("@"))
@@ -109,9 +135,16 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("EVIDENCE_DIR", str(tmp_path / "ev"))
     sent = []
     from app import events
+
     events.set_sink(sent.append)
-    fake.add("decoy-aaaaaaaa", **{ib.POOL_KEY: "allocated", ib.IDENTITY_KEY: "id-1",
-             ib.ALLOCATED_AT_KEY: datetime.now(UTC).isoformat()})
+    fake.add(
+        "decoy-aaaaaaaa",
+        **{
+            ib.POOL_KEY: "allocated",
+            ib.IDENTITY_KEY: "id-1",
+            ib.ALLOCATED_AT_KEY: datetime.now(UTC).isoformat(),
+        },
+    )
     backend = ib.IncusBackend()
     yield backend, fake, sent
     backend.close()
@@ -122,14 +155,24 @@ CID = "decoy-aaaaaaaa"
 
 
 def req(path, text="hi", **kw):
-    return InjectRequest(path=path, content_b64=base64.b64encode(text.encode()).decode(), **kw)
+    return InjectRequest(
+        path=path, content_b64=base64.b64encode(text.encode()).decode(), **kw
+    )
 
 
 # ---------------------------------------------------------------- inject
 def test_inject_applies_owner_group_mode_and_mtime(env):
     b, fake, _ = env
-    r = b.inject(CID, req("/home/deploy/n.txt", owner="deploy", group="deploy",
-                          mode="0640", mtime=datetime(2026, 1, 1, tzinfo=UTC)))
+    r = b.inject(
+        CID,
+        req(
+            "/home/deploy/n.txt",
+            owner="deploy",
+            group="deploy",
+            mode="0640",
+            mtime=datetime(2026, 1, 1, tzinfo=UTC),
+        ),
+    )
     assert r.ok and r.mtime_set is True
     f = fake.files["/home/deploy/n.txt"]
     assert (f["mode"], f["uid"], f["gid"]) == ("0640", 1000, 1000)
@@ -183,7 +226,9 @@ def test_inject_5mib_cap():
     InjectRequest(path="/tmp/a", content_b64=ok)
 
 
-@pytest.mark.parametrize("p", ["tmp/a", "/tmp/../etc/passwd", "/etc/passwd", "/tmp", "/tmp//a", "/tmp/a/"])
+@pytest.mark.parametrize(
+    "p", ["tmp/a", "/tmp/../etc/passwd", "/etc/passwd", "/tmp", "/tmp//a", "/tmp/a/"]
+)
 def test_inject_bad_paths(env, p):
     b, _, _ = env
     with pytest.raises(BackendError) as e:
@@ -216,7 +261,11 @@ def test_report_fields(env):
     assert r.container_id == CID and r.identity_id == "id-1"
     assert r.state == "running"
     assert r.uptime_s > 0
-    assert (r.resources.mem_bytes, r.resources.disk_bytes, r.resources.processes) == (1234, 5678, 7)
+    assert (r.resources.mem_bytes, r.resources.disk_bytes, r.resources.processes) == (
+        1234,
+        5678,
+        7,
+    )
 
 
 def test_report_unknown_is_not_found(env):
@@ -303,8 +352,10 @@ def test_destroy_never_touches_pool_members(env):
 def test_backstop_destroys_after_cap_and_retries_failed_destroys(env):
     b, fake, _ = env
     old = (datetime.now(UTC) - timedelta(seconds=b.max_age_s + 5)).isoformat()
-    fake.add("decoy-dddddddd", **{ib.POOL_KEY: "allocated", ib.IDENTITY_KEY: "old",
-                                  ib.ALLOCATED_AT_KEY: old})
+    fake.add(
+        "decoy-dddddddd",
+        **{ib.POOL_KEY: "allocated", ib.IDENTITY_KEY: "old", ib.ALLOCATED_AT_KEY: old},
+    )
     fake.add("decoy-eeeeeeee", **{ib.POOL_KEY: "destroying", ib.IDENTITY_KEY: "x"})
     b._backstop_once()
     assert "decoy-dddddddd" in fake.deleted and "decoy-eeeeeeee" in fake.deleted

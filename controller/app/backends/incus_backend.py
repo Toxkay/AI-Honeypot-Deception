@@ -70,7 +70,9 @@ def _incus(*args: str, timeout: int = 30) -> str:
     """Run `incus <args>` and return stdout. Never uses a shell."""
     cmd = [INCUS_BIN, *args]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(
+            cmd, check=False, capture_output=True, text=True, timeout=timeout
+        )
     except subprocess.TimeoutExpired:
         raise IncusError(f"timed out after {timeout}s: {' '.join(cmd)}")
     except OSError as e:
@@ -227,7 +229,9 @@ def _exec(name: str, *cmd: str, timeout: int = 30) -> str:
 
 
 def _yes(name: str, script: str, path: str) -> bool:
-    out = _exec(name, "sh", "-c", f"if {script}; then echo yes; else echo no; fi", "sh", path)
+    out = _exec(
+        name, "sh", "-c", f"if {script}; then echo yes; else echo no; fi", "sh", path
+    )
     return out.strip() == "yes"
 
 
@@ -247,7 +251,9 @@ def _missing_dirs(name: str, parent: str) -> list[str]:
             missing.append(current)
         elif not _is_dir(name, current):
             if _exists(name, current):
-                raise BackendError("inject_failed", f"{current} exists and is not a folder")
+                raise BackendError(
+                    "inject_failed", f"{current} exists and is not a folder"
+                )
             missing.append(current)
     return missing
 
@@ -264,7 +270,9 @@ def _resolve_id(name: str, kind: str, value: str) -> int:
     try:
         out = _exec(name, "getent", db, value)
     except IncusError:
-        raise BackendError("inject_failed", f"unknown {what} {value!r} in the container")
+        raise BackendError(
+            "inject_failed", f"unknown {what} {value!r} in the container"
+        )
     return int(out.strip().split(":")[2])
 
 
@@ -285,7 +293,9 @@ class IncusBackend:
         self._stop = threading.Event()
         self._inject_lock = threading.Lock()
         self._destroy_lock = threading.Lock()
-        threading.Thread(target=self._backstop_loop, name="backstop", daemon=True).start()
+        threading.Thread(
+            target=self._backstop_loop, name="backstop", daemon=True
+        ).start()
 
         try:
             for r in _list_decoys():  # leftovers from a crashed build
@@ -318,7 +328,9 @@ class IncusBackend:
             if pool == "destroying":  # a destroy that failed earlier: retry it
                 due = True
             elif pool == "allocated" and raw:
-                due = (now - datetime.fromisoformat(raw)).total_seconds() > self.max_age_s
+                due = (
+                    now - datetime.fromisoformat(raw)
+                ).total_seconds() > self.max_age_s
             else:
                 continue
             if due:
@@ -396,7 +408,9 @@ class IncusBackend:
         name, ip = self._take_warm(rows) or self._build_now()
 
         _incus("config", "set", name, f"{IDENTITY_KEY}={identity_id}")
-        _incus("config", "set", name, f"{ALLOCATED_AT_KEY}={datetime.now(UTC).isoformat()}")
+        _incus(
+            "config", "set", name, f"{ALLOCATED_AT_KEY}={datetime.now(UTC).isoformat()}"
+        )
         _incus("config", "set", name, f"{POOL_KEY}=allocated")
         emit(
             "container.allocated",
@@ -445,14 +459,35 @@ class IncusBackend:
             raise BackendError("path_exists", f"{path} already exists")
 
         try:
-            for d in missing:  # contract 3.2: parents get the file's uid/gid and mode 0750
-                _exec(name, "install", "-d", "-m", "0750", "-o", str(uid), "-g", str(gid), d)
+            for (
+                d
+            ) in missing:  # contract 3.2: parents get the file's uid/gid and mode 0750
+                _exec(
+                    name,
+                    "install",
+                    "-d",
+                    "-m",
+                    "0750",
+                    "-o",
+                    str(uid),
+                    "-g",
+                    str(gid),
+                    d,
+                )
             with tempfile.NamedTemporaryFile() as f:  # temp file is 0600 on the host
                 f.write(data)
                 f.flush()
                 _incus(
-                    "file", "push", f.name, f"{name}{path}",
-                    "--uid", str(uid), "--gid", str(gid), "--mode", req.mode,
+                    "file",
+                    "push",
+                    f.name,
+                    f"{name}{path}",
+                    "--uid",
+                    str(uid),
+                    "--gid",
+                    str(gid),
+                    "--mode",
+                    req.mode,
                     timeout=60,
                 )
         except IncusError:
@@ -487,7 +522,9 @@ class IncusBackend:
             raise BackendError("backend_unavailable", str(e))
         pool = row.get("config", {}).get(POOL_KEY) if row else None
         if pool == "destroying" and not allow_destroying:
-            raise BackendError("not_found", f"container {container_id} is being destroyed")
+            raise BackendError(
+                "not_found", f"container {container_id} is being destroyed"
+            )
         if pool not in ("allocated", "destroying"):
             raise BackendError("not_found", f"unknown container {container_id}")
         return row
@@ -507,7 +544,11 @@ class IncusBackend:
         if row["status"] == "Running" and not started.startswith("1970"):
             uptime = max(
                 0,
-                int((datetime.now(UTC) - datetime.fromisoformat(started)).total_seconds()),
+                int(
+                    (
+                        datetime.now(UTC) - datetime.fromisoformat(started)
+                    ).total_seconds()
+                ),
             )
         return ReportResponse(
             container_id=container_id,
@@ -536,7 +577,9 @@ class IncusBackend:
             if not row:
                 return DestroyResponse(destroyed=True, diff_saved=False)  # idempotent
             if row["config"].get(POOL_KEY) not in ("allocated", "destroying"):
-                raise BackendError("not_found", "not an allocated decoy")  # never touch pool members
+                raise BackendError(
+                    "not_found", "not an allocated decoy"
+                )  # never touch pool members
             identity = row["config"].get(IDENTITY_KEY)
 
             try:  # 1. refuse new injects
@@ -582,9 +625,15 @@ class IncusBackend:
                 timeout=60,
                 check=True,
             )
-            kinds = {"M": 0, "+": 1, "-": 2, "R": 0}  # same Kind numbers as the Docker diff
+            kinds = {
+                "M": 0,
+                "+": 1,
+                "-": 2,
+                "R": 0,
+            }  # same Kind numbers as the Docker diff
             items = []
             for line in r.stdout.splitlines():
+<<<<<<< HEAD
                 parts = line.split("\t")
                 if len(parts) < 3:
                     continue
@@ -602,6 +651,14 @@ class IncusBackend:
 
             if not items:  # a used container always changes something
                 raise IncusError(f"zfs diff gave no usable lines: {r.stdout[:200]!r}")
+=======
+                parts = line.split("\t")  # time, change, path
+                i = parts[2].find("/rootfs/") if len(parts) > 2 else -1
+                if i >= 0:
+                    items.append(
+                        {"Path": parts[2][i + 7 :], "Kind": kinds.get(parts[1], 0)}
+                    )
+>>>>>>> 88248e26219980b24c7865c02ffdfe0bfa74b466
             os.makedirs(self.evidence_dir, exist_ok=True)
             with open(os.path.join(self.evidence_dir, f"{name}.diff.json"), "w") as f:
                 json.dump(items, f)
