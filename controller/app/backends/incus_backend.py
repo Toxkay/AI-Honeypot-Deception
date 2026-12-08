@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.request
 
+from ..events import emit
 from ..errors import BackendError
 from ..models import (
     AllocateResponse,
@@ -218,7 +219,65 @@ class IncusBackend:
 
     # The five contract methods. allocate is next (Step 4d); the rest come later.
     def allocate(self, identity_id: str) -> AllocateResponse:
-        raise NotImplementedError("IncusBackend is built in Phase 1")
+        with self._lock:
+            try:
+                resp = self._allocate(identity_id)
+            except IncusError as e:
+                raise BackendError("allocate_failed", str(e))
+        self._wake.set()  # refill the pool in the background
+        return resp
+
+    def _allocate(self, identity_id: str) -> AllocateResponse:
+        rows = _list_decoys()
+        owned = [r for r in rows if r["config"].get(POOL_KEY) == "allocated"]
+
+        mine = next(
+            (r for r in owned if r["config"].get(IDENTITY_KEY) == identity_id), None
+        )
+        if mine is not None:
+            ip = _ip_of(mine)
+            if mine["status"] == "Running" and ip:
+                emit("container.allocated", identity_id,
+                     {"container_id": mine["name"], "reused": True})
+                return AllocateResponse(
+                    container_id=mine["name"], ip=ip, ssh_port=22, reused=True
+                )
+            log.warning("replacing stale container %s", mine["name"])
+            _delete(mine["name"])  # stale: stopped, or no address
+            owned.remove(mine)
+
+        running = [r for r in owned if r["status"] == "Running"]
+        if len(running) >= self.max_containers:
+            raise BackendError(
+                "pool_empty",
+                f"already at the maximum of {self.max_containers} containers",
+            )
+
+        name, ip = self._take_warm(rows) or self._build_now()
+
+        _incus("config", "set", name, f"{IDENTITY_KEY}={identity_id}")
+        _incus("config", "set", name, f"{POOL_KEY}=allocated")
+        emit("container.allocated", identity_id,
+             {"container_id": name, "reused": False})
+        return AllocateResponse(container_id=name, ip=ip, ssh_port=22, reused=False)
+
+    def _take_warm(self, rows: list[dict]) -> tuple[str, str] | None:
+        """A warm container that still answers, or None."""
+        for r in rows:
+            if r["config"].get(POOL_KEY) != "warm" or r["status"] != "Running":
+                continue
+            ip = _ip_of(r)
+            if ip and _ssh_ready(ip) and _healthz_ok(ip):
+                return r["name"], ip
+            log.warning("warm container %s failed its check, removing", r["name"])
+            _delete(r["name"])
+        return None
+
+    def _build_now(self) -> tuple[str, str]:
+        """The pool was empty: build one right now."""
+        log.warning("pool empty, building a container on demand")
+        name = _create_warm()
+        return name, _ip_of(_row(name))
 
     def inject(self, container_id: str, req: InjectRequest) -> InjectResponse:
         raise NotImplementedError("IncusBackend is built in Phase 1")
