@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.request
 from datetime import UTC, datetime
+from typing import Any
 
 from ..errors import BackendError
 from ..events import emit
@@ -265,6 +266,12 @@ def _resolve_id(name: str, kind: str, value: str) -> int:
     except IncusError:
         raise BackendError("inject_failed", f"unknown {what} {value!r} in the container")
     return int(out.strip().split(":")[2])
+
+
+def _rootfs_rel(p: str) -> str | None:
+    """Turn a host path from `zfs diff` into the path seen inside the container."""
+    i = p.find("/rootfs/")
+    return p[i + 7 :] if i >= 0 else None  # "/rootfs" is 7 chars, keeps the leading "/"
 
 
 class IncusBackend:
@@ -558,11 +565,18 @@ class IncusBackend:
             return DestroyResponse(destroyed=True, diff_saved=diff_saved)
 
     def _save_diff(self, name: str, identity) -> bool:
+        """Changes since the baseline snapshot, written to EVIDENCE_DIR.
+
+        `zfs diff -H -t` prints tab-separated lines:
+            <time>  <change>  <path>              (change is M, +, -)
+            <time>  R         <old path>  <new path>
+        Without -t there is no time column, which made every line get skipped.
+        """
         try:
             if not ZFS_DATASET:
                 raise IncusError("ZFS_CONTAINERS_DATASET is not set")
             r = subprocess.run(
-                ["zfs", "diff", "-H", f"{ZFS_DATASET}/{name}@snapshot-{BASELINE}"],
+                ["zfs", "diff", "-H", "-t", f"{ZFS_DATASET}/{name}@snapshot-{BASELINE}"],
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -571,10 +585,23 @@ class IncusBackend:
             kinds = {"M": 0, "+": 1, "-": 2, "R": 0}  # same Kind numbers as the Docker diff
             items = []
             for line in r.stdout.splitlines():
-                parts = line.split("\t")  # time, change, path
-                i = parts[2].find("/rootfs/") if len(parts) > 2 else -1
-                if i >= 0:
-                    items.append({"Path": parts[2][i + 7 :], "Kind": kinds.get(parts[1], 0)})
+                parts = line.split("\t")
+                if len(parts) < 3:
+                    continue
+                ts, change, path = parts[0], parts[1], _rootfs_rel(parts[2])
+                if path is None:
+                    continue
+                item: dict[str, Any] = {"Path": path, "Kind": kinds.get(change, 0)}
+                try:
+                    item["Time"] = float(ts)
+                except ValueError:
+                    pass
+                if change == "R" and len(parts) > 3:
+                    item["NewPath"] = _rootfs_rel(parts[3])
+                items.append(item)
+
+            if not items:  # a used container always changes something
+                raise IncusError(f"zfs diff gave no usable lines: {r.stdout[:200]!r}")
             os.makedirs(self.evidence_dir, exist_ok=True)
             with open(os.path.join(self.evidence_dir, f"{name}.diff.json"), "w") as f:
                 json.dump(items, f)
