@@ -18,16 +18,19 @@ import tempfile
 import threading
 import time
 import urllib.request
+from datetime import UTC, datetime
 
-from ..events import emit
 from ..errors import BackendError
+from ..events import emit
 from ..models import (
     AllocateResponse,
+    ContainerSummary,
     DestroyResponse,
     InjectRequest,
     InjectResponse,
     ListContainersResponse,
     ReportResponse,
+    Resources,
 )
 from ..paths import is_container_id
 
@@ -109,6 +112,21 @@ def _row(name: str) -> dict:
     return next((r for r in _list_decoys() if r["name"] == name), {})
 
 
+def _cpu_ns(row: dict) -> int:
+    return int(((row.get("state") or {}).get("cpu") or {}).get("usage", 0) or 0)
+
+
+def _state_of(row: dict) -> str:
+    if row["config"].get(POOL_KEY) == "destroying":
+        return "destroying"
+    if row["status"] == "Running":
+        return "running" if _ip_of(row) else "starting"
+    return "starting" if row["status"] == "Starting" else "stopped"
+
+def _iso(raw: str) -> str:
+    return datetime.fromisoformat(raw).astimezone(UTC).isoformat()
+
+
 def _ssh_ready(ip: str) -> bool:
     """sshd sends its banner as soon as we connect."""
     try:
@@ -135,10 +153,32 @@ def _install_proxy_key(name: str, key: str) -> None:
         for user in SSH_USERS:
             entry = _incus("exec", name, "--", "getent", "passwd", user).strip()
             uid, gid = entry.split(":")[2:4]  # name:x:uid:gid:...
-            _incus("exec", name, "--", "install", "-d", "-m", "0700",
-                   "-o", uid, "-g", gid, f"/home/{user}/.ssh")
-            _incus("file", "push", f.name, f"{name}/home/{user}/.ssh/authorized_keys",
-                   "--uid", uid, "--gid", gid, "--mode", "0600")
+            _incus(
+                "exec",
+                name,
+                "--",
+                "install",
+                "-d",
+                "-m",
+                "0700",
+                "-o",
+                uid,
+                "-g",
+                gid,
+                f"/home/{user}/.ssh",
+            )
+            _incus(
+                "file",
+                "push",
+                f.name,
+                f"{name}/home/{user}/.ssh/authorized_keys",
+                "--uid",
+                uid,
+                "--gid",
+                gid,
+                "--mode",
+                "0600",
+            )
 
 
 def _delete(name: str) -> None:
@@ -153,8 +193,15 @@ def _create_warm() -> str:
     key = _proxy_key()  # fail early, before creating anything
     name = "decoy-" + secrets.token_hex(4)
     try:
-        _incus("init", GOLDEN_IMAGE, name, "-p", DECOY_PROFILE,
-               "-c", f"{POOL_KEY}=creating")
+        _incus(
+            "init",
+            GOLDEN_IMAGE,
+            name,
+            "-p",
+            DECOY_PROFILE,
+            "-c",
+            f"{POOL_KEY}=creating",
+        )
         _incus("start", name)
         ip = _wait(lambda: _ip_of(_row(name)), "an IP address")
         _wait(lambda: _ssh_ready(ip), "sshd")
@@ -210,14 +257,14 @@ class IncusBackend:
                 log.warning("removing dead warm container %s", r["name"])
                 _delete(r["name"])
         warm = [
-            r for r in rows
+            r
+            for r in rows
             if r["config"].get(POOL_KEY) == "warm" and r["status"] == "Running"
         ]
         for _ in range(self.pool_size - len(warm)):
             log.info("pool: building warm container")
             _create_warm()
 
-    # The five contract methods. allocate is next (Step 4d); the rest come later.
     def allocate(self, identity_id: str) -> AllocateResponse:
         with self._lock:
             try:
@@ -237,8 +284,11 @@ class IncusBackend:
         if mine is not None:
             ip = _ip_of(mine)
             if mine["status"] == "Running" and ip:
-                emit("container.allocated", identity_id,
-                     {"container_id": mine["name"], "reused": True})
+                emit(
+                    "container.allocated",
+                    identity_id,
+                    {"container_id": mine["name"], "reused": True},
+                )
                 return AllocateResponse(
                     container_id=mine["name"], ip=ip, ssh_port=22, reused=True
                 )
@@ -257,8 +307,11 @@ class IncusBackend:
 
         _incus("config", "set", name, f"{IDENTITY_KEY}={identity_id}")
         _incus("config", "set", name, f"{POOL_KEY}=allocated")
-        emit("container.allocated", identity_id,
-             {"container_id": name, "reused": False})
+        emit(
+            "container.allocated",
+            identity_id,
+            {"container_id": name, "reused": False},
+        )
         return AllocateResponse(container_id=name, ip=ip, ssh_port=22, reused=False)
 
     def _take_warm(self, rows: list[dict]) -> tuple[str, str] | None:
@@ -282,11 +335,75 @@ class IncusBackend:
     def inject(self, container_id: str, req: InjectRequest) -> InjectResponse:
         raise NotImplementedError("IncusBackend is built in Phase 1")
 
+    def _get(self, container_id: str, allow_destroying: bool = False) -> dict:
+        if not is_container_id(container_id):
+            raise BackendError("not_found", f"unknown container {container_id}")
+        try:
+            row = _row(container_id)
+        except IncusError as e:
+            raise BackendError("backend_unavailable", str(e))
+        pool = row.get("config", {}).get(POOL_KEY) if row else None
+        if pool == "destroying" and not allow_destroying:
+            raise BackendError("not_found", f"container {container_id} is being destroyed")
+        if pool not in ("allocated", "destroying"):
+            raise BackendError("not_found", f"unknown container {container_id}")
+        return row
+
     def report(self, container_id: str) -> ReportResponse:
-        raise NotImplementedError("IncusBackend is built in Phase 1")
+        row = self._get(container_id, allow_destroying=True)
+        try:
+            first = _cpu_ns(row)
+            time.sleep(0.5)  # cpu usage is a running total, so take two samples
+            row = _row(container_id) or row
+        except IncusError as e:
+            raise BackendError("backend_unavailable", str(e))
+        state = row.get("state") or {}
+        cpu_pct = max(0.0, (_cpu_ns(row) - first) / 0.5e9 * 100)
+        started = row.get("last_used_at") or ""
+        uptime = 0
+        if row["status"] == "Running" and not started.startswith("1970"):
+            uptime = max(
+                0,
+                int((datetime.now(UTC) - datetime.fromisoformat(started)).total_seconds()),
+            )
+        return ReportResponse(
+            container_id=container_id,
+            identity_id=row["config"].get(IDENTITY_KEY, ""),
+            state=_state_of(row),
+            created_at=_iso(row["created_at"]),
+            uptime_s=uptime,
+            resources=Resources(
+                cpu_pct=round(cpu_pct, 1),
+                mem_bytes=int((state.get("memory") or {}).get("usage", 0) or 0),
+                disk_bytes=int(
+                    ((state.get("disk") or {}).get("root") or {}).get("usage", 0) or 0
+                ),
+                processes=int(state.get("processes", 0) or 0),
+            ),
+        )
 
     def destroy(self, container_id: str) -> DestroyResponse:
         raise NotImplementedError("IncusBackend is built in Phase 1")
 
     def list_containers(self) -> ListContainersResponse:
-        raise NotImplementedError("IncusBackend is built in Phase 1")
+        try:
+            rows = _list_decoys()
+        except IncusError as e:
+            raise BackendError("list_failed", str(e))
+        items = []
+        for r in rows:
+            if r["config"].get(POOL_KEY) != "allocated" or r["status"] != "Running":
+                continue
+            ip = _ip_of(r)
+            if not ip:
+                continue
+            items.append(
+                ContainerSummary(
+                    container_id=r["name"],
+                    identity_id=r["config"].get(IDENTITY_KEY, ""),
+                    ip=ip,
+                    state="running",
+                    created_at=_iso(r["created_at"]),
+                )
+            )
+        return ListContainersResponse(containers=items)
