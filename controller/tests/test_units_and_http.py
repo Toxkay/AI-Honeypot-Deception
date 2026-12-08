@@ -165,12 +165,15 @@ def test_http_incus_unknown_container_is_404(monkeypatch):
     from app.backends import incus_backend
 
     monkeypatch.setenv("POOL_SIZE", "0")  # the pool builds nothing
-    monkeypatch.setattr(incus_backend, "_list_decoys", lambda: [])  # never calls incus
+    monkeypatch.setattr(incus_backend, "_list_decoys", list)  # never calls incus
     backend = incus_backend.IncusBackend()
     try:
         client = TestClient(create_app(backend))
         body = {"path": "/home/x.txt", "content_b64": "eA=="}
-        assert client.post("/containers/decoy-0000a001/inject", json=body).status_code == 404
+        assert (
+            client.post("/containers/decoy-0000a001/inject", json=body).status_code
+            == 404
+        )
         assert client.get("/containers").json() == {"containers": []}
         assert client.get("/containers/decoy-0000a001/report").status_code == 404
         r = client.delete("/containers/decoy-0000a001")  # idempotent
