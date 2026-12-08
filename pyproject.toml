@@ -22,3 +22,6 @@ pythonpath = [".", "controller"]
 
 [tool.ruff]
 src = [".", "controller"]
+
+[tool.pyrefly]
+search-path = ["controller"]
