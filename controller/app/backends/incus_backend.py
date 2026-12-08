@@ -7,16 +7,19 @@ Notes from the Phase 0 spike (see spike-results.md):
 - store the identity with `incus config set <name> user.identity_id=<id>`
 """
 
-import json
-import os
-import subprocess
 import http.client
+import json
+import logging
+import os
 import secrets
 import socket
+import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 
+from ..errors import BackendError
 from ..models import (
     AllocateResponse,
     DestroyResponse,
@@ -27,13 +30,30 @@ from ..models import (
 )
 from ..paths import is_container_id
 
+log = logging.getLogger("backend.incus")
+
 INCUS_BIN = os.getenv("INCUS_BIN", "incus")
-POOL_KEY = "user.pool"             # "warm" or "allocated"
+GOLDEN_IMAGE = os.getenv("GOLDEN_IMAGE", "golden-base")
+DECOY_PROFILE = os.getenv("DECOY_PROFILE", "decoy")
+POOL_KEY = "user.pool"  # "creating", "warm" or "allocated"
 IDENTITY_KEY = "user.identity_id"  # who owns this container
+SSH_USERS = ("deploy", "admin", "backup")
+KEY_TYPES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")
 
 
 class IncusError(Exception):
     """An incus command failed, timed out, or could not be started."""
+
+
+def _int_env(name: str, default: int, minimum: int) -> int:
+    raw = os.getenv(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a whole number, got {raw!r}")
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}, got {value}")
+    return value
 
 
 def _incus(*args: str, timeout: int = 30) -> str:
@@ -63,11 +83,6 @@ def _ip_of(row: dict) -> str:
         if addr.get("family") == "inet" and addr.get("scope") == "global":
             return addr["address"]
     return ""
-
-GOLDEN_IMAGE = os.getenv("GOLDEN_IMAGE", "golden-base")
-DECOY_PROFILE = os.getenv("DECOY_PROFILE", "decoy")
-SSH_USERS = ("deploy", "admin", "backup")
-KEY_TYPES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")
 
 
 def _proxy_key() -> str:
@@ -150,7 +165,58 @@ def _create_warm() -> str:
         raise
     return name
 
+
 class IncusBackend:
+    def __init__(self):
+        self.pool_size = _int_env("POOL_SIZE", 2, 0)
+        self.max_containers = _int_env("MAX_CONTAINERS", 2, 1)
+        self._lock = threading.Lock()  # allocate: one container per identity
+        self._wake = threading.Event()  # "please check the pool now"
+        self._stop = threading.Event()
+        try:
+            for r in _list_decoys():  # leftovers from a crashed build
+                if r["config"].get(POOL_KEY) == "creating":
+                    _delete(r["name"])
+        except IncusError as e:
+            raise BackendError("backend_unavailable", str(e))
+        self._thread = threading.Thread(
+            target=self._refill_loop, name="pool-refill", daemon=True
+        )
+        self._thread.start()
+        self._wake.set()  # fill the pool right away
+
+    def close(self) -> None:
+        """Stop the refill thread (used by tests)."""
+        self._stop.set()
+        self._wake.set()
+
+    def _refill_loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait(timeout=30)  # woken by allocate, or every 30 s
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            try:
+                self._refill_once()
+            except Exception as e:  # noqa: BLE001 - the thread must survive anything
+                log.warning("pool refill failed: %s", e)
+                self._stop.wait(5)  # back off before the next try
+
+    def _refill_once(self) -> None:
+        rows = _list_decoys()
+        for r in rows:  # a warm container that is not running is useless
+            if r["config"].get(POOL_KEY) == "warm" and r["status"] != "Running":
+                log.warning("removing dead warm container %s", r["name"])
+                _delete(r["name"])
+        warm = [
+            r for r in rows
+            if r["config"].get(POOL_KEY) == "warm" and r["status"] == "Running"
+        ]
+        for _ in range(self.pool_size - len(warm)):
+            log.info("pool: building warm container")
+            _create_warm()
+
+    # The five contract methods. allocate is next (Step 4d); the rest come later.
     def allocate(self, identity_id: str) -> AllocateResponse:
         raise NotImplementedError("IncusBackend is built in Phase 1")
 
