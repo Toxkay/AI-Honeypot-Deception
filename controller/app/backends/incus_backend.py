@@ -10,6 +10,12 @@ Notes from the Phase 0 spike (see spike-results.md):
 import json
 import os
 import subprocess
+import http.client
+import secrets
+import socket
+import tempfile
+import time
+import urllib.request
 
 from ..models import (
     AllocateResponse,
@@ -58,6 +64,91 @@ def _ip_of(row: dict) -> str:
             return addr["address"]
     return ""
 
+GOLDEN_IMAGE = os.getenv("GOLDEN_IMAGE", "golden-base")
+DECOY_PROFILE = os.getenv("DECOY_PROFILE", "decoy")
+SSH_USERS = ("deploy", "admin", "backup")
+KEY_TYPES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")
+
+
+def _proxy_key() -> str:
+    """The proxy's public key from PROXY_PUBLIC_KEY. One line, known key type."""
+    key = os.getenv("PROXY_PUBLIC_KEY", "").strip()
+    if not key or "\n" in key or "\r" in key or not key.startswith(KEY_TYPES):
+        raise IncusError("PROXY_PUBLIC_KEY must be one OpenSSH public key line")
+    return key
+
+
+def _wait(check, what: str, timeout: float = 20.0, interval: float = 0.5):
+    """Call check() until it returns something truthy, or give up."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(interval)
+    raise IncusError(f"timed out waiting for {what}")
+
+
+def _row(name: str) -> dict:
+    return next((r for r in _list_decoys() if r["name"] == name), {})
+
+
+def _ssh_ready(ip: str) -> bool:
+    """sshd sends its banner as soon as we connect."""
+    try:
+        with socket.create_connection((ip, 22), timeout=2) as s:
+            s.settimeout(2)
+            return s.recv(64).startswith(b"SSH-")
+    except OSError:
+        return False
+
+
+def _healthz_ok(ip: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{ip}/healthz", timeout=2) as r:
+            return r.status == 200 and r.read(16).strip() == b"ok"
+    except (OSError, http.client.HTTPException):
+        return False
+
+
+def _install_proxy_key(name: str, key: str) -> None:
+    """authorized_keys for each login user: dir 0700, file 0600, owned by that user."""
+    with tempfile.NamedTemporaryFile("w", suffix=".pub") as f:
+        f.write(key + "\n")
+        f.flush()
+        for user in SSH_USERS:
+            entry = _incus("exec", name, "--", "getent", "passwd", user).strip()
+            uid, gid = entry.split(":")[2:4]  # name:x:uid:gid:...
+            _incus("exec", name, "--", "install", "-d", "-m", "0700",
+                   "-o", uid, "-g", gid, f"/home/{user}/.ssh")
+            _incus("file", "push", f.name, f"{name}/home/{user}/.ssh/authorized_keys",
+                   "--uid", uid, "--gid", gid, "--mode", "0600")
+
+
+def _delete(name: str) -> None:
+    try:
+        _incus("delete", "-f", name)
+    except IncusError:
+        pass  # best effort: this runs while cleaning up another failure
+
+
+def _create_warm() -> str:
+    """Build one ready-to-hand-out container and return its name."""
+    key = _proxy_key()  # fail early, before creating anything
+    name = "decoy-" + secrets.token_hex(4)
+    try:
+        _incus("init", GOLDEN_IMAGE, name, "-p", DECOY_PROFILE,
+               "-c", f"{POOL_KEY}=creating")
+        _incus("start", name)
+        ip = _wait(lambda: _ip_of(_row(name)), "an IP address")
+        _wait(lambda: _ssh_ready(ip), "sshd")
+        _wait(lambda: _healthz_ok(ip), "/healthz")
+        _install_proxy_key(name, key)
+        _incus("config", "set", name, f"{POOL_KEY}=warm")  # last: now it is claimable
+    except Exception:
+        _delete(name)
+        raise
+    return name
 
 class IncusBackend:
     def allocate(self, identity_id: str) -> AllocateResponse:
