@@ -6,6 +6,7 @@ import threading
 
 from docker.errors import DockerException
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .backends import get_backend
@@ -29,18 +30,41 @@ def create_app(backend=None) -> FastAPI:
     init_lock = threading.Lock()
 
     def backend_():
-        with init_lock:  # two first requests must not both build a backend
-            if app.state.backend is None:
-                try:
-                    app.state.backend = get_backend()
-                except (DockerException, OSError) as exc:
-                    raise BackendError(
-                        "backend_unavailable",
-                        "Docker is not reachable. Is it installed and running, and is "
-                        "your user in the 'docker' group? Check with: docker ps "
-                        f"({exc.__class__.__name__})",
-                    )
+        if app.state.backend is None:
+            with init_lock:  # two first requests must not both build a backend
+                if app.state.backend is None:
+                    kind = os.getenv("BACKEND", "docker")
+                    try:
+                        app.state.backend = get_backend()
+                    except (DockerException, OSError) as exc:
+                        raise BackendError(
+                            "backend_unavailable",
+                            f"Backend '{kind}' is not reachable ({exc.__class__.__name__}). "
+                            "If using Docker, verify the daemon is running and your user "
+                            "is in the 'docker' group (`docker ps`).",
+                        )
         return app.state.backend
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = first.get("loc", [])
+        is_path = bool(loc) and loc[0] == "path"
+        field = (
+            ".".join(str(x) for x in loc[1:])
+            if len(loc) > 1
+            else (str(loc[0]) if loc else "body")
+        )
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "code": "path_invalid" if is_path else "invalid_request",
+                    "message": f"{field}: {first.get('msg', 'invalid request')}",
+                    "retryable": False,
+                }
+            },
+        )
 
     @app.exception_handler(BackendError)
     async def _backend_error(_: Request, exc: BackendError):
