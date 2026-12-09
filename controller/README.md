@@ -1,243 +1,411 @@
-# Controller (Backend contract)
+# Controller
 
-FastAPI service (`app.main:app`) that implements the Backend contract
-(`allocate`, `inject`, `report`, `destroy`, `list_containers`) plus `/health`.
-There are two backends, picked with `BACKEND`:
+The controller is a FastAPI service that implements the **Backend contract**: the only way anything in the system touches a decoy container. The Edge (A) and the injector (C) call it over HTTP. They never talk to Docker or Incus directly.
 
-- `docker` (default) is a development stand-in.
-- `incus` runs real decoys. Phase 1 status: `allocate` and the warm pool are
-  done. The other four methods still raise `NotImplementedError` and answer
-  HTTP `501`.
+| Operation | HTTP | Purpose |
+| --- | --- | --- |
+| allocate | `POST /allocate` | Give an identity a container (one per identity) |
+| inject | `POST /containers/{id}/inject` | Add one file to a running container |
+| report | `GET /containers/{id}/report` | State, uptime and resource counters |
+| destroy | `DELETE /containers/{id}` | Save the filesystem diff, then delete |
+| list | `GET /containers` | List live allocated containers |
+| health | `GET /health` | Controller is up, and whether the runtime answers |
 
-The Docker stand-in is NOT a real decoy: no init system, no `sshd`, no real
-isolation, and no disk limit (containers are created with `1g` memory limit,
-`2` CPUs, `512` PIDs limit, and `sleep infinity`). Never use it for cage tests.
+Two backends implement the same interface, chosen with `BACKEND`:
 
-## Layout
+| `BACKEND` | What it is | Status |
+| --- | --- | --- |
+| `docker` (default) | Development stand-in. **Not a real decoy**: no init system, no sshd, no real isolation, no disk limit. Never use it for cage tests. | Complete |
+| `incus` | Real Debian 12 system containers cloned from `golden-base` on ZFS. | `allocate`, warm pool, `inject`, `report`, `destroy`, `list` and the 2-hour backstop are implemented and verified on a real host |
 
-- `app/main.py` — FastAPI app factory (`create_app`), HTTP routes, and error handlers. The backend is created on the first request, under a lock
-- `app/models.py` — Pydantic request/response schemas and input validation
-- `app/errors.py` — `BackendError` and contract error codes
-- `app/paths.py` — path normalization/allowlist validation and `decoy-<8 hex>` ID check
-- `app/events.py` — lifecycle events in D's envelope (`schema_version` `"1.0"`, `door` `internal`). Only `container_allocated` and `container_destroyed` are published, to the Redis stream `events` when `REDIS_URL` is set; other events are log-only until D adds their types
-- `app/backends/base.py` — `Backend` `Protocol` interface
-- `app/backends/docker_backend.py` — `DockerBackend` development stand-in
-- `app/backends/incus_backend.py` — `IncusBackend`: `allocate` and the warm pool are implemented; `inject`, `report`, `destroy` and `list_containers` are stubs
-- `tests/` — contract (`test_contract.py`), failure-path (`test_fake_only.py`), and unit/HTTP (`test_units_and_http.py`) suites
+## Contents
 
-## Run
+1. [Quick start (Docker, any Linux machine)](#1-quick-start-docker-any-linux-machine)
+2. [Run with Incus (real decoys)](#2-run-with-incus-real-decoys)
+3. [Try every operation](#3-try-every-operation)
+4. [Settings](#4-settings)
+5. [Errors](#5-errors)
+6. [Events](#6-events)
+7. [Tests](#7-tests)
+8. [How it works](#8-how-it-works)
+9. [Troubleshooting](#9-troubleshooting)
+10. [Known gaps](#10-known-gaps)
+11. [Layout](#11-layout)
 
-### Prerequisites (Linux + Docker)
+---
+
+## 1. Quick start (Docker, any Linux machine)
+
+Use this to try the API without an Incus host. Python 3.12 or newer is required.
 
 ```bash
-sudo apt update
-sudo apt install -y docker.io docker-compose-v2
+# 1. Docker must work for your user
+sudo apt update && sudo apt install -y docker.io
 sudo systemctl enable --now docker
 sudo usermod -aG docker $USER && newgrp docker
-docker run --rm hello-world        # must succeed before retrying the controller
-```
+docker run --rm hello-world            # must succeed before you continue
 
-### Local (venv + pip)
-
-```bash
+# 2. Clone and install (from the repo root)
+git clone https://github.com/Toxkay/AI-Honeypot-Deception.git
+cd AI-Honeypot-Deception
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-BACKEND=docker uvicorn app.main:app --port 8000
+pip install -r controller/requirements.txt
+
+# 3. Run (exactly one worker, from the repo root)
+BACKEND=docker uvicorn controller.app.main:app --port 8000
 ```
 
-### Local (uv from repo root)
-
-```bash
-uv sync
-BACKEND=docker uv run --directory controller uvicorn app.main:app --port 8000
-```
-
-### Docker Compose (from repo root)
-
-```bash
-docker compose up --build controller
-```
-
-This builds `controller/Dockerfile`, exposes `127.0.0.1:8000`, mounts
-`/var/run/docker.sock`, and persists diffs to `./evidence` (`EVIDENCE_DIR=/evidence`).
-
-### Incus (real decoys, on the Incus host)
-
-Needs the host described in [Incus backend](#incus-backend). From the repo root,
-with the virtualenv active and the dependencies installed:
-
-```bash
-export BACKEND=incus
-export PROXY_PUBLIC_KEY="$(cat /path/to/proxy.pub)"
-uvicorn controller.app.main:app --host 127.0.0.1 --port 8000
-curl -s localhost:8000/health      # must say "backend":"incus"; this also fills the pool
-```
-
-- Use exactly one worker (no `--workers`), because each worker would start its own pool refill thread.
-- If the port is taken (`address already in use`), find the owner with `ss -ltnp | grep :8000` and pick another port.
-
-## API
-
-| Method & Path | Purpose |
-| --- | --- |
-| `GET /health` | Service status, active `BACKEND` name, and whether the runtime answers (`backend_ready`). Status is `degraded` with a `detail` when it does not |
-| `POST /allocate` | Allocate or reuse a running decoy for `identity_id` (1–200 chars); replaces stale non-running containers |
-| `POST /containers/{container_id}/inject` | Inject a base64 file (max 5 MiB) with explicit `mode`, `owner`, `group`, and optional ISO 8601 `mtime` |
-| `GET /containers` | List currently running managed decoys (excludes stopped, unmanaged, and destroying containers) |
-| `GET /containers/{container_id}/report` | Return container state, timestamps, uptime, and CPU/memory/disk/PID stats |
-| `DELETE /containers/{container_id}` | Idempotent teardown: marks destroying, saves `c.diff()` to `<EVIDENCE_DIR>/<container_id>.diff.json`, then force-removes |
-
-With `BACKEND=incus`, only `/health` and `/allocate` work for now. The other
-routes answer `501 not_implemented`.
-
-### Example requests
+In a second terminal:
 
 ```bash
 curl -s localhost:8000/health
 # {"status":"ok","backend":"docker","backend_ready":true}
-
-curl -s -X POST localhost:8000/allocate -H 'content-type: application/json' \
-     -d '{"identity_id":"demo-1"}'
-# {"container_id":"decoy-3fa91c2e","ip":"172.17.0.2","ssh_port":22,"reused":false}
-
-B64=$(printf 'db pass hunter 2\n' | base64)
-curl -s -X POST localhost:8000/containers/decoy-3fa91c2e/inject -H 'content-type: application/json' \
-     -d "{\"path\":\"/home/notes.txt\",\"content_b64\":\"$B64\",\"mode\":\"0600\",
-          \"owner\":\"1001\",\"group\":\"1001\",\"mtime\":\"2026-10-12T09:14:00Z\"}"
-
-curl -s localhost:8000/containers
-curl -s localhost:8000/containers/decoy-3fa91c2e/report
-curl -s -X DELETE localhost:8000/containers/decoy-3fa91c2e
 ```
 
-## Settings (environment variables)
+Alternatives:
+
+```bash
+# with uv, from the repo root
+uv sync
+BACKEND=docker uv run uvicorn controller.app.main:app --port 8000
+
+# with Docker Compose, from the repo root (also starts Redis)
+docker compose up --build controller
+```
+
+Compose listens on `127.0.0.1:8000`, mounts `/var/run/docker.sock`, and writes diffs to `./evidence`.
+
+> Always start uvicorn **from the repo root** with `controller.app.main:app`. The controller imports `common/` (D's event schema), which only resolves from there.
+
+---
+
+## 2. Run with Incus (real decoys)
+
+### 2.1 Host requirements
+
+- Incus 6.0 or newer, with the `incus` command available to the user that runs the controller.
+- A ZFS storage pool (the diff evidence uses `zfs diff`).
+- Bridge `incusbr0` (10.77.0.1/24, NAT and DNS off), ACL `decoy-acl`, and profile `decoy` (2 CPU, 1 GiB RAM, 512 processes, 5 GiB disk).
+- An image with the alias **`golden-base`**: Debian 12, `sshd`, the accounts `deploy`, `admin`, `backup`, and a `/healthz` on port 80 that returns `ok`.
+- The controller must run **on the Incus host**. `decoy-acl` lets the host (10.77.0.1) reach decoys on ports 22, 80 and 443, which the controller uses for its readiness checks.
+- The `zfs diff` step needs root (or equivalent permission). The simplest way is to run the controller with `sudo`.
+
+Check the host before starting:
+
+```bash
+incus list                                  # incus works
+incus image list | grep golden-base         # the image alias exists
+incus profile list | grep decoy             # the profile exists
+incus network show incusbr0                 # ipv4.nat should be false
+zfs list | grep containers                  # note the dataset name, e.g. default/containers
+```
+
+### 2.2 Create a test key for the proxy
+
+The controller installs the proxy's **public** key for `deploy`, `admin` and `backup`. For testing, make one:
+
+```bash
+ssh-keygen -t ed25519 -N '' -f ~/proxy_test_key
+cat ~/proxy_test_key.pub                    # one line starting with ssh-ed25519
+```
+
+Keep it somewhere that survives a reboot (not `/tmp`).
+
+### 2.3 Start the controller
+
+From the repo root, with the virtualenv created in section 1:
+
+```bash
+sudo env BACKEND=incus \
+  PROXY_PUBLIC_KEY="$(cat ~/proxy_test_key.pub)" \
+  ZFS_CONTAINERS_DATASET=default/containers \
+  EVIDENCE_DIR=/var/lib/decoy-evidence \
+  MAX_SESSION_SECONDS=7200 \
+  .venv/bin/uvicorn controller.app.main:app --host 127.0.0.1 --port 8000
+```
+
+Notes:
+
+- Use **one worker** (no `--workers`). Each worker would start its own pool and backstop threads.
+- Call the venv's uvicorn by its full path, because `sudo` does not see your venv's `PATH`.
+- Pass the variables with `sudo env ...`. Plain `sudo -E` is sometimes blocked by the sudo configuration.
+- `ZFS_CONTAINERS_DATASET` must match your pool. Find it with `zfs list`. If it is wrong or unset, every destroy still deletes the container but reports `diff_saved: false`.
+
+### 2.4 Fill the pool
+
+The backend is created on the **first request**, so the pool starts empty until then:
+
+```bash
+curl -s localhost:8000/health
+# {"status":"ok","backend":"incus","backend_ready":true}
+watch -n 2 incus list
+```
+
+Within about a minute you should see two `decoy-xxxxxxxx` containers running with an IP on `10.77.0.0/24`. These are the warm pool. If nothing appears, read the controller's terminal for `pool refill failed: ...` and see [Troubleshooting](#9-troubleshooting).
+
+---
+
+## 3. Try every operation
+
+Set up shell variables once:
+
+```bash
+U=localhost:8000
+H='content-type: application/json'
+```
+
+### allocate
+
+```bash
+curl -s -XPOST $U/allocate -H "$H" -d '{"identity_id":"demo-1"}'
+# {"container_id":"decoy-3fa91c2e","ip":"10.77.0.3","ssh_port":22,"reused":false}
+CID=decoy-3fa91c2e          # use your own container_id
+```
+
+A second call for the same `identity_id` returns the same container with `"reused": true`. With Incus it returns in well under a second when the pool has a warm container.
+
+### inject
+
+```bash
+B64=$(printf 'db_password=Spring2026!\n' | base64)
+curl -s -XPOST $U/containers/$CID/inject -H "$H" -d "{
+  \"path\": \"/opt/backups/old/notes.txt\",
+  \"content_b64\": \"$B64\",
+  \"owner\": \"backup\", \"group\": \"backup\",
+  \"mode\": \"0640\",
+  \"mtime\": \"2026-11-01T09:00:00Z\"
+}"
+# {"ok":true,"path":"/opt/backups/old/notes.txt","mtime_set":true}
+```
+
+Check the result inside the container (Incus):
+
+```bash
+incus exec $CID -- stat -c '%a %U:%G %y %n' /opt/backups/old /opt/backups/old/notes.txt
+# 750 backup:backup 2026-11-01 09:00:00 ... /opt/backups/old        (new folder: 0750)
+# 640 backup:backup 2026-11-01 09:00:00 ... /opt/backups/old/notes.txt
+```
+
+Rules the backend enforces:
+
+| Rule | Result |
+| --- | --- |
+| Path must be absolute, normalized, no `..`, no null byte, inside `/home`, `/opt`, `/var/www`, `/srv`, `/tmp` | otherwise `422 path_invalid` |
+| Path reaches those folders through a symlink | `422 path_invalid` |
+| Target already exists (including a dangling symlink) | `409 path_exists`, nothing is changed |
+| Missing parent folders | created with the file's owner and group, mode `0750` |
+| Content over 5 MiB (decoded) | `422 invalid_request` |
+| Mode with setuid, setgid or sticky bits (`4755`, `2755`, `1777`) | `422 invalid_request` |
+| Unknown container, a pool member, or one being destroyed | `404 not_found` |
+| `mtime` | best effort, `mtime_set` says whether it applied. ctime and birth time **cannot** be backdated |
+
+The caller should always send `owner`, `group` and `mode` explicitly.
+
+### report
+
+```bash
+curl -s $U/containers/$CID/report
+# {"container_id":"decoy-3fa91c2e","identity_id":"demo-1","state":"running",
+#  "created_at":"2026-12-09T18:35:05+00:00","uptime_s":94,
+#  "resources":{"cpu_pct":0.0,"mem_bytes":52232192,"disk_bytes":3338240,"processes":13}}
+```
+
+`state` is `starting`, `running`, `stopped` or `destroying`. Compare with `incus info $CID` (processes and memory should match).
+
+### list
+
+```bash
+curl -s $U/containers
+# {"containers":[{"container_id":"decoy-3fa91c2e","identity_id":"demo-1","ip":"10.77.0.3","state":"running","created_at":"..."}]}
+```
+
+Only allocated, running containers appear. Warm pool members, stopped and destroying containers are not listed.
+
+### destroy
+
+```bash
+incus exec $CID -- touch /root/proof.txt        # make a change so the diff has content
+curl -s -XDELETE $U/containers/$CID
+# {"destroyed":true,"diff_saved":true}
+```
+
+Order of work: mark `destroying` (new injects get `not_found`), save the filesystem diff to `EVIDENCE_DIR/<container_id>.diff.json`, delete (even if the diff failed, then `diff_saved` is `false`), emit `container_destroyed`.
+
+It is idempotent. A second `DELETE` returns `{"destroyed":true,"diff_saved":false}` and emits no second event.
+
+The evidence file is readable by root only:
+
+```bash
+sudo ls /var/lib/decoy-evidence/
+sudo grep -E 'proof.txt|notes.txt' /var/lib/decoy-evidence/$CID.diff.json
+```
+
+### 2-hour backstop (Incus)
+
+The controller destroys any allocated container older than `MAX_SESSION_SECONDS` (default 7200) on its own, without any API call. A thread checks every 60 seconds. It also retries destroys that failed earlier (containers stuck in `destroying`). The allocation time is stored on the container, so this survives a controller restart.
+
+To test it quickly, restart the controller with `MAX_SESSION_SECONDS=60` (the minimum), allocate a container, and wait about 2 minutes. The container disappears, a new `.diff.json` appears, and the log shows `backstop: destroying decoy-...`. Restart with the normal value afterwards.
+
+---
+
+## 4. Settings
 
 | Variable | Backend | Default | Meaning |
 | --- | --- | --- | --- |
 | `BACKEND` | both | `docker` | `docker` or `incus` |
-| `MAX_CONTAINERS` | both | `2` | Docker: most decoys alive at once. Incus: most **allocated** containers running at once (warm ones in the pool do not count). Allocation beyond it returns `pool_empty` (503). Same value as `limits.max_containers` in A's `gate.yaml` |
-| `REDIS_URL` | both | unset | Redis for the `events` stream (compose sets it). Unset: events are logged only |
-| `DECOY_IMAGE` | docker | `debian:12` | Image used for decoys |
-| `DECOY_NETWORK` | docker | unset (default bridge) | Docker network to attach decoys to (compose can pass an internal one) |
-| `EVIDENCE_DIR` | docker | `/tmp/honey-evidence` | Where `destroy` saves the filesystem diff (Incus will use it once its `destroy` exists) |
-| `PROXY_PUBLIC_KEY` | incus | none, **required** | The proxy's OpenSSH public key, one line (`ssh-ed25519 ...`). Installed for `deploy`, `admin` and `backup` |
+| `MAX_CONTAINERS` | both | `2` | Most allocated decoys alive at once (warm pool members do not count). More returns `pool_empty` (503). Same value as `limits.max_containers` in A's `gate.yaml` |
+| `REDIS_URL` | both | unset | Redis for the `events` stream, e.g. `redis://127.0.0.1:6379`. Unset: events are logged only |
+| `EVIDENCE_DIR` | both | Docker `/tmp/honey-evidence`, Incus `/var/lib/decoy-evidence` | Where destroy saves the diff |
+| `DECOY_IMAGE` | docker | `debian:12` | Image for Docker decoys |
+| `DECOY_NETWORK` | docker | unset | Docker network to attach decoys to |
+| `PROXY_PUBLIC_KEY` | incus | **required** | The proxy's OpenSSH public key, one line (`ssh-ed25519 ...`). Installed for `deploy`, `admin`, `backup` |
+| `ZFS_CONTAINERS_DATASET` | incus | unset | ZFS dataset holding the containers, e.g. `default/containers`. Needed for the diff. Unset means `diff_saved: false` |
+| `MAX_SESSION_SECONDS` | incus | `7200` | Hard cap for the backstop. Minimum 60 |
 | `POOL_SIZE` | incus | `2` | Warm containers kept ready (0 or more) |
 | `GOLDEN_IMAGE` | incus | `golden-base` | Incus image to clone |
-| `DECOY_PROFILE` | incus | `decoy` | Incus profile applied to clones |
-| `INCUS_BIN` | incus | `incus` | Path to the `incus` binary |
+| `DECOY_PROFILE` | incus | `decoy` | Incus profile for clones |
+| `INCUS_BIN` | incus | `incus` | Path to the incus binary (set it if root cannot find `incus`) |
 
-## Incus backend
+---
 
-Real decoys: Debian 12 system containers cloned from the `golden-base` image on
-a ZFS pool.
+## 5. Errors
 
-### Host requirements
+All errors use one format:
 
-- Incus 6.0 or newer, and a user who can run `incus` without `sudo`
-- ZFS storage pool `warm-pool`
-- Bridge `incusbr0` (`10.77.0.1/24`, NAT and DNS off), ACL `decoy-acl`, and the
-  `decoy` profile (2 CPU, 1 GiB RAM, 512 processes, 5 GiB disk)
-- The `golden-base` image, with `sshd` and a placeholder `/healthz` on port 80 that returns `ok`
-- The controller must run on the host. `decoy-acl` lets the host (`10.77.0.1`)
-  reach decoys on ports 22, 80 and 443, which the controller uses for its readiness checks
+```json
+{"error": {"code": "path_exists", "message": "...", "retryable": false}}
+```
 
-### How `allocate` works
+| Code | HTTP | Retryable | When |
+| --- | --- | --- | --- |
+| `pool_empty` | 503 | yes | At `MAX_CONTAINERS`, or no warm container and building one failed |
+| `allocate_failed` | 502 | yes | Created but did not become reachable (a half-built container is deleted) |
+| `not_found` | 404 | no | Unknown container ID, a pool member, or one being destroyed |
+| `path_invalid` | 422 | no | Not absolute, `..`, not normalized, outside the roots, or through a symlink |
+| `path_exists` | 409 | no | Target already exists |
+| `inject_failed` | 502 | yes | The push or a follow-up step failed (partial work is removed) |
+| `destroy_failed` | 500 | yes | Delete failed after 3 attempts |
+| `list_failed` | 502 | yes | The runtime could not list containers |
+| `backend_unavailable` | 503 | yes | Docker or Incus is not reachable |
+| `invalid_request` | 422 | no | The request body failed validation (bad mode, bad base64, over 5 MiB, bad owner name) |
+| `not_implemented` | 501 | no | Not used by the current backends |
 
-1. A background thread keeps `POOL_SIZE` containers **warm**. Each is cloned
-   from `golden-base`, started, has the proxy public key installed, and answers
-   on SSH (banner) and `GET /healthz` (`ok`) before it counts as ready.
-2. `POST /allocate` takes a lock, then:
-   - returns the identity's existing container with `reused: true`, or
-   - refuses with `pool_empty` if `MAX_CONTAINERS` allocated containers are running, or
-   - claims a warm container (after re-checking SSH and `/healthz`), or builds
-     one on demand if the pool is empty (about 4 to 5 s).
-3. A claim wakes the refill thread, which builds the replacement.
+A caller (the gate) must treat any non-2xx answer from `/allocate` as failure and keep the gate closed.
 
-State lives on the containers, so a restart needs no database:
+---
+
+## 6. Events
+
+Events use D's envelope (`common/EVENTS.md`, `schema_version` `"1.0"`, `door` `"internal"`, `session_id` `null`). They are validated with `common.events.Event` before sending.
+
+| Event | Published to Redis | Payload |
+| --- | --- | --- |
+| `container_allocated` | yes | `container_id`, `reused` |
+| `container_destroyed` | yes | `container_id`, `diff_saved` |
+| injected, diff saved, error | **no, log only** (D has no types for them yet) | logged on the `backend.events` logger |
+
+Events go to the Redis stream `events` (one field, `data`, holding the JSON) when `REDIS_URL` is set. Without it they are only logged, so development needs no Redis. If Redis is down, the problem is logged and the container operation still succeeds.
+
+To watch them:
+
+```bash
+sudo apt install -y redis-server
+# restart the controller with REDIS_URL=redis://127.0.0.1:6379, then:
+redis-cli XREVRANGE events + - COUNT 5
+```
+
+---
+
+## 7. Tests
+
+Run from the repo root with the virtualenv active:
+
+```bash
+python -m pytest controller -q
+```
+
+Linux is required (the Docker fake runs real `sh`, `stat`, `chown`, `ln` against a temp folder). No Docker or Incus is needed for the default run.
+
+| File | What it covers |
+| --- | --- |
+| `tests/test_contract.py` | The contract, run against a fake Docker and, when a daemon is reachable, real Docker (skipped otherwise) |
+| `tests/test_fake_only.py` | Failure paths, rollback, concurrency and state transitions |
+| `tests/test_units_and_http.py` | Path and request validation, plus HTTP tests with `TestClient` |
+| `tests/test_events.py` | D's envelope and the Redis publisher |
+| `tests/test_incus_task5.py` | `inject`, `report`, `destroy`, `list` and the backstop on Incus, against an in-memory fake `incus` (no host needed) |
+
+The fake tests prove the logic, not the real host. Verify on Incus with the commands in section 3.
+
+**Not done yet:** the contract tests in `test_contract.py` still run only against Docker. Adding Incus to the `backend` fixture, so the same tests run against both, is Task 6.
+
+---
+
+## 8. How it works
+
+**Pool and allocation (Incus).** A background thread keeps `POOL_SIZE` containers warm. Each is cloned from `golden-base`, started, gets the proxy key, answers on SSH (banner) and `GET /healthz` (`ok`), and gets a `baseline` snapshot before it counts as ready. `POST /allocate` takes a lock, then returns the identity's existing container (`reused: true`), or refuses with `pool_empty` at the maximum, or claims a warm container (re-checking SSH and `/healthz`), or builds one on demand (about 4 to 5 seconds) if the pool is empty. A claim wakes the refill thread.
+
+**State lives on the containers**, so a restart needs no database:
 
 | Config key | Values |
 | --- | --- |
-| `user.pool` | `creating` (being built), `warm` (ready), `allocated` (in use) |
-| `user.identity_id` | the identity that owns an `allocated` container |
+| `user.pool` | `creating`, `warm`, `allocated`, `destroying` |
+| `user.identity_id` | the identity that owns the container |
+| `user.allocated_at` | when it was allocated (the backstop reads this) |
 
-On start the controller deletes containers left at `creating` by a crashed
-build and adopts the `warm` ones. Only names matching `decoy-[0-9a-f]{8}` are
-ever touched, so other instances (such as `golden-build`) are ignored.
+On start the controller deletes containers left at `creating` by a crashed build and adopts the warm ones. Only names matching `decoy-[0-9a-f]{8}` are ever touched, so other instances (such as `golden-build`) are ignored.
 
-### Errors from `/allocate`
+**Everything runs from the host.** Nothing is installed inside the decoy. `inject` uses `incus file push` and `incus exec`, with `--uid`, `--gid` and `--mode` always passed.
 
-| Code | HTTP | When |
-| --- | --- | --- |
-| `pool_empty` | 503 | `MAX_CONTAINERS` allocated containers are already running |
-| `allocate_failed` | 502 | Building or claiming a container failed (a half-built container is deleted) |
-| `backend_unavailable` | 503 | `incus` cannot be run or reached; `/health` shows `degraded` |
+---
 
-### Troubleshooting
+## 9. Troubleshooting
 
-- `ModuleNotFoundError`: activate the virtualenv and run `pip install -r requirements.txt`. The `docker` package is needed even with `BACKEND=incus`.
-- A script outside the repo cannot import `controller`: run it with `PYTHONPATH=.` from the repo root.
-- `/health` says `"backend":"docker"`: you reached a different server, or `BACKEND=incus` was not exported in the shell that started uvicorn.
-- `PROXY_PUBLIC_KEY must be one OpenSSH public key line`: the variable is empty or unset. A key kept under `/tmp` is lost on reboot.
-- An allocated container stays after a test: delete it with `incus delete -f decoy-xxxxxxxx` until `destroy` is implemented.
+| Symptom | Fix |
+| --- | --- |
+| `env: 'uvicorn': No such file or directory` under `sudo` | `sudo` ignores your venv. Use `.venv/bin/uvicorn` |
+| `ModuleNotFoundError` | Activate the venv and run `pip install -r controller/requirements.txt`. The `docker` package is needed even with `BACKEND=incus` |
+| `ModuleNotFoundError: common` or `controller` | Start uvicorn from the **repo root** with `controller.app.main:app` |
+| `/health` says `"backend":"docker"` | `BACKEND=incus` was not set in the shell that started uvicorn (with `sudo`, pass it via `sudo env ...`) |
+| Incus pool stays empty | The pool starts on the first request. Run `curl localhost:8000/health`, then read the terminal for `pool refill failed: ...` |
+| `cannot run incus` | Root cannot find `incus`. Add `INCUS_BIN=/usr/bin/incus` (use the output of `which incus`) |
+| `PROXY_PUBLIC_KEY must be one OpenSSH public key line` | The variable is empty or unset. It must be one line starting with `ssh-ed25519 `, `ssh-rsa ` or `ecdsa-sha2-`. A key under `/tmp` is lost on reboot |
+| Pool refill times out waiting for `/healthz` or sshd | Start a clone by hand and check `curl http://<ip>/healthz` and `ssh` to it. Check that `golden-base` is the final image, not `golden-build` |
+| `diff_saved` is always `false` | Set `ZFS_CONTAINERS_DATASET` to the real dataset (`zfs list`), run the controller as root, and check `zfs list -t snapshot \| grep baseline`. The controller log says `diff failed for ...` with the reason |
+| `Permission denied` reading an evidence file | The controller wrote it as root. Read it with `sudo` |
+| `address already in use` | `ss -ltnp \| grep :8000`, then pick another port |
+| Docker: `permission denied` on the socket | `sudo usermod -aG docker $USER && newgrp docker` |
+| A container is left over after a test | `incus delete -f decoy-xxxxxxxx` (or `DELETE` it through the API) |
 
-## Error codes
+---
 
-All backend errors return `{"error": {"code", "message", "retryable"}}`:
+## 10. Known gaps
 
-| Code | HTTP Status | Retryable |
-| --- | --- | --- |
-| `pool_empty` | `503` | `true` |
-| `allocate_failed` | `502` | `true` |
-| `not_found` | `404` | `false` |
-| `path_invalid` | `422` | `false` |
-| `path_exists` | `409` | `false` |
-| `inject_failed` | `502` | `true` |
-| `destroy_failed` | `500` | `true` |
-| `list_failed` | `502` | `true` |
-| `backend_unavailable` | `503` | `true` |
-| `not_implemented` | `501` | `false` |
-
-## Lifecycle events
-
-Logged on the `backend.events` logger as JSON lines:
-
-- `container.allocated` (`container_id`, `reused`)
-- `container.injected` (`container_id`, `path`, `mode`, `owner`)
-- `container.diff_saved` (`container_id`, `location`)
-- `container.destroyed` (`container_id`, `diff_saved`)
-- `container.error` (`container_id`, `code`, `message`)
-
-Only `container.allocated` and `container.destroyed` are published, as D's
-`container_allocated` and `container_destroyed` (`door` `internal`,
-`session_id` `null`), to the Redis stream `events` when `REDIS_URL` is set.
-The others are log-only.
-
-## Tests
-
-```bash
-pytest
-```
-
-- `tests/test_contract.py` — contract tests run twice via `tests/conftest.py`: against `FakeClient` (always) and against real Docker (skipped when no daemon is reachable). When `IncusBackend` is implemented, add it to the `backend` fixture; the same tests must pass unchanged.
-- `tests/test_fake_only.py` — failure and concurrency/state-transition tests (failed remove recovery, `chown` rollback, `destroying` state, `list_containers` filtering).
-- `tests/test_units_and_http.py` — pure unit tests (`validate_path`, `InjectRequest`, `build_tar`, timestamp parsing) and FastAPI `TestClient` HTTP tests.
-
-Note: `FakeClient` executes Linux utilities (`sh`, `test`, `readlink`, `getent`, `stat`, `chown`, `ln`) against a temp directory, so running the full test suite expects a Linux environment.
-
-## Rules taken from the Phase 0 spike
-
-- `inject` always passes owner, group and mode explicitly (applied via tar headers and `chown -h`, rolling back created entries if `chown` fails). Never rely on defaults.
-- Incus does not refuse to overwrite a file, so the backend checks the path first (`path_exists`).
-- Created parent folders get the file's uid/gid and mode `0750`.
-- `mtime` can be set. `ctime` and birth time cannot be backdated.
-- Paths must be absolute, normalized, free of null bytes and `..`, and inside `/home`, `/opt`, `/var/www`, `/srv`, or `/tmp`. Paths that reach those folders through a symlink are refused, because the decoy filesystem is attacker-controlled.
-- Setuid and setgid modes are refused (`^0?[0-7]{3}$`), and `owner`/`group` names cannot start with `-`.
-
-## Known gaps
-
-- `ssh_port` is always `22`, but the Docker stand-in has no `sshd`.
+- `ssh_port` is always 22, but the Docker stand-in has no sshd.
 - Race: a file created inside the decoy between the existence check and the write is not detected.
-- Incus: `inject`, `report`, `destroy` and `list_containers` are not implemented, so there is no diff evidence, no 2-hour backstop timer, and allocated containers must be deleted by hand.
-- Incus: the controller has no authentication and must not be bound to a public interface. Error messages from `allocate_failed` include the failed `incus` command, so do not forward them outside the internal network.
-- Incus: running the controller inside Docker Compose is not set up yet. It needs access to the host's Incus socket and the `10.77.0.0/24` network, so run it on the host for now.
-- Incus: the pool starts empty until the first request (for example `GET /health`).
+- ctime and birth time cannot be backdated (documented limit).
+- The controller has **no authentication** and must not be bound to a public interface. Error messages from `allocate_failed` can include the failed `incus` command, so do not forward them outside the internal network.
+- Running the controller inside Docker Compose with `BACKEND=incus` is not set up (it needs the host's Incus socket and the `10.77.0.0/24` network). Run it on the host.
+- The Incus pool starts empty until the first request (for example `GET /health`).
+- Tests do not yet run the contract suite against Incus (Task 6).
+
+---
+
+## 11. Layout
+
+```
+controller/
+  app/
+    main.py                  FastAPI app factory, routes, error handlers (backend is created on the first request)
+    models.py                Request and response schemas, input validation
+    errors.py                BackendError and the contract error codes
+    paths.py                 Path allowlist validation, decoy-<8 hex> id check
+    events.py                Lifecycle events in D's envelope, Redis publisher
+    backends/
+      base.py                The Backend interface
+      docker_backend.py      Development stand-in
+      incus_backend.py       Real decoys: pool, allocate, inject, report, destroy, list, backstop
+  contracts/                 Backend contract and container layout (copies of the Notion pages)
+  tests/                     See section 7
+  requirements.txt
+  Dockerfile
+```
