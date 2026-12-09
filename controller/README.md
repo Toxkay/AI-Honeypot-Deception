@@ -18,20 +18,6 @@ Two backends implement the same interface, chosen with `BACKEND`:
 | `docker` (default) | Development stand-in. **Not a real decoy**: no init system, no sshd, no real isolation, no disk limit. Never use it for cage tests. | Complete |
 | `incus` | Real Debian 12 system containers cloned from `golden-base` on ZFS. | `allocate`, warm pool, `inject`, `report`, `destroy`, `list` and the 2-hour backstop are implemented and verified on a real host |
 
-## Contents
-
-1. [Quick start (Docker, any Linux machine)](#1-quick-start-docker-any-linux-machine)
-2. [Run with Incus (real decoys)](#2-run-with-incus-real-decoys)
-3. [Try every operation](#3-try-every-operation)
-4. [Settings](#4-settings)
-5. [Errors](#5-errors)
-6. [Events](#6-events)
-7. [Tests](#7-tests)
-8. [How it works](#8-how-it-works)
-9. [Troubleshooting](#9-troubleshooting)
-10. [Known gaps](#10-known-gaps)
-11. [Layout](#11-layout)
-
 ---
 
 ## 1. Quick start (Docker, any Linux machine)
