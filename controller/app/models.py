@@ -34,11 +34,8 @@ class InjectRequest(BaseModel):
     @classmethod
     def _valid_base64(cls, v: str) -> str:
         compact = "".join(v.split())
-        # Base64 encodes 3 bytes into 4 chars; reject oversized payloads before decoding.
-        if ((len(compact) * 3) // 4) > MAX_INJECT_BYTES:
-            raise ValueError("content is larger than 5 MiB")
         try:
-            raw = base64.b64decode(v, validate=True)
+            raw = base64.b64decode(compact, validate=True)
         except (binascii.Error, ValueError) as e:
             raise ValueError("content_b64 is not valid base64") from e
         if len(raw) > MAX_INJECT_BYTES:

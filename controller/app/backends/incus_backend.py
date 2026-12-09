@@ -290,16 +290,8 @@ class IncusBackend:
         self.max_containers = _int_env("MAX_CONTAINERS", 2, 1)
         self.max_age_s = _int_env("MAX_SESSION_SECONDS", 7200, 60)
         self.evidence_dir = evidence_dir or os.getenv(
-            "EVIDENCE_DIR", "/var/lib/honey/evidence"
+            "EVIDENCE_DIR", "/tmp/honey-evidence"
         )
-        try:
-            os.makedirs(self.evidence_dir, mode=0o700, exist_ok=True)
-            if not os.access(self.evidence_dir, os.W_OK):
-                raise PermissionError(self.evidence_dir)
-        except OSError as e:
-            raise BackendError(
-                "backend_unavailable", f"evidence dir not writable: {e}"
-            ) from e
 
         self._lock = threading.Lock()  # allocate: one container per identity
         self._wake = threading.Event()  # "please check the pool now"
@@ -487,7 +479,6 @@ class IncusBackend:
         if _exists(name, path):
             raise BackendError("path_exists", f"{path} already exists")
 
-        parent_mtime = _mtime_of(name, existing_parent)
         mtime_ts = None
         mtime_arg = None
         if req.mtime is not None:
@@ -538,12 +529,6 @@ class IncusBackend:
             for d in missing:
                 try:
                     _exec(name, "touch", "-d", mtime_arg, "--", d)
-                except IncusError:
-                    pass
-            if parent_mtime is not None and mtime_ts is not None:
-                restore = max(parent_mtime, mtime_ts)
-                try:
-                    _exec(name, "touch", "-d", f"@{restore}", "--", existing_parent)
                 except IncusError:
                     pass
             try:
@@ -665,7 +650,6 @@ class IncusBackend:
                 {
                     "container_id": container_id,
                     "diff_saved": diff_saved,
-                    "reason": reason,
                 },
             )  # 4.
             return DestroyResponse(destroyed=True, diff_saved=diff_saved)
