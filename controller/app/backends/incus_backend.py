@@ -48,6 +48,9 @@ DECOY_PROFILE = os.getenv("DECOY_PROFILE", "decoy")
 POOL_KEY = "user.pool"  # "creating", "warm" or "allocated"
 IDENTITY_KEY = "user.identity_id"  # who owns this container
 SSH_USERS = ("deploy", "admin", "backup")
+MAX_DIFF_ENTRIES = 20000
+FIND_FORMAT = "%y\\t%s\\t%u\\t%g\\t%m\\t%T@\\t%C@\\t%p\\0"
+DIFF_KEYS = ("type", "size", "owner", "group", "mode", "mtime", "ctime", "path")
 KEY_TYPES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")
 
 
@@ -287,12 +290,13 @@ class IncusBackend:
         self.pool_size = _int_env("POOL_SIZE", 2, 0)
         self.max_containers = _int_env("MAX_CONTAINERS", 2, 1)
         self.max_age_s = _int_env("MAX_SESSION_SECONDS", 7200, 60)
-        self.evidence_dir = os.getenv("EVIDENCE_DIR", "/var/lib/decoy-evidence")
+        self.evidence_dir = os.getenv("EVIDENCE_DIR", "/tmp/honey-evidence")        
         self._lock = threading.Lock()  # allocate: one container per identity
         self._wake = threading.Event()  # "please check the pool now"
         self._stop = threading.Event()
         self._inject_lock = threading.Lock()
         self._destroy_lock = threading.Lock()
+
         threading.Thread(
             target=self._backstop_loop, name="backstop", daemon=True
         ).start()
@@ -408,9 +412,7 @@ class IncusBackend:
         name, ip = self._take_warm(rows) or self._build_now()
 
         _incus("config", "set", name, f"{IDENTITY_KEY}={identity_id}")
-        _incus(
-            "config", "set", name, f"{ALLOCATED_AT_KEY}={datetime.now(UTC).isoformat()}"
-        )
+        _incus("config", "set", name, f"{ALLOCATED_AT_KEY}={int(time.time())}")
         _incus("config", "set", name, f"{POOL_KEY}=allocated")
         emit(
             "container.allocated",
@@ -568,100 +570,54 @@ class IncusBackend:
 
     def destroy(self, container_id: str) -> DestroyResponse:
         if not is_container_id(container_id):
-            return DestroyResponse(destroyed=True, diff_saved=False)
-        with self._destroy_lock:  # a second call waits, then finds it gone
+            return DestroyResponse(destroyed=True, diff_saved=False)  # not ours
+        with self._destroy_lock:  # a second destroy waits, then finds it gone
             try:
                 row = _row(container_id)
-            except IncusError as e:
-                raise BackendError("destroy_failed", str(e))
-            if not row:
-                return DestroyResponse(destroyed=True, diff_saved=False)  # idempotent
-            if row["config"].get(POOL_KEY) not in ("allocated", "destroying"):
-                raise BackendError(
-                    "not_found", "not an allocated decoy"
-                )  # never touch pool members
-            identity = row["config"].get(IDENTITY_KEY)
-
-            try:  # 1. refuse new injects
+                if not row:
+                    return DestroyResponse(destroyed=True, diff_saved=False)
+                identity = row["config"].get(IDENTITY_KEY)
+                # 1. refuse new injects, hide from list and allocate (survives a restart)
                 _incus("config", "set", container_id, f"{POOL_KEY}=destroying")
             except IncusError as e:
-                log.warning("could not mark %s destroying: %s", container_id, e)
-            diff_saved = self._save_diff(container_id, identity)  # 2. evidence first
-            for attempt in range(3):  # 3. delete anyway
-                try:
-                    _incus("delete", "-f", container_id, timeout=60)
-                    break
-                except IncusError as e:
-                    try:
-                        if not _row(container_id):
-                            break  # it is gone
-                    except IncusError:
-                        pass  # cannot tell: keep retrying
-                    if attempt == 2:
-                        raise BackendError("destroy_failed", str(e))
-                    time.sleep(1)
-            emit(
-                "container.destroyed",
-                identity,
-                {"container_id": container_id, "diff_saved": diff_saved},
-            )
+                raise BackendError("destroy_failed", str(e))
+            diff_saved = self._save_diff(row, identity)  # 2. evidence first
+            try:  # 3. delete, even if the diff failed
+                _incus("delete", "-f", container_id, timeout=60)
+            except IncusError as e:
+                if _row(container_id):  # still there: the caller may retry
+                    raise BackendError("destroy_failed", str(e))
+            emit("container.destroyed", identity,
+                 {"container_id": container_id, "diff_saved": diff_saved})  # 4.
             return DestroyResponse(destroyed=True, diff_saved=diff_saved)
 
-    def _save_diff(self, name: str, identity) -> bool:
-        """Changes since the baseline snapshot, written to EVIDENCE_DIR.
-
-        `zfs diff -H -t` prints tab-separated lines:
-            <time>  <change>  <path>              (change is M, +, -)
-            <time>  R         <old path>  <new path>
-        Without -t there is no time column, which made every line get skipped.
-        """
+    def _save_diff(self, row: dict, identity: str | None) -> bool:
+        """Files whose ctime is after allocation. ctime cannot be backdated."""
+        name = row["name"]
         try:
-            if not ZFS_DATASET:
-                raise IncusError("ZFS_CONTAINERS_DATASET is not set")
-            r = subprocess.run(
-                [
-                    "zfs",
-                    "diff",
-                    "-H",
-                    "-t",
-                    f"{ZFS_DATASET}/{name}@snapshot-{BASELINE}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=True,
+            since = int(
+                row["config"].get(ALLOCATED_AT_KEY)
+                or datetime.fromisoformat(row["created_at"]).timestamp()
             )
-            kinds = {
-                "M": 0,
-                "+": 1,
-                "-": 2,
-                "R": 0,
-            }  # same Kind numbers as the Docker diff
-            items = []
-            for line in r.stdout.splitlines():
-                parts = line.split("\t")
-                if len(parts) < 3:
-                    continue
-                ts, change, path = parts[0], parts[1], _rootfs_rel(parts[2])
-                if path is None:
-                    continue
-                item: dict[str, Any] = {"Path": path, "Kind": kinds.get(change, 0)}
-                try:
-                    item["Time"] = float(ts)
-                except ValueError:
-                    pass
-                if change == "R" and len(parts) > 3:
-                    item["NewPath"] = _rootfs_rel(parts[3])
-                items.append(item)
-
-            if not items:  # a used container always changes something
-                raise IncusError(f"zfs diff gave no usable lines: {r.stdout[:200]!r}")
+            out = _incus(
+                "exec", name, "--", "find", "/", "-xdev",
+                "-newerct", f"@{since}", "-printf", FIND_FORMAT,
+                timeout=60,
+            )  # fmt: skip
+            entries = [
+                dict(zip(DIFF_KEYS, rec.split("\t", 7)))
+                for rec in out.split("\0")[:MAX_DIFF_ENTRIES]
+                if rec.count("\t") >= 7
+            ]
             os.makedirs(self.evidence_dir, exist_ok=True)
             with open(os.path.join(self.evidence_dir, f"{name}.diff.json"), "w") as f:
-                json.dump(items, f)
+                json.dump(entries, f)
+            emit("container.diff_saved", identity,
+                 {"container_id": name, "location": self.evidence_dir})
             return True
         except Exception as e:  # noqa: BLE001 - evidence must never block the delete
-            log.warning("diff failed for %s: %s", name, e)
+            emit("container.error", identity,
+                 {"container_id": name, "code": "diff_failed", "message": str(e)})
             return False
 
     def list_containers(self) -> ListContainersResponse:
