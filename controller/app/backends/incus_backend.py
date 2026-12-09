@@ -329,8 +329,14 @@ class IncusBackend:
                 due = True
             elif pool == "allocated" and raw:
                 try:
-                    due = now - int(raw) > self.max_age_s
-                except ValueError:
+                    allocated_at = int(raw)
+                except (TypeError, ValueError):
+                    try:
+                        allocated_at = datetime.fromisoformat(str(raw)).timestamp()
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                due = now - allocated_at > self.max_age_s
+                if not due:
                     continue
             else:
                 continue
@@ -589,16 +595,26 @@ class IncusBackend:
                 _incus("config", "set", container_id, f"{POOL_KEY}=destroying")
             except IncusError as e:
                 log.warning("failed to mark %s destroying: %s", container_id, e)
-            diff_saved = self._save_diff(row, identity)  # 2. evidence first
-            try:  # 3. delete, even if the diff failed
-                _incus("delete", "-f", container_id, timeout=60)
-            except IncusError as e:
-                try:
-                    still_there = bool(_row(container_id))
-                except IncusError:
-                    still_there = True
-                if still_there:  # still there: the caller may retry
-                    raise BackendError("destroy_failed", str(e))
+            diff_saved = self._save_diff(container_id, identity)  # 2. evidence first
+            last_error = None
+            for attempt in range(3):
+                try:  # 3. delete, even if the diff failed
+                    _incus("delete", "-f", container_id, timeout=60)
+                    last_error = None
+                    break
+                except IncusError as e:
+                    last_error = e
+                    try:
+                        still_there = bool(_row(container_id))
+                    except IncusError:
+                        still_there = True
+                    if not still_there:
+                        last_error = None
+                        break
+                    if attempt < 2:
+                        time.sleep(1)
+            if last_error is not None:
+                raise BackendError("destroy_failed", str(last_error))
             emit(
                 "container.destroyed",
                 identity,
@@ -606,14 +622,20 @@ class IncusBackend:
             )  # 4.
             return DestroyResponse(destroyed=True, diff_saved=diff_saved)
 
-    def _save_diff(self, row: dict, identity: str | None) -> bool:
+    def _save_diff(self, name: str, identity: str | None) -> bool:
         """Files whose ctime is after allocation. ctime cannot be backdated."""
-        name = row["name"]
+        row = _row(name)
+        if not row:
+            return False
         try:
-            since = int(
-                row["config"].get(ALLOCATED_AT_KEY)
-                or datetime.fromisoformat(row["created_at"]).timestamp()
-            )
+            raw = row["config"].get(ALLOCATED_AT_KEY)
+            if raw:
+                try:
+                    since = int(raw)
+                except (TypeError, ValueError):
+                    since = datetime.fromisoformat(str(raw)).timestamp()
+            else:
+                since = datetime.fromisoformat(row["created_at"]).timestamp()
             out = _incus(
                 "exec",
                 name,
