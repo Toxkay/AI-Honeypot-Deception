@@ -1,17 +1,19 @@
 """Contract tests for the Backend (docs: Backend Interface, sections 3 and 5).
 
-Every test runs against a fake Docker (always) and real Docker (when available).
-When IncusBackend is built in Phase 1, add it to the `backend` fixture and these
-tests must pass unchanged.
+Every test runs against a fake Docker (always), real Docker (when available)
+and real Incus (with RUN_INCUS_TESTS=1).
 """
 
 import base64
 import re
+import subprocess
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
+from app.backends.incus_backend import INCUS_BIN, IncusBackend
 from app.errors import BackendError
 from app.models import InjectRequest
 
@@ -29,6 +31,14 @@ def inject_req(path, text="hello", **kw) -> InjectRequest:
 
 
 def sh(backend, cid, *cmd):
+    if isinstance(backend, IncusBackend):
+        r = subprocess.run(
+            [INCUS_BIN, "exec", cid, "--", *cmd],
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+        return SimpleNamespace(exit_code=r.returncode, output=r.stdout + r.stderr)
     return backend._get(cid, allow_destroying=True).exec_run(list(cmd))
 
 
@@ -122,9 +132,14 @@ def test_inject_refuses_to_overwrite(backend, decoy):
 def test_inject_creates_missing_parents_owned_like_the_file(backend, decoy):
     """Spike finding: created folders get the file's uid and gid and mode 0750."""
     backend.inject(
-        decoy, inject_req("/home/deploy/newdir/sub/x.txt", owner="1001", group="1001")
+        decoy,
+        inject_req("/home/pytestuser/newdir/sub/x.txt", owner="1001", group="1001"),
     )
-    for folder in ("/home/deploy", "/home/deploy/newdir", "/home/deploy/newdir/sub"):
+    for folder in (
+        "/home/pytestuser",
+        "/home/pytestuser/newdir",
+        "/home/pytestuser/newdir/sub",
+    ):
         assert stat(backend, decoy, folder)[:3] == ("750", 1001, 1001)
 
 
