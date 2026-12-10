@@ -1,7 +1,7 @@
 # 
 
 Owner: B (Karen). Needed by: C (portal app, injector, Universe), D (seen-ledger web paths), A (login accounts).
-Status: v0.2 plus A's answers from the `edge/skeleton` branch. **A and C disagree on the login accounts (section 2). They must settle it.** Items marked **PROPOSAL** are still suggestions. **OPEN** needs a named person.
+Version: **v0.4**. **A and C disagree on the login accounts (section 2). They must settle it.** Items marked **PROPOSAL** are still suggestions. **OPEN** needs a named person.
 
 ## What this is
 
@@ -22,7 +22,7 @@ The fiction (from `decoy/universe`): the container is **`alex-app01.corp.vessara
 
 Nothing else runs inside the container. No agents. Logging and capture happen outside it.
 
-**CODE:** the Docker stand-in image default (`DECOY_IMAGE`) is still `ubuntu:24.04`; change it to `debian:12` so development matches.
+The Docker stand-in image default (`DECOY_IMAGE`) is also `debian:12`.
 
 ## 2. User accounts
 
@@ -35,7 +35,7 @@ Nothing else runs inside the container. No agents. Logging and capture happen ou
 
 | Account | Who can log in | Sudo | Password | Source |
 | --- | --- | --- | --- | --- |
-| `deploy` | SSH, and the per-visitor credential issued at `/.env` | yes | Phase 1: fixed bait `deploy2024`. Phase 2: per-visitor, set at allocation from `credentials` | A |
+| `deploy` | SSH, and the per-visitor credential issued at `/.env` | yes | Phase 1: fixed bait password, in `gate.yaml`. Phase 2: per-visitor, set at allocation from `credentials` | A |
 | `admin` | SSH and web (fixed bait pair) | yes | fixed bait password, in `gate.yaml` | A |
 | `backup` | SSH (fixed bait pair) | no | fixed bait password, in `gate.yaml` | A |
 | `root` | **never** (gate rule) | n/a | locked | fixed |
@@ -48,7 +48,11 @@ Notes:
 - **OPEN (C):** add `backup` to `company.json`, set `admin` to `shell_access: true`, and change the `privileged` flag of `deploy` and `admin` (or tell A to change the gate). Until then, B builds A's version.
 - **OPEN (A):** is `admin` also a *portal* login (web door)? `gate.yaml` says yes (`doors: [ssh, web]`). That fits C: the same name exists as an OS account and as a row in the portal's `users` table.
 
+**Built in `golden-base`:** all accounts above, with `root` and the five staff locked. **Not yet built:** the staff `.bash_history` files.
+
 ## 3. Where the app lives
+
+**Built:** the `portal` user, `/opt/portal` (empty), `/opt/backups`, and `portal.service` on port 80 answering `/healthz` from a placeholder script (`/usr/local/lib/portal-placeholder.py`). C's app replaces it, under a name that does not say "placeholder".
 
 The Universe describes a **read-only reporting mirror** of the ERP on `alex-db01`. It renders synced data and writes nothing locally. That is why the database is read-only, sessions are signed cookies, and the audit log is seeded content.
 
@@ -149,3 +153,4 @@ Rules (all enforced by the backend, from the Phase 0 spike):
 | 0.1 | 2026-11-29 | First draft |
 | 0.2 | 2026-12-06 | Debian 12; hostname and company from the Universe; accounts rebuilt from `company.json` (no `admin` or `backup` OS users, five staff added); `.env` is Edge-owned; database naming rule; web paths from C's routes (L6); UTC (L7); spike rules for injection; open points L8, L9 |
 | 0.3 | 2026-12-06 | A's answers from `edge/skeleton`: login accounts are `deploy`, `admin`, `backup` (conflict with the Universe flagged); staff accounts become non-login realism accounts; SSH host keys answered |
+| 0.4 | 2026-12-10 | Recorded what `golden-base` contains; `.bash_history` still missing; `DECOY_IMAGE` note closed; password removed from the text |

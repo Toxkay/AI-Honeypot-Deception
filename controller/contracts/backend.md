@@ -1,6 +1,6 @@
 Owner: B (Karen). Called by: A (gate, proxies), C (injector), D (events, debugging).
-Status: v0.2 + A's answers from `edge/skeleton` (`edge/CONTRACTS.md`, `edge/gate.yaml`, `registry/API.md`).
-Items marked **OPEN** still need a person's answer. Items marked **CODE** need a change in `controller/app/`.
+Version: **v0.4**. Includes A's answers from `edge/skeleton` (`edge/CONTRACTS.md`, `edge/gate.yaml`, `registry/API.md`).
+Items marked **OPEN** still need a person's answer.
 
 ## 1. Purpose and rules
 
@@ -10,7 +10,7 @@ The Backend is the **only** way anything in the system touches a decoy container
 2. **Commands over HTTP, events over the bus.** Events are written to the Redis stream `events` (see section 6). They travel one way only.
 3. **The decoy never talks to the LLM or the Brain.** The only path from the Brain into a container is `inject` through the controller.
 4. **Nothing runs inside the decoy** except what the golden image already contains (`sshd`, the portal app). All operations are performed from the host.
-5. **The runtime is swappable.** `BACKEND=docker` (development stand-in) and `BACKEND=incus` (integration, demos; Phase 1, answers 501 now) implement the same interface. The same contract tests run against both.
+5. **The runtime is swappable.** `BACKEND=docker` (development stand-in) and `BACKEND=incus` (integration, demos; implemented) implement the same interface. The same contract tests run against both.
 6. **Fail safe.** If something goes wrong, the Backend refuses or destroys. It never leaves a half-working container reachable.
 
 The Docker stand-in is **not** a real decoy (no init, no `sshd`, no real isolation, no disk limit). Never use it for cage tests.
@@ -52,12 +52,14 @@ Behavior:
 
 - **Idempotent per identity.** A live container for the identity is returned with `reused: true`. Never a second one.
 - Takes a pre-started container from the warm pool and refills the pool in the background (Phase 1; the Docker stand-in creates on demand).
-- The identity-to-container mapping is stored on the container itself (Incus `user.identity_id`, Docker label) so it survives a controller restart. **OPEN (Phase 1):** verify `user.*` keys on our Incus version.
+- The identity-to-container mapping is stored on the container itself (Incus `user.identity_id`, Docker label) so it survives a controller restart. `user.*` keys are verified on Incus 6.0.0.
 - Installs the **proxy's public key** into `~<user>/.ssh/authorized_keys` for **every allowed SSH bait user** (`deploy`, `admin`, `backup`). The proxy holds the private key. **Q2 answered by A.** How B receives the public key is a small **OPEN** point (Q9).
 - **Must answer within 15 seconds.** A's gate calls `POST /allocate` with a 15 s timeout. Any error or timeout keeps the gate closed.
 - **"Reachable" means two checks pass:** SSH accepts a connection **and** the portal answers `GET /healthz` with `ok` (C's routes file reserves `/healthz` "for the controller"). Only then does `allocate` return. *(Phase 1; the stand-in has neither service.)*
 - **Portal sync-status file:** C's design shows a "last sync" time from a static file and asks that the controller refresh it at allocation so it looks fresh. See **OPEN Q8**.
-- Errors: `pool_empty`, `allocate_failed`.
+- If the warm pool is empty, one container is built on demand. A stale container for the identity is replaced.
+- A reused allocation emits `container_allocated` again, with `reused: true`.
+- Errors: `pool_empty`, `allocate_failed`, `backend_unavailable`.
 
 ### 3.2 `inject`
 
@@ -108,15 +110,15 @@ Response (200): `destroyed` (true also when it was already gone), `diff_saved` (
 Order of work:
 
 1. Mark the container `destroying`. New `inject` calls get `not_found`.
-2. Save the filesystem diff to `EVIDENCE_DIR`.
+2. Save the filesystem diff to `EVIDENCE_DIR/<container_id>.diff.json`. On Incus this lists files whose `ctime` is after allocation, found by running `find` **inside the container**, so a root attacker could tamper with it. **OPEN (B):** keep this or move to a host-side `zfs diff`.
 3. Delete the container. **Delete even if the diff failed**; report `diff_saved: false`.
 4. Emit `container_destroyed`.
 
-Idempotent: destroying a container that is already gone returns ok. Errors: `destroy_failed`.
+Idempotent: destroying a container that is already gone returns `destroyed: true`, `diff_saved: false` and emits no event. A warm pool member returns `not_found`. Errors: `destroy_failed`.
 
 ### 3.5 `list` (new)
 
-`GET /containers` returns `{ "containers": [ { container_id, identity_id, ip, state, created_at } ] }`. Used by A to rebuild its view after a restart. Error: `list_failed` (502, retryable).
+`GET /containers` returns `{ "containers": [ { container_id, identity_id, ip, state, created_at } ] }`. Only allocated, running containers are listed. Used by A to rebuild its view after a restart. Error: `list_failed` (502, retryable).
 
 ## 4. Identifiers
 
@@ -132,13 +134,14 @@ All errors: `{ "error": { "code": "...", "message": "...", "retryable": true|fal
 
 | Code | HTTP | When | Retryable |
 | --- | --- | --- | --- |
-| `pool_empty` | 503 | No warm container and creating one failed or timed out | yes |
+| `pool_empty` | 503 | Already at `MAX_CONTAINERS` | yes |
 | `allocate_failed` | 502 | Created but did not become reachable | yes |
-| `not_found` | 404 | Unknown `container_id`, or being destroyed | no |
+| `not_found` | 404 | Unknown `container_id`, warm pool member, or being destroyed | no |
 | `path_invalid` | 422 | Not absolute, `..`, not normalized, outside roots, or via a symlink | no |
 | `path_exists` | 409 | Target already exists | no |
 | `inject_failed` | 502 | The push or a follow-up step failed | yes |
 | `destroy_failed` | 500 | Delete failed after retries | yes |
+| `invalid_request` | 422 | Bad body: mode, base64, content over 5 MiB, owner or group name | no |
 | `list_failed` | 502 | The runtime could not list containers *(new)* | yes |
 
 Fail-safe rule for callers: if `allocate` fails, the gate must **not** open.
@@ -167,12 +170,7 @@ D's allowed `type` list contains exactly two Backend events:
 | `container_allocated` | After `allocate` succeeds | `container_id`, `reused` |
 | `container_destroyed` | After delete | `container_id`, `diff_saved` |
 
-**CODE (needs fixing, the current `events.py` would be rejected by D's validator):**
-
-- `door` is written as `null`: must be `"internal"`.
-- `schema_version` is written as the number `1`: must be the string `"1.0"`.
-- Types are written with dots (`container.allocated`): must be `container_allocated` / `container_destroyed`.
-- Events go to stdout only: add the Redis `events` stream and validate with `common.events.Event` before sending.
+Without `REDIS_URL`, events are only logged. A Redis failure never fails the request.
 
 **OPEN, ask D:** v0.1 also wanted `container.injected`, `container.resources`, `container.diff_saved` and `container.error`. They are not in D's list. Option 1: D adds types (a reviewed PR that bumps `schema_version`). Option 2: those stay as log lines only. **Proposal:** option 2 for now, except ask D to add `container_error` and `container_injected` if the dashboard needs them.
 
@@ -183,7 +181,8 @@ D's allowed `type` list contains exactly two Backend events:
 - One container per identity.
 - Profile caps: 2 CPU, 1 GiB RAM, 512 processes, 5 GiB disk. The Docker stand-in applies CPU, memory and PIDs only.
 - Idle (15 min) and hard cap (2 h) are enforced by A's proxies, which call `destroy`. Fixed bait logins (`bait_fixed`) get a shorter cap of 30 min in the proxy. **Q6 answered: yes**, the controller also enforces the 2 h cap as a backstop, and it does not need to know the login kind.
-- Maximum number of containers: **2** (`limits.max_containers` in A's `gate.yaml`). The controller enforces the same number as a second check, read from the env var `MAX_CONTAINERS` (default 2). At the limit, `allocate` returns `pool_empty`.
+- Maximum number of containers: **2** (`limits.max_containers` in A's `gate.yaml`). The controller enforces the same number as a second check, read from the env var `MAX_CONTAINERS` (default 2). At the limit, `allocate` returns `pool_empty`. Warm pool containers do not count.
+- Incus settings: `POOL_SIZE` (warm containers, default 2) and `MAX_SESSION_SECONDS` (backstop, default 7200, minimum 60).
 - Base image: **Debian 12** (matches C's Universe: `alex-app01` runs Debian 12). Default `DECOY_IMAGE` in the code is `debian:12`.
 
 ## 8. Questions and status
@@ -198,7 +197,7 @@ D's allowed `type` list contains exactly two Backend events:
 | Q6 | Controller enforces 2 h backstop | A, B | **ANSWERED: yes.** |
 | Q7 | Seen-ledger needs a Backend event? | D | **ANSWERED:** no. |
 | Q8 | Who refreshes the portal's sync-status file at allocation, and with what? | C, B | **OPEN.** Proposal: the controller writes it at allocation (one more `inject`-style host write). C names the path and format. |
-| Q9 | How does B get the proxy's **public** key? | A, B | **OPEN.** Proposal: the env var `PROXY_PUBLIC_KEY` (one OpenSSH line) in the controller's config. |
+| Q9 | How does B get the proxy's **public** key? | A, B | **BUILT, A to confirm.** The env var `PROXY_PUBLIC_KEY` (one OpenSSH line). |
 | Q10 | The registry has `POST /identities/{id}/expire`, "called when a decoy container is destroyed". Who calls it? | A | **OPEN.** Proposal: A's proxy calls it right after `DELETE /containers/{id}`. The controller does not depend on the registry. |
 
 ## Change log
@@ -208,3 +207,4 @@ D's allowed `type` list contains exactly two Backend events:
 | 0.1 | 2026-11-30 | First draft |
 | 0.2 | 2026-12-06 | Added `list` and `health`; `mtime_set`; spike results (overwrite check, parent folders, mtime/ctime); stricter path and mode rules; `list_failed`; events aligned to D's envelope (Q5, Q7); `/healthz` in "reachable"; Debian 12; Q8 added |
 | 0.3 | 2026-12-06 | A's answers (Q1, Q2, Q6, container cap 2, 15 s timeout, gate fails closed on any error); Q9 and Q10 added |
+| 0.4 | 2026-12-10 | Incus backend implemented and passing the contract tests; event fixes done; `user.*` verified; added `invalid_request`, settings and diff method; Q9 built |
