@@ -70,11 +70,11 @@ Compose listens on `127.0.0.1:8000`, mounts `/var/run/docker.sock`, and writes d
 ### 2.1 Host requirements
 
 - Incus 6.0 or newer, with the `incus` command available to the user that runs the controller.
-- A ZFS storage pool (the diff evidence uses `zfs diff`).
+- A ZFS storage pool.
 - Bridge `incusbr0` (10.77.0.1/24, NAT and DNS off), ACL `decoy-acl`, and profile `decoy` (2 CPU, 1 GiB RAM, 512 processes, 5 GiB disk).
 - An image with the alias **`golden-base`**: Debian 12, `sshd`, the accounts `deploy`, `admin`, `backup`, and a `/healthz` on port 80 that returns `ok`.
 - The controller must run **on the Incus host**. `decoy-acl` lets the host (10.77.0.1) reach decoys on ports 22, 80 and 443, which the controller uses for its readiness checks.
-- The `zfs diff` step needs root (or equivalent permission). The simplest way is to run the controller with `sudo`.
+- The default `EVIDENCE_DIR` is under `/var/lib`, so the simplest way is to run the controller with `sudo`.
 
 Check the host before starting:
 
@@ -83,7 +83,6 @@ incus list                                  # incus works
 incus image list | grep golden-base         # the image alias exists
 incus profile list | grep decoy             # the profile exists
 incus network show incusbr0                 # ipv4.nat should be false
-zfs list | grep containers                  # note the dataset name, e.g. default/containers
 ```
 
 ### 2.2 Create a test key for the proxy
@@ -104,7 +103,6 @@ From the repo root, with the virtualenv created in section 1:
 ```bash
 sudo env BACKEND=incus \
   PROXY_PUBLIC_KEY="$(cat ~/proxy_test_key.pub)" \
-  ZFS_CONTAINERS_DATASET=default/containers \
   EVIDENCE_DIR=/var/lib/decoy-evidence \
   MAX_SESSION_SECONDS=7200 \
   .venv/bin/uvicorn controller.app.main:app --host 127.0.0.1 --port 8000
@@ -115,7 +113,6 @@ Notes:
 - Use **one worker** (no `--workers`). Each worker would start its own pool and backstop threads.
 - Call the venv's uvicorn by its full path, because `sudo` does not see your venv's `PATH`.
 - Pass the variables with `sudo env ...`. Plain `sudo -E` is sometimes blocked by the sudo configuration.
-- `ZFS_CONTAINERS_DATASET` must match your pool. Find it with `zfs list`. If it is wrong or unset, every destroy still deletes the container but reports `diff_saved: false`.
 
 ### 2.4 Fill the pool
 
@@ -245,7 +242,6 @@ To test it quickly, restart the controller with `MAX_SESSION_SECONDS=60` (the mi
 | `DECOY_IMAGE` | docker | `debian:12` | Image for Docker decoys |
 | `DECOY_NETWORK` | docker | unset | Docker network to attach decoys to |
 | `PROXY_PUBLIC_KEY` | incus | **required** | The proxy's OpenSSH public key, one line (`ssh-ed25519 ...`). Installed for `deploy`, `admin`, `backup` |
-| `ZFS_CONTAINERS_DATASET` | incus | unset | ZFS dataset holding the containers, e.g. `default/containers`. Needed for the diff. Unset means `diff_saved: false` |
 | `MAX_SESSION_SECONDS` | incus | `7200` | Hard cap for the backstop. Minimum 60 |
 | `POOL_SIZE` | incus | `2` | Warm containers kept ready (0 or more) |
 | `GOLDEN_IMAGE` | incus | `golden-base` | Incus image to clone |
@@ -314,7 +310,7 @@ Linux is required (the Docker fake runs real `sh`, `stat`, `chown`, `ln` against
 
 | File | What it covers |
 | --- | --- |
-| `tests/test_contract.py` | The contract, run against a fake Docker and, when a daemon is reachable, real Docker (skipped otherwise) |
+| `tests/test_contract.py` | The contract, run against a fake Docker, real Docker (skipped without a daemon) and real Incus (with `RUN_INCUS_TESTS=1`) |
 | `tests/test_fake_only.py` | Failure paths, rollback, concurrency and state transitions |
 | `tests/test_units_and_http.py` | Path and request validation, plus HTTP tests with `TestClient` |
 | `tests/test_events.py` | D's envelope and the Redis publisher |
@@ -322,13 +318,13 @@ Linux is required (the Docker fake runs real `sh`, `stat`, `chown`, `ln` against
 
 The fake tests prove the logic, not the real host. Verify on Incus with the commands in section 3.
 
-**Not done yet:** the contract tests in `test_contract.py` still run only against Docker. Adding Incus to the `backend` fixture, so the same tests run against both, is Task 6.
+To include Incus, stop the controller, destroy allocated decoys, then run with `sudo env RUN_INCUS_TESTS=1 PROXY_PUBLIC_KEY="..." .venv/bin/python -m pytest controller/tests/test_contract.py`.
 
 ---
 
 ## 8. How it works
 
-**Pool and allocation (Incus).** A background thread keeps `POOL_SIZE` containers warm. Each is cloned from `golden-base`, started, gets the proxy key, answers on SSH (banner) and `GET /healthz` (`ok`), and gets a `baseline` snapshot before it counts as ready. `POST /allocate` takes a lock, then returns the identity's existing container (`reused: true`), or refuses with `pool_empty` at the maximum, or claims a warm container (re-checking SSH and `/healthz`), or builds one on demand (about 4 to 5 seconds) if the pool is empty. A claim wakes the refill thread.
+**Pool and allocation (Incus).** A background thread keeps `POOL_SIZE` containers warm. Each is cloned from `golden-base`, started, gets the proxy key, answers on SSH (banner) and `GET /healthz` (`ok`) before it counts as ready. `POST /allocate` takes a lock, then returns the identity's existing container (`reused: true`), or refuses with `pool_empty` at the maximum, or claims a warm container (re-checking SSH and `/healthz`), or builds one on demand (about 4 to 5 seconds) if the pool is empty. A claim wakes the refill thread.
 
 **State lives on the containers**, so a restart needs no database:
 
@@ -339,6 +335,8 @@ The fake tests prove the logic, not the real host. Verify on Incus with the comm
 | `user.allocated_at` | when it was allocated (the backstop reads this) |
 
 On start the controller deletes containers left at `creating` by a crashed build and adopts the warm ones. Only names matching `decoy-[0-9a-f]{8}` are ever touched, so other instances (such as `golden-build`) are ignored.
+
+**Diff evidence.** On destroy, `find` runs inside the decoy and lists files whose `ctime` is after `user.allocated_at`. `/run`, the system journal and systemd's private temp folders are skipped. Deleted files are not listed.
 
 **Everything runs from the host.** Nothing is installed inside the decoy. `inject` uses `incus file push` and `incus exec`, with `--uid`, `--gid` and `--mode` always passed.
 
@@ -356,7 +354,7 @@ On start the controller deletes containers left at `creating` by a crashed build
 | `cannot run incus` | Root cannot find `incus`. Add `INCUS_BIN=/usr/bin/incus` (use the output of `which incus`) |
 | `PROXY_PUBLIC_KEY must be one OpenSSH public key line` | The variable is empty or unset. It must be one line starting with `ssh-ed25519 `, `ssh-rsa ` or `ecdsa-sha2-`. A key under `/tmp` is lost on reboot |
 | Pool refill times out waiting for `/healthz` or sshd | Start a clone by hand and check `curl http://<ip>/healthz` and `ssh` to it. Check that `golden-base` is the final image, not `golden-build` |
-| `diff_saved` is always `false` | Set `ZFS_CONTAINERS_DATASET` to the real dataset (`zfs list`), run the controller as root, and check `zfs list -t snapshot \| grep baseline`. The controller log says `diff failed for ...` with the reason |
+| `diff_saved` is `false` | Check that the controller can write to `EVIDENCE_DIR` (run it with `sudo`). The controller log gives the reason. It is also `false` if the container was already gone |
 | `Permission denied` reading an evidence file | The controller wrote it as root. Read it with `sudo` |
 | `address already in use` | `ss -ltnp \| grep :8000`, then pick another port |
 | Docker: `permission denied` on the socket | `sudo usermod -aG docker $USER && newgrp docker` |
@@ -372,7 +370,9 @@ On start the controller deletes containers left at `creating` by a crashed build
 - The controller has **no authentication** and must not be bound to a public interface. Error messages from `allocate_failed` can include the failed `incus` command, so do not forward them outside the internal network.
 - Running the controller inside Docker Compose with `BACKEND=incus` is not set up (it needs the host's Incus socket and the `10.77.0.0/24` network). Run it on the host.
 - The Incus pool starts empty until the first request (for example `GET /health`).
-- Tests do not yet run the contract suite against Incus (Task 6).
+- All decoys share the SSH host key from `golden-base`, so two attackers comparing fingerprints could tell they hit copies. A later fix is to generate keys per container (agree with A first if the proxy pins the key).
+- Diff evidence is collected inside the decoy, so an attacker with root (`deploy` and `admin` have sudo) could tamper with it. Collecting it from the host would close this.
+- Decoys share the host kernel, so `uname` and the login banner show the host's Ubuntu kernel on a Debian system.
 
 ---
 
