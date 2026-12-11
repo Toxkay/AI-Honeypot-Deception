@@ -335,7 +335,7 @@ class IncusBackend:
                 reason = "backstop_retry"
             elif pool == "allocated" and raw:
                 try:
-                    allocated_at = int(raw)
+                    allocated_at = float(raw)
                 except (TypeError, ValueError):
                     try:
                         allocated_at = datetime.fromisoformat(str(raw)).timestamp()
@@ -425,7 +425,7 @@ class IncusBackend:
         name, ip = self._take_warm(rows) or self._build_now()
 
         _incus("config", "set", name, f"{IDENTITY_KEY}={identity_id}")
-        _incus("config", "set", name, f"{ALLOCATED_AT_KEY}={int(time.time())}")
+        _incus("config", "set", name, f"{ALLOCATED_AT_KEY}={time.time():.6f}")
         _incus("config", "set", name, f"{POOL_KEY}=allocated")
         emit(
             "container.allocated",
@@ -664,7 +664,7 @@ class IncusBackend:
             raw = row["config"].get(ALLOCATED_AT_KEY)
             if raw:
                 try:
-                    since = int(raw)
+                    since = float(raw)
                 except (TypeError, ValueError):
                     since = datetime.fromisoformat(str(raw)).timestamp()
             else:
@@ -684,6 +684,9 @@ class IncusBackend:
                 "-not",
                 "-path",
                 "/tmp/systemd-private-*",
+                "-not",
+                "-path",
+                "/run",
                 "-printf",
                 FIND_FORMAT,
                 timeout=60,
