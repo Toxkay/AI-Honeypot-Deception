@@ -10,7 +10,7 @@ Every event has these fields. Unknown fields are rejected.
 | `session_id` | string or `null` | no | Which attacker session this belongs to. `null` before a session exists. |
 | `identity_id` | string or `null` | no | Which attacker identity this belongs to. `null` until the identity is known. |
 | `door` | one of `ssh`, `web`, `internal` | **yes** | Where the event came from. |
-| `type` | one of the event types in section 4 | **yes** | What kind of event it is. |
+| `type` | one of `ssh_auth_attempt`, `ssh_command`, `web_request`, `web_post_body`, `credential_issued`, `container_allocated`, `container_destroyed`, `llm_call`, `honeytoken_used` | **yes** | What kind of event it is. |
 | `payload` | object (key-value data) | no (defaults to `{}`) | The details of the event. The content depends on `type`. |
 | `schema_version` | string | no (defaults to `"1.0"`) | Which version of this contract the event follows. |
 

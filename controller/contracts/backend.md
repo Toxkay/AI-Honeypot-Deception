@@ -1,82 +1,80 @@
+Owner: B (Karen). Called by: A (gate, proxies), C (injector), D (events, debugging).
+Version: **v0.4**. Includes A's answers from `edge/skeleton` (`edge/CONTRACTS.md`, `edge/gate.yaml`, `registry/API.md`).
+Items marked **OPEN** still need a person's answer.
+
 ## 1. Purpose and rules
 
-The Backend is the **only** way anything in the system touches a decoy container. The controller (FastAPI) exposes it over HTTP, and the Edge and the Brain call the controller. Neither ever talks to Incus or Docker directly.
-
-Rules:
+The Backend is the **only** way anything in the system touches a decoy container. The controller (FastAPI) exposes it over HTTP. The Edge and the Brain's injector call the controller. Neither ever talks to Incus or Docker directly.
 
 1. **One container per attacker identity, never shared.**
-2. **Commands over HTTP, events over the bus.** The Backend answers requests over HTTP and publishes lifecycle and resource events to Redis Streams. Events travel one way only.
-3. **The Decoy never talks to the LLM or the Brain.** The only path from the Brain into a container is `inject` through the controller.
-4. **Nothing runs inside the decoy.** All operations are performed from the host.
-5. **The runtime is swappable.** `BACKEND=docker` (development) and `BACKEND=incus` (integration, demos) implement exactly the same interface and behave the same from the caller's point of view.
+2. **Commands over HTTP, events over the bus.** Events are written to the Redis stream `events` (see section 6). They travel one way only.
+3. **The decoy never talks to the LLM or the Brain.** The only path from the Brain into a container is `inject` through the controller.
+4. **Nothing runs inside the decoy** except what the golden image already contains (`sshd`, the portal app). All operations are performed from the host.
+5. **The runtime is swappable.** `BACKEND=docker` (development stand-in) and `BACKEND=incus` (integration, demos; implemented) implement the same interface. The same contract tests run against both.
 6. **Fail safe.** If something goes wrong, the Backend refuses or destroys. It never leaves a half-working container reachable.
+
+The Docker stand-in is **not** a real decoy (no init, no `sshd`, no real isolation, no disk limit). Never use it for cage tests.
 
 ## 2. Operations overview
 
 | Operation | HTTP | Called by | Purpose |
 | --- | --- | --- | --- |
-| `allocate` | `POST /allocate` | A (gate / proxies) | Give an identity a container (take one from the warm pool) |
-| `inject` | `POST /containers/{container_id}/inject` | C / Brain (injector) | Add a file to a running container |
-| `report` | `GET /containers/{container_id}/report` | D, debugging | Current state and resource counters |
-| `destroy` | `DELETE /containers/{container_id}` | A, controller timers | Save evidence, then delete the container |
+| `allocate` | `POST /allocate` | A | Give an identity a container |
+| `inject` | `POST /containers/{container_id}/inject` | C (injector) | Add one file to a running container |
+| `report` | `GET /containers/{container_id}/report` | D, debugging | State and resource counters |
+| `destroy` | `DELETE /containers/{container_id}` | A, controller timers | Save evidence, then delete |
+| `list` | `GET /containers` | A (restart recovery), debugging | List live containers *(new in 0.2, already in the code)* |
+| `health` | `GET /health` | everyone | Controller is up *(new in 0.2, already in the code)* |
 
 All bodies are JSON. Errors use the format in section 5.
 
 ## 3. Operations in detail
 
-```bash
-docker@docker-VirtualBox:~/Downloads/controller$ curl -s localhost:8000/openapi.json | python3 -c "import sys,json; [print(m.upper(), p) for p,v in json.load(sys.stdin)['paths'].items() for m in v]"
-GET /health
-POST /allocate
-POST /containers/{container_id}/inject
-GET /containers/{container_id}/report
-DELETE /containers/{container_id}
-```
-
-or open http://localhost:8000/docs#/default
-
 ### 3.1 `allocate`
-
-Gives an attacker identity a decoy container.
 
 Request:
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `identity_id` | string | Opaque. Issued by A's registry. The Backend never parses it. |
+| `identity_id` | string, 1 to 200 chars | Opaque. Issued by A's registry (looks like `id-4a91f20c3b8e1104`). Stored, never parsed. |
+| `credentials` | list of `{username, password}`, optional | **Phase 2 only** (A, Q1). The per-visitor password(s) set inside the container so `sudo` and `su` behave normally. Phase 1: not sent. |
 
 Response (200):
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `container_id` | string | Format `decoy-xxxxxxxx` (8 hex characters). Equal to the instance name. |
-| `ip` | string | Internal address on the decoy bridge. Only the proxies can reach it. |
-| `ssh_port` | integer | Default 22 |
+| `container_id` | string | `decoy-` + 8 lowercase hex. Equal to the instance name. |
+| `ip` | string | Address on the decoy bridge. Only the proxies can reach it. |
+| `ssh_port` | integer | 22 |
 | `reused` | boolean | `true` if this identity already had a live container |
 
 Behavior:
 
-- **Idempotent per identity.** If the identity already has a live container, return that container with `reused: true`. Never create a second one.
-- Takes a pre-started container from the warm pool, then refills the pool in the background.
-- The mapping identity to container is stored on the container itself (Incus `user.*` config key, for example `user.identity_id`) so it survives a controller restart. *(verify in the spike that this works on our Incus version)*
-- Installs the proxy's **public** key into the container's `authorized_keys`. The proxy holds the private key. The attacker never sees either. (see open question Q1)
-- Returns only after SSH inside the container is reachable.
-- Errors: `pool_empty`, `allocate_failed`.
+- **Idempotent per identity.** A live container for the identity is returned with `reused: true`. Never a second one.
+- Takes a pre-started container from the warm pool and refills the pool in the background (Phase 1; the Docker stand-in creates on demand).
+- The identity-to-container mapping is stored on the container itself (Incus `user.identity_id`, Docker label) so it survives a controller restart. `user.*` keys are verified on Incus 6.0.0.
+- Installs the **proxy's public key** into `~<user>/.ssh/authorized_keys` for **every allowed SSH bait user** (`deploy`, `admin`, `backup`). The proxy holds the private key. **Q2 answered by A.** How B receives the public key is a small **OPEN** point (Q9).
+- **Must answer within 15 seconds.** A's gate calls `POST /allocate` with a 15 s timeout. Any error or timeout keeps the gate closed.
+- **"Reachable" means two checks pass:** SSH accepts a connection **and** the portal answers `GET /healthz` with `ok` (C's routes file reserves `/healthz` "for the controller"). Only then does `allocate` return. *(Phase 1; the stand-in has neither service.)*
+- **Portal sync-status file:** C's design shows a "last sync" time from a static file and asks that the controller refresh it at allocation so it looks fresh. See **OPEN Q8**.
+- If the warm pool is empty, one container is built on demand. A stale container for the identity is replaced.
+- A reused allocation emits `container_allocated` again, with `reused: true`.
+- Errors: `pool_empty`, `allocate_failed`, `backend_unavailable`.
 
 ### 3.2 `inject`
 
-Adds one file to a running container. Injection **only adds**. It never modifies or removes anything.
+Adds **one file** to a running container. Injection only adds. It never modifies or removes anything.
 
 Request:
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `path` | string | Absolute path inside the container |
-| `content_b64` | string | File content, base64 |
-| `mode` | string | Octal string, default `"0644"` |
-| `owner` | string | User name or numeric uid, default `root` |
-| `group` | string | Group name or numeric gid, default `root` |
-| `mtime` | string or null | ISO 8601, best effort (see open question Q4) |
+| `path` | string | See path rules below |
+| `content_b64` | string | Valid base64. **Max 5 MiB decoded.** |
+| `mode` | string | Octal, 3 or 4 digits, default `"0644"`. **setuid / setgid / sticky are refused.** |
+| `owner` | string | Name (`[a-z_][a-z0-9_-]{0,31}`) or numeric uid, default `root` |
+| `group` | string | Same, default `root` |
+| `mtime` | ISO 8601 or null | Best effort. A time without a timezone is read as UTC. |
 
 Response (200):
 
@@ -84,125 +82,129 @@ Response (200):
 | --- | --- | --- |
 | `ok` | boolean |  |
 | `path` | string | The path written |
+| `mtime_set` | boolean or null | `null`: none requested. `false`: requested but not applied. |
 
-Behavior:
+Behavior (updated with the Phase 0 spike):
 
-- Implemented host-side (Incus: file push; Docker: equivalent copy). Nothing is installed in the container.
-- Creates missing parent directories, owned like the nearest existing parent. (verify behavior in the spike)
-- **Refuses to overwrite** an existing file (`path_exists`). The freeze rule is enforced by C's injector against the seen-ledger. This is a second, independent safety check, so a bug in the injector cannot break the rule.
-- **Path validation:** must be absolute, must not contain `..`, and must be inside an allowed root (see open question Q3 for the list).
-- If `mtime` is given, set it after the write. If it cannot be set, still succeed and report it in the response (open question Q4).
+- **The caller always sends `owner`, `group` and `mode` explicitly.** The backend does not guess; defaults exist only so a malformed call is still safe.
+- Implemented host-side (Incus `file push`; Docker equivalent). Nothing is installed in the container.
+- **Refuses to overwrite** an existing path (`path_exists`). The spike showed Incus does *not* refuse by itself, so the backend checks first. C's freeze rule against the seen-ledger is the main check; this is the second, independent one.
+- **Missing parent folders are created with the file's uid/gid and mode `0750`.** *(This replaces v0.1's "owned like the nearest existing parent", which the spike did not confirm.)*
+- **mtime can be set. ctime and birth time cannot be backdated** (they show the injection time). This is a documented limit, not a bug.
+- **Path rules** (code: `paths.py`). The path must be absolute, contain no `..` and no null byte, be already normalized (no `//`, `.`, trailing `/`), and sit **inside** one of the roots in section 7 of `container-layout.md`: `/home`, `/opt`, `/var/www`, `/srv`, `/tmp`. The root itself is not a valid target. Paths that reach those roots **through a symlink are refused**, because the decoy filesystem is attacker-controlled.
+- Known race: a file created inside the decoy between the existence check and the write is not detected.
 - Errors: `not_found`, `path_invalid`, `path_exists`, `inject_failed`.
 
 ### 3.3 `report`
 
-Returns the current state of one container.
+Response (200): `container_id`, `identity_id`, `state`, `created_at` (ISO 8601), `uptime_s`, `resources` (`cpu_pct`, `mem_bytes`, `disk_bytes`, `processes`).
 
-Response (200):
-
-| Field | Type | Notes |
-| --- | --- | --- |
-| `container_id` | string |  |
-| `identity_id` | string |  |
-| `state` | string | `starting`, `running`, `destroying` |
-| `created_at` | string | ISO 8601 |
-| `uptime_s` | integer |  |
-| `resources` | object | `cpu_pct`, `mem_bytes`, `disk_bytes`, `processes` |
-
-Behavior:
-
-- The HTTP response is a snapshot, mainly for debugging and for D.
-- Resource counters are also **published as events** on the event bus, using D's envelope (see section 6). Events go one way, so consumers do not have to poll.
+- `state` is `starting`, `running`, `stopped` or `destroying`. `stopped` means the container exited by itself (v0.4).
+- A snapshot for debugging and for D. Periodic resource events are **not** in D's event list yet (see section 6).
 - Errors: `not_found`.
 
 ### 3.4 `destroy`
 
-Saves the evidence and deletes the container.
+Response (200): `destroyed` (true also when it was already gone), `diff_saved` (false if saving the filesystem diff failed).
 
-Response (200):
+Order of work:
 
-| Field | Type | Notes |
-| --- | --- | --- |
-| `destroyed` | boolean | `true` also when the container was already gone |
-| `diff_saved` | boolean | `false` if saving the overlay diff failed |
+1. Mark the container `destroying`. New `inject` calls get `not_found`.
+2. Save the filesystem diff to `EVIDENCE_DIR/<container_id>.diff.json`. On Incus this lists files whose `ctime` is after allocation, found by running `find` **inside the container**, so a root attacker could tamper with it. **OPEN (B):** keep this or move to a host-side `zfs diff`.
+3. Delete the container. **Delete even if the diff failed**; report `diff_saved: false`.
+4. Emit `container_destroyed`.
 
-Behavior, in this order:
+Idempotent: destroying a container that is already gone returns `destroyed: true`, `diff_saved: false` and emits no event. A warm pool member returns `not_found`. Errors: `destroy_failed`.
 
-1. Mark the container `destroying`. Refuse new `inject` calls (`not_found`style error with state `destroying`).
-2. Publish the final events and save the disk-overlay diff.
-3. Delete the container. **Delete even if the diff fails**, and report `diff_saved: false` plus an error event.
-4. Publish a `destroyed` event.
-- **Idempotent.** Destroying a container that is already gone returns ok. Retries are safe.
-- Errors: `destroy_failed` (only if the delete itself fails after retries).
+### 3.5 `list` (new)
+
+`GET /containers` returns `{ "containers": [ { container_id, identity_id, ip, state, created_at } ] }`. Only allocated, running containers are listed. Used by A to rebuild its view after a restart. Error: `list_failed` (502, retryable).
 
 ## 4. Identifiers
 
 | ID | Owner | Format | Notes |
 | --- | --- | --- | --- |
-| `identity_id` | A (registry) | opaque string | The Backend stores it but never parses it |
-| `container_id` | B | `decoy-` + 8 hex chars | Same as the Incus instance name (valid hostname characters only) |
-| `session_id` | Edge (A) | opaque string | Not created by the Backend. Events from the Backend carry `identity_id` and `container_id`; D joins them with sessions. |
+| `identity_id` | A (registry) | opaque string | Stored, never parsed |
+| `container_id` | B | `decoy-[0-9a-f]{8}` | Same as the instance name |
+| `session_id` | Edge (A) | opaque | Never created by the Backend; Backend events carry `null` |
 
 ## 5. Errors
 
-All errors return JSON:
-
-```json
-{ "error": { "code": "pool_empty", "message": "no warm container available", "retryable": true } }
-```
+All errors: `{ "error": { "code": "...", "message": "...", "retryable": true|false } }`
 
 | Code | HTTP | When | Retryable |
 | --- | --- | --- | --- |
-| `pool_empty` | 503 | No warm container available and creating one failed or timed out | yes |
-| `allocate_failed` | 502 | The container was created but did not become reachable | yes |
-| `not_found` | 404 | Unknown `container_id`, or container is being destroyed | no |
-| `path_invalid` | 422 | Path not absolute, contains `..`, or outside the allowed roots | no |
-| `path_exists` | 409 | Target file already exists (injection only adds) | no |
+| `pool_empty` | 503 | Already at `MAX_CONTAINERS` | yes |
+| `allocate_failed` | 502 | Created but did not become reachable | yes |
+| `not_found` | 404 | Unknown `container_id`, warm pool member, or being destroyed | no |
+| `path_invalid` | 422 | Not absolute, `..`, not normalized, outside roots, or via a symlink | no |
+| `path_exists` | 409 | Target already exists | no |
 | `inject_failed` | 502 | The push or a follow-up step failed | yes |
-| `destroy_failed` | 500 | The delete failed after retries | yes |
+| `destroy_failed` | 500 | Delete failed after retries | yes |
+| `invalid_request` | 422 | Bad body: mode, base64, content over 5 MiB, owner or group name | no |
+| `list_failed` | 502 | The runtime could not list containers *(new)* | yes |
 
-Fail-safe rule for callers: if `allocate` fails, the gate must **not** open (as in the proposal: if routing fails, the gate never opens).
+Fail-safe rule for callers: if `allocate` fails, the gate must **not** open.
 
-## 6. Events published by the Backend
+`backend_unavailable` (503, retryable, **added in 0.2 and now in the code**) means the runtime itself is not reachable, for example no Docker daemon. A's gate treats **any** non-2xx answer from `/allocate` as `allocate_failed` and stays closed, so no gate change is needed.
 
-Events use D's envelope:
+## 6. Events
 
-`event_id, ts, session_id, identity_id, door, type, payload, schema_version`
+D's contract (`common/EVENTS.md`, v1.0) is the authority. The Backend publishes to the Redis stream **`events`**; each message has one field `data` holding the event as JSON.
 
-The Backend is not part of a session or a door, so `session_id` and `door` are `null` or a fixed value (open question Q5, ask D).
+Envelope, as D defines it: `event_id`, `ts` (UTC, timezone required), `session_id`, `identity_id`, `door`, `type`, `payload`, `schema_version`. Unknown fields are rejected.
+
+Answers from D's contract:
+
+| Field | Backend value | Answers |
+| --- | --- | --- |
+| `door` | `"internal"` (required; `null` is rejected) | **Q5** |
+| `session_id` | `null` | **Q5** |
+| `schema_version` | `"1.0"` (a string) |  |
+| `type` | one of D's allowed types only |  |
+
+D's allowed `type` list contains exactly two Backend events:
 
 | `type` | When | Payload |
 | --- | --- | --- |
-| `container.allocated` | After `allocate` succeeds | `container_id`, `reused` |
-| `container.injected` | After `inject` succeeds | `container_id`, `path`, `mode`, `owner` |
-| `container.resources` | Periodically while running | `cpu_pct`, `mem_bytes`, `disk_bytes`, `processes` |
-| `container.diff_saved` | Overlay diff stored | `container_id`, location |
-| `container.destroyed` | After delete | `container_id`, `diff_saved` |
-| `container.error` | Any failure above | `container_id`, `code`, `message` |
+| `container_allocated` | After `allocate` succeeds | `container_id`, `reused` |
+| `container_destroyed` | After delete | `container_id`, `diff_saved` |
 
-Open question for D: does the seen-ledger need any event from the Backend? In the proposal it is built from proxy events (paths listed, files read, pages served), so the Backend probably emits none. Confirm rather than build something no one consumes.
+Without `REDIS_URL`, events are only logged. A Redis failure never fails the request.
+
+**OPEN, ask D:** v0.1 also wanted `container.injected`, `container.resources`, `container.diff_saved` and `container.error`. They are not in D's list. Option 1: D adds types (a reviewed PR that bumps `schema_version`). Option 2: those stay as log lines only. **Proposal:** option 2 for now, except ask D to add `container_error` and `container_injected` if the dashboard needs them.
+
+**Q7 answered:** the seen-ledger is built from proxy events, so the Backend emits nothing for it.
 
 ## 7. Lifecycle and limits
 
 - One container per identity.
-- Resource caps per container (profile): 2 CPU, 1 GiB RAM, 512 processes, 5 GiB disk.
-- Session limits (idle about 15 minutes, hard cap 2 hours) are enforced by the proxies in A's design. The Backend `destroy` is what they call. The controller should also enforce the 2-hour hard cap as a backstop (open question Q6).
-- Hard caps on number of containers (value to be set with A in `gate.yaml`).
+- Profile caps: 2 CPU, 1 GiB RAM, 512 processes, 5 GiB disk. The Docker stand-in applies CPU, memory and PIDs only.
+- Idle (15 min) and hard cap (2 h) are enforced by A's proxies, which call `destroy`. Fixed bait logins (`bait_fixed`) get a shorter cap of 30 min in the proxy. **Q6 answered: yes**, the controller also enforces the 2 h cap as a backstop, and it does not need to know the login kind.
+- Maximum number of containers: **2** (`limits.max_containers` in A's `gate.yaml`). The controller enforces the same number as a second check, read from the env var `MAX_CONTAINERS` (default 2). At the limit, `allocate` returns `pool_empty`. Warm pool containers do not count.
+- Incus settings: `POOL_SIZE` (warm containers, default 2) and `MAX_SESSION_SECONDS` (backstop, default 7200, minimum 60).
+- Base image: **Debian 12** (matches C's Universe: `alex-app01` runs Debian 12). Default `DECOY_IMAGE` in the code is `debian:12`.
 
-## 8. Open questions and approvals
+## 8. Questions and status
 
-| # | Question | Ask | Proposed answer |
+| # | Question | Ask | Status |
 | --- | --- | --- | --- |
-| Q1 | What does A need in the allocate request beyond `identity_id` (login user, the credential used)? Phase 2 sets the user's password at allocation. Who supplies it? | A | Start with `identity_id` only; extend when A confirms |
-| Q2 | How does the proxy authenticate its second SSH connection? | A | Controller installs the proxy's public key at allocation |
-| Q3 | Allowed path roots for `inject`, and owner of injected files | C | `/home`, `/opt`, `/var/www`, `/srv`, `/tmp` (to be confirmed with the filesystem layout) |
-| Q4 | Can `mtime` be set on pushed files? What does `ctime` show? | B (Task 4 spike) | Best effort; document that ctime cannot be backdated |
-| Q5 | Which values for `session_id` and `door` in Backend events? | D | `null` |
-| Q6 | Does the controller enforce the 2-hour hard cap as a backstop? | A, B | Yes |
-| Q7 | Does the seen-ledger need any Backend event? | D | No |
+| Q1 | What does A need in `allocate` beyond `identity_id`? | A | **ANSWERED.** Phase 1: `identity_id` only. Phase 2: optional `credentials` list `[{username, password}]`. |
+| Q2 | How does the proxy authenticate its second SSH hop? | A | **ANSWERED.** Controller installs the proxy's public key for `deploy`, `admin`, `backup`. |
+| Q3 | Allowed inject roots and owners | C | **ANSWERED in code and layout:** `/home`, `/opt`, `/var/www`, `/srv`, `/tmp`; caller sets owner. C to tick approval. |
+| Q4 | Can `mtime` be set? What does `ctime` show? | B | **ANSWERED by the spike:** mtime yes, ctime and birth time no. |
+| Q5 | `session_id` and `door` in Backend events | D | **ANSWERED:** `null` and `"internal"`. |
+| Q6 | Controller enforces 2 h backstop | A, B | **ANSWERED: yes.** |
+| Q7 | Seen-ledger needs a Backend event? | D | **ANSWERED:** no. |
+| Q8 | Who refreshes the portal's sync-status file at allocation, and with what? | C, B | **OPEN.** Proposal: the controller writes it at allocation (one more `inject`-style host write). C names the path and format. |
+| Q9 | How does B get the proxy's **public** key? | A, B | **BUILT, A to confirm.** The env var `PROXY_PUBLIC_KEY` (one OpenSSH line). |
+| Q10 | The registry has `POST /identities/{id}/expire`, "called when a decoy container is destroyed". Who calls it? | A | **OPEN.** Proposal: A's proxy calls it right after `DELETE /containers/{id}`. The controller does not depend on the registry. |
 
-## 10. Change log
+## Change log
 
 | Version | Date | Change |
 | --- | --- | --- |
-| 0.1 | 2026-11-30 | First draft | 
+| 0.1 | 2026-11-30 | First draft |
+| 0.2 | 2026-12-06 | Added `list` and `health`; `mtime_set`; spike results (overwrite check, parent folders, mtime/ctime); stricter path and mode rules; `list_failed`; events aligned to D's envelope (Q5, Q7); `/healthz` in "reachable"; Debian 12; Q8 added |
+| 0.3 | 2026-12-06 | A's answers (Q1, Q2, Q6, container cap 2, 15 s timeout, gate fails closed on any error); Q9 and Q10 added |
+| 0.4 | 2026-12-10 | Incus backend implemented and passing the contract tests; event fixes done; `user.*` verified; added `invalid_request`, settings and diff method; Q9 built |
