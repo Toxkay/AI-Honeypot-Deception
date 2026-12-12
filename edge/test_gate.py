@@ -3,7 +3,19 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from edge.gate import AllocationResult, Gate, check_gate
+from fastapi.testclient import TestClient
+
+from controller.app.backends.docker_backend import DockerBackend
+from controller.app.main import create_app as create_controller_app
+from controller.tests.fakes import FakeClient
+from edge.gate import (
+    AllocationResult,
+    Gate,
+    HttpControllerAllocator,
+    HttpRegistryAuthClient,
+    check_gate,
+)
+from registry.main import create_app as create_registry_app
 from registry.models import IssueCredentialRequest
 from registry.policy import load_gate_policy
 from registry.store import RegistryStore
@@ -198,3 +210,69 @@ def test_generated_vs_bait_fixed_caps_and_fail_safe_allocate(tmp_path: Path) -> 
         assert len(failing_alloc.calls) == 1
     finally:
         failing_store.close()
+
+
+def test_http_allocate_destroy_and_registry_expire_end_to_end(tmp_path: Path) -> None:
+    """Verify Gate + HttpControllerAllocator.destroy + HttpRegistryAuthClient.expire_identity."""
+    registry_app = create_registry_app(db_path=tmp_path / "registry.db")
+    controller_backend = DockerBackend(
+        client=FakeClient(str(tmp_path / "fake-docker")),
+        evidence_dir=str(tmp_path / "evidence"),
+    )
+    controller_app = create_controller_app(backend=controller_backend)
+    policy = load_gate_policy()
+
+    with (
+        TestClient(registry_app) as reg_http,
+        TestClient(controller_app) as ctrl_http,
+    ):
+        auth_client = HttpRegistryAuthClient(client=reg_http)
+        controller_client = HttpControllerAllocator(client=ctrl_http)
+        gate = Gate(
+            policy=policy,
+            auth_check=auth_client,
+            allocator=controller_client,
+            destroyer=controller_client.destroy,
+            expire_identity=auth_client.expire_identity,
+        )
+
+        # 1. Issue a generated /.env credential in Registry
+        issued = reg_http.post(
+            "/credentials/issue",
+            json={"visitor_key": "cookie-e2e", "source_ip": "198.51.100.77"},
+        ).json()
+
+        # 2. Authenticate through Gate -> allocates a real controller container
+        decision = check_gate(
+            gate, issued["username"], issued["password"], "ssh", "198.51.100.77"
+        )
+        assert decision.allowed is True
+        assert decision.identity_id == issued["identity_id"]
+        assert decision.container is not None
+        cid = decision.container.container_id
+
+        gate.register_session("sess-e2e", "198.51.100.77", decision.identity_id, cid)
+        listed = ctrl_http.get("/containers").json()["containers"]
+        assert [c["container_id"] for c in listed] == [cid]
+
+        # 3. Teardown calls DELETE /containers/{cid}, then POST /identities/{id}/expire (Q10)
+        teardown = gate.teardown_session("sess-e2e", cid, decision.identity_id)
+        assert teardown.destroyed is True
+        assert teardown.diff_saved is True
+        assert teardown.expired_count == 1
+
+        # Container is gone and session slot is released
+        assert ctrl_http.get("/containers").json()["containers"] == []
+
+        # 4. Credential is now expired and rejected on subsequent login
+        relogin = check_gate(
+            gate, issued["username"], issued["password"], "ssh", "198.51.100.77"
+        )
+        assert relogin.allowed is False
+        assert relogin.reason == "invalid_credentials"
+
+        # 5. Teardown is idempotent on an already-destroyed container
+        teardown_again = gate.teardown_session("sess-e2e", cid, decision.identity_id)
+        assert teardown_again.destroyed is True
+        assert teardown_again.diff_saved is False
+        assert teardown_again.expired_count == 0
