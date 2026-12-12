@@ -1,0 +1,46 @@
+# Gate and credential policy (owner: Security A)
+# Single source of truth for Edge gate thresholds, fixed bait pairs, and caps.
+
+schema_version: "0.1"
+
+denied_users:
+  - root
+
+bait_fixed:
+  - username: admin
+    password: admin123
+    doors: [ssh, web]
+    links_identity: false
+    sudo: true
+  - username: deploy
+    password: deploy2024
+    doors: [ssh]
+    links_identity: false
+    sudo: true
+  - username: backup
+    password: backup
+    doors: [ssh]
+    links_identity: false
+    sudo: false
+
+generated_credentials:
+  username: deploy
+  doors: [ssh, web]
+  password_length: 14
+  unused_ttl_s: 86400   # 24 hours if never used
+  links_identity: true
+
+rate_limit:
+  max_failed_logins: 20 # >20 failed logins in window_s triggers block
+  window_s: 60
+  block_duration_s: 900 # 15 minutes
+  exempt_ips:
+    - 127.0.0.1
+    - "::1"
+
+limits:
+  max_sessions_per_ip: 3
+  max_containers: 2
+  idle_timeout_s: 900          # 15 minutes
+  hard_cap_s: 7200             # 2 hours
+  bait_fixed_hard_cap_s: 1800  # shorter cap for fixed bait logins

@@ -3,3 +3,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 evidence/
+*.db
+*.db-wal
+*.db-shm
