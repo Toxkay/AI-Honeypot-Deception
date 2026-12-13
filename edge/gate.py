@@ -12,7 +12,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from registry.models import (
     AuthCheckRequest,
@@ -22,6 +22,8 @@ from registry.models import (
     ExpireIdentityResponse,
     IssueCredentialRequest,
     IssueCredentialResponse,
+    RecordSignalsRequest,
+    RecordSignalsResponse,
 )
 from registry.policy import GatePolicy, load_gate_policy
 
@@ -69,10 +71,14 @@ class GateDecision(BaseModel):
     failures_in_window: int | None = None
     block_duration_s: int | None = None
     error_code: str | None = None
+    is_returner: bool = False
+    matched_strong_signals: list[str] = Field(default_factory=list)
+    corroborating_signals: list[str] = Field(default_factory=list)
 
 
 AuthCheckFn = Callable[[AuthCheckRequest], AuthCheckResponse]
 IssueCredentialFn = Callable[[IssueCredentialRequest], IssueCredentialResponse]
+RecordSignalsFn = Callable[[str, RecordSignalsRequest], RecordSignalsResponse]
 AllocateFn = Callable[[str], AllocationResult]
 DestroyFn = Callable[[str], DestroyResult]
 ExpireIdentityFn = Callable[[str], ExpireIdentityResponse]
@@ -106,6 +112,16 @@ class HttpRegistryAuthClient:
         resp = self._client.post(f"/identities/{identity_id}/expire")
         resp.raise_for_status()
         return ExpireIdentityResponse.model_validate(resp.json())
+
+    def record_signals(
+        self, identity_id: str, req: RecordSignalsRequest
+    ) -> RecordSignalsResponse:
+        """Record Tier 0 signals for identity_id via POST /identities/{id}/signals."""
+        resp = self._client.post(
+            f"/identities/{identity_id}/signals", json=req.model_dump()
+        )
+        resp.raise_for_status()
+        return RecordSignalsResponse.model_validate(resp.json())
 
     def close(self) -> None:
         if self._owns_client:
@@ -302,6 +318,11 @@ class Gate:
         door: DoorName,
         source_ip: str,
         visitor_key: str | None = None,
+        ssh_pubkey_fingerprints: list[str] | None = None,
+        hassh: str | None = None,
+        tls_fingerprint: str | None = None,
+        user_agent: str | None = None,
+        timing_bucket: str | None = None,
     ) -> GateDecision:
         """Evaluate an authentication attempt and allocate only when allowed."""
         now = self._clock()
@@ -334,6 +355,11 @@ class Gate:
                     door=door,
                     source_ip=source_ip,
                     visitor_key=visitor_key,
+                    ssh_pubkey_fingerprints=ssh_pubkey_fingerprints or [],
+                    hassh=hassh,
+                    tls_fingerprint=tls_fingerprint,
+                    user_agent=user_agent,
+                    timing_bucket=timing_bucket,
                 )
             )
         except (httpx.HTTPError, OSError, RuntimeError, ValueError):
@@ -403,6 +429,9 @@ class Gate:
             container=container,
             idle_timeout_s=self._policy.limits.idle_timeout_s,
             hard_cap_s=hard_cap_s,
+            is_returner=auth.is_returner,
+            matched_strong_signals=auth.matched_strong_signals,
+            corroborating_signals=auth.corroborating_signals,
         )
 
 
@@ -413,6 +442,11 @@ def check_gate(
     door: DoorName,
     source_ip: str,
     visitor_key: str | None = None,
+    ssh_pubkey_fingerprints: list[str] | None = None,
+    hassh: str | None = None,
+    tls_fingerprint: str | None = None,
+    user_agent: str | None = None,
+    timing_bucket: str | None = None,
 ) -> GateDecision:
     """Functional wrapper around Gate.evaluate."""
     return gate.evaluate(
@@ -421,6 +455,11 @@ def check_gate(
         door=door,
         source_ip=source_ip,
         visitor_key=visitor_key,
+        ssh_pubkey_fingerprints=ssh_pubkey_fingerprints,
+        hassh=hassh,
+        tls_fingerprint=tls_fingerprint,
+        user_agent=user_agent,
+        timing_bucket=timing_bucket,
     )
 
 

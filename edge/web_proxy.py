@@ -36,9 +36,11 @@ from edge.gate import (
     HttpControllerAllocator,
     HttpRegistryAuthClient,
     IssueCredentialFn,
+    RecordSignalsFn,
     check_gate,
 )
-from registry.models import IssueCredentialRequest
+from edge.tier0 import Tier0BehaviorTracker, extract_web_tier0
+from registry.models import IssueCredentialRequest, RecordSignalsRequest
 from registry.policy import load_gate_policy
 
 logger = logging.getLogger(__name__)
@@ -248,10 +250,13 @@ def build_web_app(
     issue_credential: IssueCredentialFn,
     config: WebProxyConfig | None = None,
     publisher: AsyncEventPublisher | None = None,
+    record_signals: RecordSignalsFn | None = None,
+    behavior_tracker: Tier0BehaviorTracker | None = None,
 ) -> web.Application:
     """Build the Edge aiohttp web Application."""
     cfg = config or WebProxyConfig()
     templates = _TemplateSet(cfg.templates_dir)
+    tracker = behavior_tracker or Tier0BehaviorTracker()
     sessions: dict[str, _WebSession] = {}
     client_holder: dict[str, ClientSession] = {}
     reaper_holder: dict[str, asyncio.Task[None]] = {}
@@ -267,16 +272,19 @@ def build_web_app(
         redirect_location: str | None = None,
         extra: dict[str, Any] | None = None,
     ) -> None:
+        tier0 = extract_web_tier0(request, VISITOR_COOKIE_NAME)
         payload: dict[str, Any] = {
             "method": request.method,
             "path": request.path,
             "query": request.query_string,
             "status_code": status_code,
             "redirect_location": redirect_location,
-            "user_agent": request.headers.get("User-Agent"),
+            "user_agent": tier0.user_agent,
             "src_ip": source_ip,
             "proxied": proxied,
         }
+        if tier0.tls_fingerprint is not None:
+            payload["tls_fingerprint"] = tier0.tls_fingerprint
         if extra:
             payload.update(extra)
         await safe_publish(
@@ -437,6 +445,22 @@ def build_web_app(
             username=issued.username,
             password=issued.password,
         )
+        if record_signals is not None:
+            tier0 = extract_web_tier0(request, VISITOR_COOKIE_NAME)
+            try:
+                await asyncio.to_thread(
+                    record_signals,
+                    issued.identity_id,
+                    RecordSignalsRequest(
+                        door="web",
+                        source_ip=source_ip,
+                        visitor_key=visitor_key,
+                        tls_fingerprint=tier0.tls_fingerprint,
+                        user_agent=tier0.user_agent,
+                    ),
+                )
+            except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+                logger.warning("Failed to record Tier 0 signals on /.env: %s", exc)
         resp = _response_with_server_header(
             cfg.server_header,
             status=200,
@@ -489,7 +513,12 @@ def build_web_app(
             username, password = _parse_login_credentials(
                 raw_body, request.content_type
             )
-            visitor_key = request.cookies.get(VISITOR_COOKIE_NAME)
+            tier0 = extract_web_tier0(request, VISITOR_COOKIE_NAME)
+            visitor_key = tier0.visitor_cookie
+            timing = tracker.record_credential_attempt(
+                source_ip, "web", username, password
+            )
+            timing_bucket = "rapid_spray" if timing.likely_bot else "interactive"
             decision = await asyncio.to_thread(
                 check_gate,
                 gate,
@@ -498,6 +527,11 @@ def build_web_app(
                 "web",
                 source_ip,
                 visitor_key,
+                None,
+                None,
+                tier0.tls_fingerprint,
+                tier0.user_agent,
+                timing_bucket,
             )
             allowed = bool(
                 decision.allowed
@@ -621,6 +655,9 @@ def build_web_app(
                         "username": username,
                         "credential_kind": decision.kind,
                         "container_id": decision.container.container_id,
+                        "tls_fingerprint": tier0.tls_fingerprint,
+                        "is_returner": decision.is_returner,
+                        "likely_bot": timing.likely_bot,
                     },
                 ),
             )
@@ -869,6 +906,7 @@ def main() -> None:
         issue_credential=auth_client.issue_credential,
         config=config,
         publisher=publisher,
+        record_signals=auth_client.record_signals,
     )
     try:
         web.run_app(app, host=config.host, port=config.port)
