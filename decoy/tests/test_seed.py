@@ -57,7 +57,9 @@ def _open_readonly(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def test_row_counts_explicit_pks_and_foreign_keys(seeded_build: dict[str, Path]) -> None:
+def test_row_counts_explicit_pks_and_foreign_keys(
+    seeded_build: dict[str, Path],
+) -> None:
     db_path = seeded_build["db_path"]
     expected_counts = {
         "users": 13,
@@ -86,7 +88,9 @@ def test_row_counts_explicit_pks_and_foreign_keys(seeded_build: dict[str, Path])
         for table, expected in expected_counts.items():
             ids = [
                 row[0]
-                for row in conn.execute(f"SELECT id FROM {table} ORDER BY id ASC;").fetchall()
+                for row in conn.execute(
+                    f"SELECT id FROM {table} ORDER BY id ASC;"
+                ).fetchall()
             ]
             assert len(ids) == expected
             assert ids == list(range(1, expected + 1))
@@ -251,7 +255,9 @@ def test_monotonic_ids_and_no_audit_time_travel(seeded_build: dict[str, Path]) -
     try:
         users = conn.execute("SELECT id, created_at FROM users;").fetchall()
         customers = conn.execute("SELECT code, created_at FROM customers;").fetchall()
-        orders = conn.execute("SELECT id, ref, booked_at FROM orders ORDER BY id ASC;").fetchall()
+        orders = conn.execute(
+            "SELECT id, ref, booked_at FROM orders ORDER BY id ASC;"
+        ).fetchall()
         invoices = conn.execute(
             "SELECT id, invoice_no, issued_at FROM invoices ORDER BY id ASC;"
         ).fetchall()
@@ -263,8 +269,12 @@ def test_monotonic_ids_and_no_audit_time_travel(seeded_build: dict[str, Path]) -
         conn.close()
 
     assert [o["booked_at"] for o in orders] == sorted(o["booked_at"] for o in orders)
-    assert [i["issued_at"] for i in invoices] == sorted(i["issued_at"] for i in invoices)
-    assert [k["created_at"] for k in api_keys] == sorted(k["created_at"] for k in api_keys)
+    assert [i["issued_at"] for i in invoices] == sorted(
+        i["issued_at"] for i in invoices
+    )
+    assert [k["created_at"] for k in api_keys] == sorted(
+        k["created_at"] for k in api_keys
+    )
     assert [a["ts"] for a in audit_rows] == sorted(a["ts"] for a in audit_rows)
 
     user_created = {u["id"]: u["created_at"] for u in users}
@@ -292,7 +302,9 @@ def test_passwords_and_api_key_patterns(
 ) -> None:
     conn = _open_readonly(seeded_build["db_path"])
     try:
-        users = conn.execute("SELECT username, is_admin, password_hash FROM users;").fetchall()
+        users = conn.execute(
+            "SELECT username, is_admin, password_hash FROM users;"
+        ).fetchall()
         api_keys = conn.execute("SELECT label, key_value FROM api_keys;").fetchall()
     finally:
         conn.close()
@@ -308,7 +320,9 @@ def test_passwords_and_api_key_patterns(
             assert not verify_password("", user["password_hash"])
 
     patterns = company_spec["patterns"]
-    service_formats = {svc["label"]: svc["key_format"] for svc in company_spec["services"]}
+    service_formats = {
+        svc["label"]: svc["key_format"] for svc in company_spec["services"]
+    }
     assert len(api_keys) == len(service_formats)
     for row in api_keys:
         fmt = service_formats[row["label"]]
@@ -371,4 +385,6 @@ def test_sync_status_manifest_and_byte_identical_rebuilds(
     assert all("password_hash" not in u for u in manifest["users"])
     assert sum(1 for c in manifest["customers"] if c["is_anchor"]) == 12
     assert sum(1 for c in manifest["customers"] if not c["is_anchor"]) == 138
-    assert all("key_value" not in k and len(k["key_last4"]) == 4 for k in manifest["api_keys"])
+    assert all(
+        "key_value" not in k and len(k["key_last4"]) == 4 for k in manifest["api_keys"]
+    )

@@ -35,10 +35,34 @@ ISO_UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _LOCALES: tuple[dict[str, Any], ...] = (
     {
         "country": "EG",
-        "cities": ("Alexandria", "Cairo", "Port Said", "Suez", "Damietta", "10th of Ramadan"),
+        "cities": (
+            "Alexandria",
+            "Cairo",
+            "Port Said",
+            "Suez",
+            "Damietta",
+            "10th of Ramadan",
+        ),
         "phone_prefix": "+20 2 5550",
-        "first_names": ("Tamer", "Nadia", "Khaled", "Mona", "Bassem", "Farida", "Wael", "Riham"),
-        "last_names": ("Soliman", "Hegazy", "Barakat", "El-Sayed", "Farouk", "Morsy", "Shawky"),
+        "first_names": (
+            "Tamer",
+            "Nadia",
+            "Khaled",
+            "Mona",
+            "Bassem",
+            "Farida",
+            "Wael",
+            "Riham",
+        ),
+        "last_names": (
+            "Soliman",
+            "Hegazy",
+            "Barakat",
+            "El-Sayed",
+            "Farouk",
+            "Morsy",
+            "Shawky",
+        ),
     },
     {
         "country": "LB",
@@ -92,21 +116,81 @@ _LOCALES: tuple[dict[str, Any], ...] = (
 )
 
 _SECTOR_CARGO: dict[str, tuple[str, ...]] = {
-    "Textiles": ("Dyed cotton fabric rolls", "Woven garment cartons", "Industrial polyester yarn pallets"),
-    "Foods": ("Packaged olive oil drums", "Canned tomato paste cases", "Dried pasta bulk cartons"),
-    "Chemicals": ("Industrial soda ash bags", "Polymer resin granules", "Water-treatment reagents"),
-    "Ceramics": ("Glazed porcelain floor tiles", "Sanitaryware ceramic crates", "Refractory kiln bricks"),
-    "Pharma": ("Blister packaging film rolls", "Medical glass vial cartons", "Sterile saline pallets"),
-    "Agro": ("Processed citrus concentrate", "Animal feed protein pellets", "Irrigation drip tubing"),
-    "Paper": ("Kraft linerboard reels", "Corrugated carton sheets", "Uncoated printing paper"),
-    "Electronics": ("Low-voltage switchgear assemblies", "LED luminaire housings", "Control panel enclosures"),
-    "Marine": ("Marine anti-fouling coatings", "Mooring hawser coils", "Deck valve assemblies"),
-    "Furniture": ("Flat-pack timber panels", "Upholstered seating frames", "Laminated office cabinetry"),
-    "Steel": ("Cold-rolled steel coils", "Galvanized pipe bundles", "Structural angle sections"),
-    "Plastics": ("HDPE blow-molding resin", "Thermoformed food trays", "PVC conduit bundles"),
-    "Glass": ("Tempered architectural glass", "Amber beverage bottle pallets", "Float glass crated sheets"),
-    "Home Goods": ("Stainless cookware cartons", "Woven floor rug bales", "Household storage bins"),
-    "Dates": ("Sorted Siwa date cartons", "Vacuum-packed date paste", "Confectionery date boxes"),
+    "Textiles": (
+        "Dyed cotton fabric rolls",
+        "Woven garment cartons",
+        "Industrial polyester yarn pallets",
+    ),
+    "Foods": (
+        "Packaged olive oil drums",
+        "Canned tomato paste cases",
+        "Dried pasta bulk cartons",
+    ),
+    "Chemicals": (
+        "Industrial soda ash bags",
+        "Polymer resin granules",
+        "Water-treatment reagents",
+    ),
+    "Ceramics": (
+        "Glazed porcelain floor tiles",
+        "Sanitaryware ceramic crates",
+        "Refractory kiln bricks",
+    ),
+    "Pharma": (
+        "Blister packaging film rolls",
+        "Medical glass vial cartons",
+        "Sterile saline pallets",
+    ),
+    "Agro": (
+        "Processed citrus concentrate",
+        "Animal feed protein pellets",
+        "Irrigation drip tubing",
+    ),
+    "Paper": (
+        "Kraft linerboard reels",
+        "Corrugated carton sheets",
+        "Uncoated printing paper",
+    ),
+    "Electronics": (
+        "Low-voltage switchgear assemblies",
+        "LED luminaire housings",
+        "Control panel enclosures",
+    ),
+    "Marine": (
+        "Marine anti-fouling coatings",
+        "Mooring hawser coils",
+        "Deck valve assemblies",
+    ),
+    "Furniture": (
+        "Flat-pack timber panels",
+        "Upholstered seating frames",
+        "Laminated office cabinetry",
+    ),
+    "Steel": (
+        "Cold-rolled steel coils",
+        "Galvanized pipe bundles",
+        "Structural angle sections",
+    ),
+    "Plastics": (
+        "HDPE blow-molding resin",
+        "Thermoformed food trays",
+        "PVC conduit bundles",
+    ),
+    "Glass": (
+        "Tempered architectural glass",
+        "Amber beverage bottle pallets",
+        "Float glass crated sheets",
+    ),
+    "Home Goods": (
+        "Stainless cookware cartons",
+        "Woven floor rug bales",
+        "Household storage bins",
+    ),
+    "Dates": (
+        "Sorted Siwa date cartons",
+        "Vacuum-packed date paste",
+        "Confectionery date boxes",
+    ),
 }
 
 _SERVICE_SCOPES: dict[str, str] = {
@@ -130,7 +214,9 @@ def format_iso_utc(dt: datetime) -> str:
     return dt.astimezone(UTC).strftime(ISO_UTC_FORMAT)
 
 
-def _random_dt_between(rng: random.Random, start_dt: datetime, end_dt: datetime) -> datetime:
+def _random_dt_between(
+    rng: random.Random, start_dt: datetime, end_dt: datetime
+) -> datetime:
     if start_dt > end_dt:
         raise ValueError(f"start_dt {start_dt!r} exceeds end_dt {end_dt!r}")
     span = int((end_dt - start_dt).total_seconds())
@@ -143,7 +229,9 @@ def _slug(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.lower())
 
 
-def resolve_admin_password(admin_password: str | None, gate_path: Path | None = DEFAULT_GATE_PATH) -> str:
+def resolve_admin_password(
+    admin_password: str | None, gate_path: Path | None = DEFAULT_GATE_PATH
+) -> str:
     """Resolve the admin password from CLI arg, env var, or edge/gate.yaml."""
     if admin_password:
         return admin_password
@@ -190,7 +278,9 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(digest, expected_hex)
 
 
-def _generate_key_value(key_format: str, patterns: dict[str, str], rng: random.Random) -> str:
+def _generate_key_value(
+    key_format: str, patterns: dict[str, str], rng: random.Random
+) -> str:
     if key_format == "aws_key":
         pattern = patterns["aws_key"]
         prefix = pattern.split("[", 1)[0]
@@ -224,7 +314,9 @@ def _build_users(
     for idx, member in enumerate(company["staff"], start=1):
         created_dt = parse_iso_utc(member["started"]).replace(hour=9)
         if created_dt > last_sync_dt:
-            raise ValueError(f"Staff {member['username']} created_at exceeds last_sync_at")
+            raise ValueError(
+                f"Staff {member['username']} created_at exceeds last_sync_at"
+            )
         login_window_start = max(created_dt, last_sync_dt - timedelta(days=30))
         last_login_at = (
             format_iso_utc(_random_dt_between(rng, login_window_start, last_sync_dt))
@@ -300,10 +392,14 @@ def _build_customers(
 
     for idx, anchor in enumerate(company["customers"], start=1):
         if anchor["tier"] not in tiers:
-            raise ValueError(f"Anchor customer {anchor['code']} has invalid tier {anchor['tier']!r}")
+            raise ValueError(
+                f"Anchor customer {anchor['code']} has invalid tier {anchor['tier']!r}"
+            )
         created_dt = parse_iso_utc(anchor["since"]).replace(hour=9)
         if created_dt > last_sync_dt:
-            raise ValueError(f"Anchor customer {anchor['code']} created_at exceeds last_sync_at")
+            raise ValueError(
+                f"Anchor customer {anchor['code']} created_at exceeds last_sync_at"
+            )
         domain = anchor["email"].split("@", 1)[1]
         sector = anchor["name"].split()[-1]
         customers.append(
@@ -328,9 +424,7 @@ def _build_customers(
 
     name_spec = company["generation"]["customer_name"]
     candidates = [
-        (root, sector)
-        for root in name_spec["roots"]
-        for sector in name_spec["sectors"]
+        (root, sector) for root in name_spec["roots"] for sector in name_spec["sectors"]
     ]
     rng.shuffle(candidates)
 
@@ -340,7 +434,9 @@ def _build_customers(
     tier_weights = (20, 35, 45)
     for tier in tier_choices:
         if tier not in tiers:
-            raise ValueError(f"Missing expected tier {tier!r} in vocabulary.customer_tiers")
+            raise ValueError(
+                f"Missing expected tier {tier!r} in vocabulary.customer_tiers"
+            )
 
     next_id = len(customers) + 1
     for root, sector in candidates:
@@ -357,7 +453,9 @@ def _build_customers(
         domain = f"{_slug(root)}.com"
         email_local = f"{_slug(first)}.{_slug(last)}"
         phone = f"{locale['phone_prefix']} {200 + next_id:03d}"
-        created_dt = _random_dt_between(rng, min_created, max_created).replace(minute=0, second=0)
+        created_dt = _random_dt_between(rng, min_created, max_created).replace(
+            minute=0, second=0
+        )
 
         customers.append(
             {
@@ -380,7 +478,9 @@ def _build_customers(
         next_id += 1
 
     if len(customers) != target_count:
-        raise RuntimeError(f"Generated {len(customers)} customers, expected {target_count}")
+        raise RuntimeError(
+            f"Generated {len(customers)} customers, expected {target_count}"
+        )
     return customers
 
 
@@ -406,7 +506,11 @@ def _build_orders(
     rng.shuffle(customer_pool)
 
     for customer in customer_pool[:target_count]:
-        eligible_staff = [u for u in staff_users if u["_created_dt"] <= last_sync_dt - timedelta(days=3)]
+        eligible_staff = [
+            u
+            for u in staff_users
+            if u["_created_dt"] <= last_sync_dt - timedelta(days=3)
+        ]
         creator = rng.choice(eligible_staff)
         earliest_booked = max(
             customer["_created_dt"] + timedelta(hours=1),
@@ -415,13 +519,17 @@ def _build_orders(
         )
         if earliest_booked > last_sync_dt - timedelta(hours=1):
             earliest_booked = max(customer["_created_dt"], creator["_created_dt"])
-        booked_dt = _random_dt_between(rng, earliest_booked, last_sync_dt - timedelta(hours=1))
+        booked_dt = _random_dt_between(
+            rng, earliest_booked, last_sync_dt - timedelta(hours=1)
+        )
 
         origin_port, destination_port = rng.sample(ports, 2)
         age_days = (last_sync_dt - booked_dt).total_seconds() / 86400.0
 
         if age_days >= 30:
-            status = rng.choices(("delivered", "delayed", "cleared"), weights=(88, 7, 5), k=1)[0]
+            status = rng.choices(
+                ("delivered", "delayed", "cleared"), weights=(88, 7, 5), k=1
+            )[0]
         elif age_days >= 10:
             status = rng.choices(
                 ("delivered", "cleared", "at_customs", "in_transit", "delayed"),
@@ -430,12 +538,21 @@ def _build_orders(
             )[0]
         elif age_days >= 3:
             status = rng.choices(
-                ("booked", "in_transit", "at_customs", "cleared", "delayed", "delivered"),
+                (
+                    "booked",
+                    "in_transit",
+                    "at_customs",
+                    "cleared",
+                    "delayed",
+                    "delivered",
+                ),
                 weights=(15, 35, 25, 15, 5, 5),
                 k=1,
             )[0]
         else:
-            status = rng.choices(("booked", "in_transit", "at_customs"), weights=(55, 35, 10), k=1)[0]
+            status = rng.choices(
+                ("booked", "in_transit", "at_customs"), weights=(55, 35, 10), k=1
+            )[0]
 
         if status not in allowed_statuses:
             raise ValueError(f"Order status {status!r} not in vocabulary.order_status")
@@ -451,7 +568,9 @@ def _build_orders(
         else:
             delivered_at = None
 
-        sector_cargo = _SECTOR_CARGO.get(customer["_sector"], ("Palletized commercial freight",))
+        sector_cargo = _SECTOR_CARGO.get(
+            customer["_sector"], ("Palletized commercial freight",)
+        )
         candidates.append(
             {
                 "customer_id": customer["id"],
@@ -470,7 +589,14 @@ def _build_orders(
         )
 
     # Sort chronologically before assigning sequential IDs and order_ref.
-    candidates.sort(key=lambda o: (o["_booked_dt"], o["customer_id"], o["created_by"], o["origin_port"]))
+    candidates.sort(
+        key=lambda o: (
+            o["_booked_dt"],
+            o["customer_id"],
+            o["created_by"],
+            o["origin_port"],
+        )
+    )
 
     month_seq: dict[tuple[int, int], int] = defaultdict(int)
     orders: list[dict[str, Any]] = []
@@ -515,23 +641,39 @@ def _build_invoices(
         is_overdue_eligible = due_dt < last_sync_dt
 
         if not can_pay:
-            status = "overdue" if is_overdue_eligible and rng.random() < 0.35 else rng.choice(("draft", "issued"))
-        elif order_status == "delivered" and issued_dt <= last_sync_dt - timedelta(days=10):
+            status = (
+                "overdue"
+                if is_overdue_eligible and rng.random() < 0.35
+                else rng.choice(("draft", "issued"))
+            )
+        elif order_status == "delivered" and issued_dt <= last_sync_dt - timedelta(
+            days=10
+        ):
             if is_overdue_eligible:
-                status = rng.choices(("paid", "overdue", "issued"), weights=(78, 12, 10), k=1)[0]
+                status = rng.choices(
+                    ("paid", "overdue", "issued"), weights=(78, 12, 10), k=1
+                )[0]
             else:
                 status = rng.choices(("paid", "issued"), weights=(82, 18), k=1)[0]
         elif is_overdue_eligible:
-            status = rng.choices(("paid", "overdue", "issued"), weights=(45, 35, 20), k=1)[0]
+            status = rng.choices(
+                ("paid", "overdue", "issued"), weights=(45, 35, 20), k=1
+            )[0]
         elif (last_sync_dt - issued_dt).days < 3:
-            status = rng.choices(("draft", "issued", "paid"), weights=(35, 55, 10), k=1)[0]
+            status = rng.choices(
+                ("draft", "issued", "paid"), weights=(35, 55, 10), k=1
+            )[0]
         else:
-            status = rng.choices(("issued", "paid", "draft"), weights=(55, 35, 10), k=1)[0]
+            status = rng.choices(
+                ("issued", "paid", "draft"), weights=(55, 35, 10), k=1
+            )[0]
 
         if not can_pay and status == "paid":
             raise AssertionError("Cancelled order cannot receive a paid invoice")
         if status not in allowed_statuses:
-            raise ValueError(f"Invoice status {status!r} not in vocabulary.invoice_status")
+            raise ValueError(
+                f"Invoice status {status!r} not in vocabulary.invoice_status"
+            )
 
         if status == "paid":
             max_paid = min(due_dt + timedelta(days=5), last_sync_dt)
@@ -583,7 +725,9 @@ def _build_api_keys(
     for svc in company["services"]:
         created_dt = parse_iso_utc(svc["introduced"]).replace(hour=9)
         if created_dt > last_sync_dt:
-            raise ValueError(f"Service {svc['label']} created_at {created_dt!r} exceeds last_sync_at")
+            raise ValueError(
+                f"Service {svc['label']} created_at {created_dt!r} exceeds last_sync_at"
+            )
         last_used_dt = _random_dt_between(
             rng,
             max(created_dt, last_sync_dt - timedelta(days=7)),
@@ -659,7 +803,9 @@ def _build_audit_log(
     action_weights = (22, 6, 26, 28, 13, 3, 2)
     for act in (*ops_actions, "api_key_created"):
         if act not in allowed_actions:
-            raise ValueError(f"Audit action {act!r} missing from vocabulary.audit_actions")
+            raise ValueError(
+                f"Audit action {act!r} missing from vocabulary.audit_actions"
+            )
 
     portal_start = parse_iso_utc("2023-02-06T09:00:00Z")
     while len(entries) < target_count:
@@ -671,7 +817,11 @@ def _build_audit_log(
             target_type, target_ref, detail = None, None, "Portal session established"
         elif action == "login_failed":
             target_dt = portal_start
-            target_type, target_ref, detail = None, None, "Invalid credentials presented"
+            target_type, target_ref, detail = (
+                None,
+                None,
+                "Invalid credentials presented",
+            )
         elif action == "customer_search":
             cust = rng.choice(customers)
             target_dt = cust["_created_dt"]
@@ -714,7 +864,9 @@ def _build_audit_log(
             }
         )
 
-    entries.sort(key=lambda e: (e["_ts_dt"], e["action"], e["username"], e["target_ref"] or ""))
+    entries.sort(
+        key=lambda e: (e["_ts_dt"], e["action"], e["username"], e["target_ref"] or "")
+    )
     for idx, entry in enumerate(entries, start=1):
         entry["id"] = idx
     return entries
@@ -974,7 +1126,9 @@ def build_seed(
 
     sync_status = _build_sync_status(company, canonical_sync_at)
     sync_status_path.parent.mkdir(parents=True, exist_ok=True)
-    sync_status_path.write_text(json.dumps(sync_status, indent=2) + "\n", encoding="utf-8")
+    sync_status_path.write_text(
+        json.dumps(sync_status, indent=2) + "\n", encoding="utf-8"
+    )
 
     manifest = _build_manifest(
         company, sync_status, users, customers, orders, invoices, api_keys, audit_log
@@ -985,9 +1139,18 @@ def build_seed(
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Build deterministic Vessara portal seed artifacts.")
-    parser.add_argument("--db-path", type=Path, required=True, help="Output path for portal.db")
-    parser.add_argument("--sync-status-path", type=Path, required=True, help="Output path for sync_status.json")
+    parser = argparse.ArgumentParser(
+        description="Build deterministic Vessara portal seed artifacts."
+    )
+    parser.add_argument(
+        "--db-path", type=Path, required=True, help="Output path for portal.db"
+    )
+    parser.add_argument(
+        "--sync-status-path",
+        type=Path,
+        required=True,
+        help="Output path for sync_status.json",
+    )
     parser.add_argument(
         "--manifest-path",
         type=Path,
