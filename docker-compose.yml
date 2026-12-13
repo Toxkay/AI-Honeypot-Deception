@@ -19,3 +19,18 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./evidence:/evidence
+
+  ingest:
+    build:
+      context: .
+      dockerfile: observability/Dockerfile
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      SESSIONS_DB: /data/sessions.db
+    depends_on:
+      - redis
+    volumes:
+      - sessions-data:/data
+
+volumes:
+  sessions-data:
