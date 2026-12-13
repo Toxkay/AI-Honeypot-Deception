@@ -35,7 +35,7 @@
     "customer_code": "CUS-{NNNN}",
     "order_ref": "VSL{YY}{MM}-{NNNN}",
     "invoice_no": "INV-{YYYY}-{NNNN}",
-    "aws_key": "AKIA[0-9A-Z]{16}",
+    "aws_key": "VSLK[0-9A-Z]{16}",
     "internal_api_key": "vsk_live_[0-9a-z]{24}"
   },
 
