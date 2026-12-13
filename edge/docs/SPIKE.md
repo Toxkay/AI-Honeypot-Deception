@@ -36,7 +36,7 @@ does not meet that bar for our architecture:
    - Pure Python 3.12 `asyncio` lets the SSH proxy share `edge/gate.py`,
      `edge/events.py`, and `common/events.py` directly.
 
-**Verified in:** `edge/test_spike.py::test_asyncssh_terminate_and_reoriginate_with_key`
+**Verified in:** `edge/tests/test_ssh_proxy.py::test_bait_pair_exec_reoriginates_and_tears_down_on_disconnect`
 (password auth checked by `Gate` -> second connection via Ed25519 key -> command
 output relayed back to client).
 
@@ -56,4 +56,4 @@ output relayed back to client).
 - Truncating logged payload previews to a bounded size (e.g., 4 KiB) keeps
   `web_post_body` events safe for Redis Streams and `sessions.db`.
 
-**Verified in:** `edge/test_spike.py::test_aiohttp_captures_post_body_and_forwards`.
+**Verified in:** `edge/tests/test_web_proxy.py::test_valid_login_allocates_and_proxies_authenticated_requests`.

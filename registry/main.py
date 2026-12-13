@@ -17,6 +17,8 @@ from registry.models import (
     IdentityResponse,
     IssueCredentialRequest,
     IssueCredentialResponse,
+    RecordSignalsRequest,
+    RecordSignalsResponse,
 )
 from registry.policy import DEFAULT_GATE_PATH, load_gate_policy
 from registry.store import RegistryStore
@@ -87,6 +89,15 @@ def create_app(
     @app.post("/identities/{identity_id}/expire", response_model=ExpireIdentityResponse)
     def expire_identity(identity_id: str) -> ExpireIdentityResponse:
         res = get_store().expire_identity(identity_id)
+        if res is None:
+            raise HTTPException(status_code=404, detail="identity_not_found")
+        return res
+
+    @app.post("/identities/{identity_id}/signals", response_model=RecordSignalsResponse)
+    def record_signals(
+        identity_id: str, req: RecordSignalsRequest
+    ) -> RecordSignalsResponse:
+        res = get_store().record_signals(identity_id, req)
         if res is None:
             raise HTTPException(status_code=404, detail="identity_not_found")
         return res

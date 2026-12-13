@@ -9,14 +9,24 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from edge.identity import (
+    ObservedSignals,
+    StoredIdentityProfile,
+    evaluate_identity_match,
+    observed_to_signal_tuples,
+)
 from registry.models import (
     AuthCheckRequest,
     AuthCheckResponse,
     CredentialSummary,
+    DoorName,
     ExpireIdentityResponse,
     IdentityResponse,
+    IdentitySignalSummary,
     IssueCredentialRequest,
     IssueCredentialResponse,
+    RecordSignalsRequest,
+    RecordSignalsResponse,
 )
 from registry.policy import GatePolicy
 
@@ -102,6 +112,89 @@ class RegistryStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_creds_user ON credentials (username, status)"
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS identity_signals (
+                    identity_id TEXT NOT NULL REFERENCES identities(identity_id),
+                    signal_kind TEXT NOT NULL,
+                    signal_strength TEXT NOT NULL,
+                    signal_value TEXT NOT NULL,
+                    door TEXT NOT NULL,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    PRIMARY KEY (identity_id, signal_kind, signal_value)
+                )
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_signals_lookup ON identity_signals (signal_kind, signal_value)"
+            )
+
+    def _upsert_signals_locked(
+        self,
+        identity_id: str,
+        door: DoorName,
+        observed: ObservedSignals,
+        now_iso: str,
+    ) -> int:
+        tuples = observed_to_signal_tuples(observed)
+        if not tuples:
+            return 0
+        self._conn.executemany(
+            """
+            INSERT INTO identity_signals (
+                identity_id, signal_kind, signal_strength, signal_value,
+                door, first_seen_at, last_seen_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(identity_id, signal_kind, signal_value)
+            DO UPDATE SET last_seen_at = excluded.last_seen_at, door = excluded.door
+            """,
+            [
+                (identity_id, kind, strength, value, door, now_iso, now_iso)
+                for kind, strength, value in tuples
+            ],
+        )
+        return len(tuples)
+
+    def _load_profile_locked(
+        self, identity_id: str, kind: str
+    ) -> StoredIdentityProfile:
+        rows = self._conn.execute(
+            """
+            SELECT signal_kind, signal_value
+            FROM identity_signals
+            WHERE identity_id = ?
+            """,
+            (identity_id,),
+        ).fetchall()
+        signals: dict[str, set[str]] = {}
+        for row in rows:
+            signals.setdefault(row["signal_kind"], set()).add(row["signal_value"])
+        return StoredIdentityProfile(
+            identity_id=identity_id, kind=kind, signals=signals
+        )
+
+    def _find_candidates_by_pubkeys_locked(
+        self, pubkeys: list[str]
+    ) -> list[StoredIdentityProfile]:
+        if not pubkeys:
+            return []
+        placeholders = ",".join("?" for _ in pubkeys)
+        id_rows = self._conn.execute(
+            f"""
+            SELECT DISTINCT i.identity_id, i.kind
+            FROM identity_signals s
+            JOIN identities i ON i.identity_id = s.identity_id
+            WHERE s.signal_kind = 'ssh_pubkey' AND s.signal_value IN ({placeholders})
+            ORDER BY i.created_at ASC
+            """,
+            pubkeys,
+        ).fetchall()
+        return [
+            self._load_profile_locked(row["identity_id"], row["kind"])
+            for row in id_rows
+        ]
 
     def _expire_stale_locked(self, now: datetime) -> None:
         """Transition any unused credentials past expires_at to expired."""
@@ -141,6 +234,14 @@ class RegistryStore:
                     (req.visitor_key, username),
                 ).fetchone()
                 if existing is not None:
+                    self._upsert_signals_locked(
+                        existing["identity_id"],
+                        "web",
+                        ObservedSignals(
+                            source_ip=req.source_ip, web_cookie=req.visitor_key
+                        ),
+                        now_iso,
+                    )
                     return IssueCredentialResponse(
                         identity_id=existing["identity_id"],
                         username=existing["username"],
@@ -185,6 +286,12 @@ class RegistryStore:
                     expires_at,
                 ),
             )
+            self._upsert_signals_locked(
+                identity_id,
+                "web",
+                ObservedSignals(source_ip=req.source_ip, web_cookie=req.visitor_key),
+                now_iso,
+            )
 
         return IssueCredentialResponse(
             identity_id=identity_id,
@@ -209,6 +316,15 @@ class RegistryStore:
 
         now = self._clock()
         now_iso = _format_ts(now)
+        observed = ObservedSignals(
+            source_ip=req.source_ip,
+            ssh_pubkey_fingerprints=req.ssh_pubkey_fingerprints,
+            web_cookie=req.visitor_key,
+            hassh=req.hassh,
+            tls_fingerprint=req.tls_fingerprint,
+            user_agent=req.user_agent,
+            timing_bucket=req.timing_bucket,
+        )
 
         with self._lock, self._conn:
             self._expire_stale_locked(now)
@@ -228,12 +344,27 @@ class RegistryStore:
                             "UPDATE credentials SET last_used_at = ? WHERE credential_id = ?",
                             (now_iso, row["credential_id"]),
                         )
+                        profile = self._load_profile_locked(
+                            row["identity_id"], "generated"
+                        )
+                        match = evaluate_identity_match(
+                            observed,
+                            [profile],
+                            credential_kind="generated",
+                            matched_credential_identity_id=row["identity_id"],
+                        )
+                        self._upsert_signals_locked(
+                            row["identity_id"], req.door, observed, now_iso
+                        )
                         return AuthCheckResponse(
                             allowed=True,
                             reason="matched_generated",
                             kind="generated",
                             links_identity=self._policy.generated_credentials.links_identity,
                             identity_id=row["identity_id"],
+                            is_returner=match.is_returner,
+                            matched_strong_signals=match.strong_matches,
+                            corroborating_signals=match.corroborating_signals,
                         )
 
             for pair in self._policy.bait_fixed:
@@ -242,6 +373,27 @@ class RegistryStore:
                     and hmac.compare_digest(pair.username, req.username)
                     and hmac.compare_digest(pair.password, req.password)
                 ):
+                    pubkey_candidates = self._find_candidates_by_pubkeys_locked(
+                        req.ssh_pubkey_fingerprints
+                    )
+                    match = evaluate_identity_match(
+                        observed, pubkey_candidates, credential_kind="bait_fixed"
+                    )
+                    if match.merged_identity_id is not None:
+                        self._upsert_signals_locked(
+                            match.merged_identity_id, req.door, observed, now_iso
+                        )
+                        return AuthCheckResponse(
+                            allowed=True,
+                            reason="matched_bait_fixed",
+                            kind="bait_fixed",
+                            links_identity=True,
+                            identity_id=match.merged_identity_id,
+                            is_returner=match.is_returner,
+                            matched_strong_signals=match.strong_matches,
+                            corroborating_signals=match.corroborating_signals,
+                        )
+
                     identity_id = _new_id("id")
                     self._conn.execute(
                         """
@@ -249,6 +401,9 @@ class RegistryStore:
                         VALUES (?, 'bait_fixed', ?, ?)
                         """,
                         (identity_id, req.source_ip, now_iso),
+                    )
+                    self._upsert_signals_locked(
+                        identity_id, req.door, observed, now_iso
                     )
                     return AuthCheckResponse(
                         allowed=True,
@@ -290,6 +445,35 @@ class RegistryStore:
                 expired_count=cur.rowcount,
             )
 
+    def record_signals(
+        self, identity_id: str, req: RecordSignalsRequest
+    ) -> RecordSignalsResponse | None:
+        """Persist Tier 0 signals against an existing identity_id."""
+        now_iso = _format_ts(self._clock())
+        with self._lock, self._conn:
+            exists = self._conn.execute(
+                "SELECT 1 FROM identities WHERE identity_id = ?",
+                (identity_id,),
+            ).fetchone()
+            if exists is None:
+                return None
+
+            observed = ObservedSignals(
+                source_ip=req.source_ip or "",
+                ssh_pubkey_fingerprints=req.ssh_pubkey_fingerprints,
+                web_cookie=req.visitor_key,
+                hassh=req.hassh,
+                tls_fingerprint=req.tls_fingerprint,
+                user_agent=req.user_agent,
+                timing_bucket=req.timing_bucket,
+            )
+            recorded = self._upsert_signals_locked(
+                identity_id, req.door, observed, now_iso
+            )
+            return RecordSignalsResponse(
+                identity_id=identity_id, recorded_count=recorded
+            )
+
     def get_identity(self, identity_id: str) -> IdentityResponse | None:
         """Fetch identity metadata and credential status summaries (without raw passwords)."""
         now = self._clock()
@@ -316,6 +500,16 @@ class RegistryStore:
                 (identity_id,),
             ).fetchall()
 
+            signal_rows = self._conn.execute(
+                """
+                SELECT signal_kind, signal_strength, signal_value, door, first_seen_at, last_seen_at
+                FROM identity_signals
+                WHERE identity_id = ?
+                ORDER BY first_seen_at ASC, signal_kind ASC, signal_value ASC
+                """,
+                (identity_id,),
+            ).fetchall()
+
             return IdentityResponse(
                 identity_id=ident["identity_id"],
                 kind=ident["kind"],
@@ -332,5 +526,16 @@ class RegistryStore:
                         last_used_at=row["last_used_at"],
                     )
                     for row in cred_rows
+                ],
+                signals=[
+                    IdentitySignalSummary(
+                        signal_kind=row["signal_kind"],
+                        signal_strength=row["signal_strength"],
+                        signal_value=row["signal_value"],
+                        door=row["door"],
+                        first_seen_at=row["first_seen_at"],
+                        last_seen_at=row["last_seen_at"],
+                    )
+                    for row in signal_rows
                 ],
             )

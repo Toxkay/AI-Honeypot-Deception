@@ -28,6 +28,7 @@ from edge.events import (
     safe_publish,
 )
 from edge.gate import Gate, GateDecision, build_default_gate, check_gate
+from edge.tier0 import Tier0BehaviorTracker, extract_ssh_tier0
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +130,7 @@ async def teardown_ssh_state(
     state: _SSHSessionState,
     gate: Gate,
     publisher: AsyncEventPublisher | None = None,
+    behavior_tracker: Tier0BehaviorTracker | None = None,
     on_done: Callable[[str], None] | None = None,
 ) -> None:
     """Idempotently close upstream SSH and tear down container/identity via Gate."""
@@ -162,6 +164,16 @@ async def teardown_ssh_state(
             else:
                 gate.release_session(state.session_id)
 
+            likely_bot = (
+                behavior_tracker.get_session_likely_bot(
+                    state.session_id, state.source_ip
+                )
+                if behavior_tracker is not None
+                else False
+            )
+            if behavior_tracker is not None:
+                behavior_tracker.clear_session(state.session_id)
+
             duration_s = round(max(0.0, time.monotonic() - state.started_at), 3)
             await safe_publish(
                 publisher,
@@ -170,7 +182,11 @@ async def teardown_ssh_state(
                     identity_id=identity_id,
                     door=Door.SSH,
                     type=EventType.SESSION_ENDED,
-                    payload={"reason": state.end_reason, "duration_s": duration_s},
+                    payload={
+                        "reason": state.end_reason,
+                        "duration_s": duration_s,
+                        "likely_bot": likely_bot,
+                    },
                 ),
             )
         finally:
@@ -274,6 +290,7 @@ async def start_ssh_proxy(
     gate: Gate,
     config: SSHProxyConfig,
     publisher: AsyncEventPublisher | None = None,
+    behavior_tracker: Tier0BehaviorTracker | None = None,
 ) -> SSHProxyHandle:
     """Start the Edge AsyncSSH proxy server and return its handle."""
     host_key = (
@@ -282,6 +299,7 @@ async def start_ssh_proxy(
         else load_or_create_host_key(config.server_host_key)
     )
     client_key = load_client_key(config.proxy_client_key)
+    tracker = behavior_tracker or Tier0BehaviorTracker()
     teardown_tasks: set[asyncio.Task[None]] = set()
     active_conns: dict[str, asyncssh.SSHServerConnection] = {}
     all_torn_down = asyncio.Event()
@@ -297,7 +315,11 @@ async def start_ssh_proxy(
             return
         task = asyncio.create_task(
             teardown_ssh_state(
-                state, gate, publisher=publisher, on_done=_on_teardown_done
+                state,
+                gate,
+                publisher=publisher,
+                behavior_tracker=tracker,
+                on_done=_on_teardown_done,
             )
         )
         teardown_tasks.add(task)
@@ -306,6 +328,7 @@ async def start_ssh_proxy(
     class EdgeSSHServer(asyncssh.SSHServer):
         def __init__(self) -> None:
             self._conn: asyncssh.SSHServerConnection | None = None
+            self._offered_pubkeys: list[str] = []
 
         def connection_made(self, conn: asyncssh.SSHServerConnection) -> None:
             self._conn = conn
@@ -321,6 +344,13 @@ async def start_ssh_proxy(
             return True
 
         def public_key_auth_supported(self) -> bool:
+            return True
+
+        def validate_public_key(self, username: str, key: asyncssh.SSHKey) -> bool:
+            fp = key.get_fingerprint("sha256")
+            if fp and fp not in self._offered_pubkeys:
+                self._offered_pubkeys.append(fp)
+            # Capture offered key fingerprints for Tier 0 while Gate still governs auth.
             return False
 
         def kbdint_auth_supported(self) -> bool:
@@ -332,8 +362,25 @@ async def start_ssh_proxy(
             peername = self._conn.get_extra_info("peername")
             source_ip = str(peername[0]) if peername else "unknown"
 
+            tier0 = extract_ssh_tier0(self._conn, self._offered_pubkeys)
+            timing = tracker.record_credential_attempt(
+                source_ip, "ssh", username, password
+            )
+            timing_bucket = "rapid_spray" if timing.likely_bot else "interactive"
+
             decision = await asyncio.to_thread(
-                check_gate, gate, username, password, "ssh", source_ip
+                check_gate,
+                gate,
+                username,
+                password,
+                "ssh",
+                source_ip,
+                None,
+                tier0.offered_pubkey_fingerprints,
+                tier0.hassh,
+                None,
+                None,
+                timing_bucket,
             )
             allowed = bool(
                 decision.allowed
@@ -388,6 +435,11 @@ async def start_ssh_proxy(
                         "reason": reason,
                         "credential_kind": decision.kind,
                         "container_id": container_id,
+                        "hassh": tier0.hassh,
+                        "client_version": tier0.client_version,
+                        "offered_pubkey_fingerprints": tier0.offered_pubkey_fingerprints,
+                        "likely_bot": timing.likely_bot,
+                        "is_returner": decision.is_returner,
                     },
                 ),
             )
@@ -453,6 +505,9 @@ async def start_ssh_proxy(
                             "username": username,
                             "credential_kind": decision.kind,
                             "container_id": container_id,
+                            "hassh": tier0.hassh,
+                            "is_returner": decision.is_returner,
+                            "likely_bot": timing.likely_bot,
                         },
                     ),
                 )
@@ -497,6 +552,7 @@ async def start_ssh_proxy(
         is_exec = process.command is not None
 
         if is_exec:
+            cmd_timing = tracker.record_command_timing(state.session_id)
             await safe_publish(
                 publisher,
                 Event(
@@ -509,6 +565,7 @@ async def start_ssh_proxy(
                         "mode": "exec",
                         "username": state.username,
                         "src_ip": state.source_ip,
+                        "interval_ms": cmd_timing.last_interval_ms,
                     },
                 ),
             )
@@ -542,6 +599,7 @@ async def start_ssh_proxy(
                 state.last_activity = time.monotonic()
                 if not is_exec:
                     for cmd in cmd_buffer.feed(chunk):
+                        cmd_timing = tracker.record_command_timing(state.session_id)
                         await safe_publish(
                             publisher,
                             Event(
@@ -554,6 +612,7 @@ async def start_ssh_proxy(
                                     "mode": "shell",
                                     "username": state.username,
                                     "src_ip": state.source_ip,
+                                    "interval_ms": cmd_timing.last_interval_ms,
                                 },
                             ),
                         )

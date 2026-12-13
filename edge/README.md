@@ -5,7 +5,8 @@ Guide to how Security A's Edge proxies (`edge/ssh_proxy.py` and
 work together with Security B's `BACKEND=incus` controller inside `decoy-host`.
 
 *(For the initial KVM/libvirt Ubuntu 24.04 VM setup and ZFS/Incus baseline, see
-`edge/INCUS_DEV_SETUP.md`.)*
+`edge/docs/INCUS_DEV_SETUP.md`. Additional architecture/spike/request notes
+live in `edge/CONTRACTS.md`, `edge/docs/SPIKE.md`, and `edge/docs/REQUESTS.md`.)*
 
 ---
 
@@ -51,6 +52,14 @@ Attacker / Tester
 5. **Event telemetry:** Both proxies and the Registry publish validated
    `common.events.Event` envelopes to Redis Stream `events` (field `data`) when
    `REDIS_URL` is configured.
+6. **Tier 0 & strong-signal identity matching:** `edge/tier0.py` captures
+   HASSH, SSH client banners, offered SSH public-key fingerprints, Web TLS/JA3
+   fingerprints, `User-Agent`, and login/command timing (`likely_bot`).
+   `edge/identity.py` merges identities **only** on strong signals
+   (`generated_credential` or `ssh_pubkey`), flagging returning attackers
+   (`is_returner: true`) when corroborated by at least one medium/weak signal
+   (`web_cookie`, `hassh`, `tls_fingerprint`, `source_ip`, `user_agent`,
+   `timing`). IP, User-Agent, HASSH, TLS, and `bait_fixed` never merge alone.
 
 ---
 
@@ -59,10 +68,11 @@ Attacker / Tester
 | Component | Entrypoint / Files | Key Notes |
 | --- | --- | --- |
 | Policy | `edge/gate.yaml`, `registry/policy.py` | 3 `bait_fixed` pairs (`admin`/`admin123`, `deploy`/`deploy2024`, `backup`/`backup`), `denied_users: [root]`, rate limit (>20 failures/60s → 900s block, `127.0.0.1` & `::1` exempt), `max_sessions_per_ip: 3`, `max_containers: 2`, idle `900s`, hard cap `7200s` (`1800s` for `bait_fixed`). |
-| Registry | `registry/main.py`, `registry/API.md` | FastAPI + SQLite (`WAL`). Env: `REGISTRY_DB_PATH`, `GATE_YAML_PATH`, `REDIS_URL`. |
+| Registry | `registry/main.py`, `registry/API.md` | FastAPI + SQLite (`WAL`): `/health`, `/credentials/issue`, `/auth/check`, `/identities/{id}`, `/identities/{id}/expire`, `/identities/{id}/signals`. Env: `REGISTRY_DB_PATH`, `GATE_YAML_PATH`, `REDIS_URL`. |
 | SSH Proxy | `edge/ssh_proxy.py` | AsyncSSH server. Env: `SSH_PROXY_HOST` (`0.0.0.0`), `SSH_PROXY_PORT` (`2222`), `SSH_HOST_KEY_PATH` (`edge/keys/ssh_host_ed25519_key`), `PROXY_CLIENT_KEY_PATH` (`edge/keys/proxy_client_ed25519_key`), `SSH_SERVER_BANNER`, `REGISTRY_URL`, `CONTROLLER_URL`, `REDIS_URL`. |
 | Web Proxy | `edge/web_proxy.py`, `edge/templates/` | aiohttp bait + reverse proxy (`Server: nginx/1.22.1`). Env: `WEB_PROXY_HOST` (`0.0.0.0`), `WEB_PROXY_PORT` (`8080`), `WEB_TEMPLATES_DIR` (`edge/templates`), `WEB_STATIC_DIR`, `CONTAINER_HTTP_PORT` (`80`), `WEB_SERVER_HEADER`, `REGISTRY_URL`, `CONTROLLER_URL`, `REDIS_URL`. |
-| Event Helpers | `edge/events.py` | Publishes `ssh_auth_attempt`, `ssh_command`, `web_request`, `web_post_body`, and `credential_issued` to Redis Stream `events`. |
+| Tier 0 & Identity | `edge/tier0.py`, `edge/identity.py` | Captures HASSH, offered SSH pubkeys, Web TLS/JA3 + `User-Agent`, login/command cadence (`likely_bot`), and strong/medium/weak identity matching (`is_returner`). |
+| Event Helpers | `edge/events.py` | Publishes all 10 Edge/Registry event types (`ssh_auth_attempt`, `ssh_command`, `web_request`, `web_post_body`, `credential_issued`, `session_started`, `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked`) to Redis Stream `events`. |
 
 ---
 
@@ -74,9 +84,10 @@ From the repo root on your host machine:
 uv run pytest edge registry common brain -v
 ```
 
-These tests use in-process mock SSH/HTTP backends and an in-memory Redis sink to
-cover `Gate`, `Registry`, `ssh_proxy`, `web_proxy`, `Web /.env -> SSH` linking,
-timeouts, and event envelopes.
+These tests under `edge/tests/` and `registry/tests/` use in-process mock
+SSH/HTTP backends and an in-memory Redis sink to cover `Gate`, `Registry`, Tier 0
+extraction, strong/medium/weak identity matching, `ssh_proxy`, `web_proxy`,
+`Web /.env -> SSH` linking, timeouts, and event envelopes.
 
 ---
 
@@ -179,7 +190,7 @@ PYTHONPATH=. \
 
 *(Note: when running from `127.0.0.1`, loopback is listed under
 `rate_limit.exempt_ips` in `edge/gate.yaml`. To test rate-limit blocking, connect
-from a non-exempt IP or run `edge/test_gate.py`.)*
+from a non-exempt IP or run `edge/tests/test_gate.py`.)*
 
 ---
 
@@ -282,8 +293,9 @@ redis-cli XRANGE events - +
 ```
 
 Expected event types across the playbook: `web_request`, `web_post_body`,
-`credential_issued`, `ssh_auth_attempt`, `ssh_command`, `container_allocated`,
-and `container_destroyed`.
+`credential_issued`, `ssh_auth_attempt`, `ssh_command`, `gate_decision`,
+`session_started`, `session_ended`, `container_allocated`, and
+`container_destroyed`.
 
 ---
 
