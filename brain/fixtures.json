@@ -1,7 +1,7 @@
 {
   "profile_update": {
     "default": {
-      "schema_version": "0.1",
+      "schema_version": "0.2",
       "actor_type": "human",
       "goal": "credential_hunting",
       "target_keywords": ["aws", ".ssh", "database"],
@@ -12,7 +12,7 @@
       "events_seen": 4
     },
     "recon": {
-      "schema_version": "0.1",
+      "schema_version": "0.2",
       "actor_type": "bot",
       "goal": "reconnaissance",
       "target_keywords": ["whoami", "uname", "network"],
@@ -25,20 +25,26 @@
   },
   "propose_action": {
     "default": {
-      "schema_version": "0.1",
+      "schema_version": "0.2",
       "action": "add_file",
       "rationale": "Attacker is looking for cloud credentials and has not checked the home directory yet."
     },
+    "flag": {
+      "schema_version": "0.2",
+      "action": "flag_for_soc",
+      "severity": "high",
+      "rationale": "Honeytoken credential was used on the second door, so alert the SOC."
+    },
     "honeytoken": {
-      "schema_version": "0.1",
+      "schema_version": "0.2",
       "action": "plant_honeytoken",
       "rationale": "Credential hunter, so plant a registered key in a path he has not seen."
     }
   },
   "generate_artifact": {
     "default": {
-      "filename": ".env.backup",
-      "content": "APP_ENV=production\nDB_HOST=10.0.4.12\nDB_USER=reporting_ro\nDB_PASSWORD=Qx7mRt29LpVz4N\n"
+      "filename": "s3_backup.env",
+      "content": "# nightly backup upload\nAWS_ACCESS_KEY_ID=AKIA7QXM2LDN4VPR8TJC\nAWS_SECRET_ACCESS_KEY=vjASde5KgyNdHocfCBeqfLCd5MhpRRNdMNAdpcL7\nAWS_DEFAULT_REGION=eu-central-1\nBACKUP_BUCKET=vessara-backups-alex\nBACKUP_PREFIX=nightly/alex-app01/\n"
     }
   },
   "reason_unlabelled": {

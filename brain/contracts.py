@@ -1,9 +1,10 @@
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-SCHEMA_VERSION = "0.1"
+SCHEMA_VERSION = "0.2"
 
 
 class ActorType(str, Enum):
@@ -40,6 +41,12 @@ class ActionType(str, Enum):
     FLAG_FOR_SOC = "flag_for_soc"
 
 
+class Severity(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
 class AttackerProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -60,3 +67,32 @@ class ProposedAction(BaseModel):
     schema_version: str = SCHEMA_VERSION
     action: ActionType
     rationale: str = Field(max_length=300)
+    # only for flag_for_soc: D's dashboard needs it to raise an alert
+    severity: Severity | None = None
+
+    @model_validator(mode="after")
+    def severity_only_for_flag(self):
+        if self.action == ActionType.FLAG_FOR_SOC and self.severity is None:
+            raise ValueError("flag_for_soc needs a severity")
+        if self.action != ActionType.FLAG_FOR_SOC and self.severity is not None:
+            raise ValueError("severity is only allowed on flag_for_soc")
+        return self
+
+
+class _Message(BaseModel):
+    # what goes on the Redis streams: the answer plus who it belongs to.
+    # The LLM never writes these fields, the Brain code fills them in.
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: str = SCHEMA_VERSION
+    session_id: str = Field(min_length=1)
+    identity_id: str = Field(min_length=1)
+    ts: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class ProfileMessage(_Message):
+    profile: AttackerProfile
+
+
+class ActionMessage(_Message):
+    proposal: ProposedAction

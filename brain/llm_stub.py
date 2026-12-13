@@ -39,7 +39,7 @@ def make_result(status, data, error, start):
         "source": "stub",
         "model_id": "stub",
         "prompt_version": "0.1",
-        "latency_ms": round((time.time() - start) * 1000, 2),
+        "latency_ms": round((time.perf_counter() - start) * 1000, 2),
     }
 
 
@@ -48,7 +48,7 @@ def generate(task, prompt="", scenario="default"):
     # prompt: not used by the stub, the real layer will send it to the model
     # scenario: which fixture to return, for example "recon"
     # never raises, a problem comes back as status "error"
-    start = time.time()
+    start = time.perf_counter()
     try:
         if task not in TASKS:
             return make_result("error", None, "unknown task " + task, start)
@@ -64,7 +64,12 @@ def generate(task, prompt="", scenario="default"):
             try:
                 MODELS[task].model_validate(data)
             except ValidationError as e:
-                # the fixture is broken, so return the default one as a fallback
+                # the fixture is broken, so use the default one as a fallback,
+                # but only if the default itself passes the contract
+                try:
+                    MODELS[task].model_validate(options["default"])
+                except ValidationError:
+                    return make_result("error", None, str(e), start)
                 return make_result("fallback", options["default"], str(e), start)
 
         return make_result("ok", data, None, start)

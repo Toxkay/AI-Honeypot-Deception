@@ -1,7 +1,18 @@
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
-from brain.contracts import AttackerProfile, ProposedAction
+from brain import llm_stub
+from brain.contracts import (
+    ActionMessage,
+    AttackerProfile,
+    ProfileMessage,
+    ProposedAction,
+)
 from brain.llm_stub import TASKS, generate
 
 
@@ -37,7 +48,7 @@ def test_profile_fixtures_match_the_contract():
 
 
 def test_action_fixtures_match_the_contract():
-    for scenario in ["default", "honeytoken"]:
+    for scenario in ["default", "honeytoken", "flag"]:
         data = generate("propose_action", "test", scenario)["data"]
         ProposedAction.model_validate(data)
 
@@ -59,3 +70,76 @@ def test_profile_rejects_unknown_field():
 def test_action_rejects_action_not_in_the_list():
     with pytest.raises(ValidationError):
         ProposedAction(action="delete_everything", rationale="no")
+
+
+def test_flag_for_soc_needs_a_severity():
+    with pytest.raises(ValidationError):
+        ProposedAction(action="flag_for_soc", rationale="alert")
+
+
+def test_severity_not_allowed_on_other_actions():
+    with pytest.raises(ValidationError):
+        ProposedAction(action="add_file", rationale="x", severity="high")
+
+
+def test_messages_carry_session_identity_and_time():
+    profile = generate("profile_update")["data"]
+    msg = ProfileMessage(session_id="s1", identity_id="i1", profile=profile)
+    assert msg.ts.tzinfo is not None
+    proposal = generate("propose_action", "t", "flag")["data"]
+    ActionMessage(session_id="s1", identity_id="i1", proposal=proposal)
+
+
+def test_message_rejects_missing_session_id():
+    profile = generate("profile_update")["data"]
+    with pytest.raises(ValidationError):
+        ProfileMessage(identity_id="i1", profile=profile)
+
+
+def test_message_rejects_naive_timestamp():
+    profile = generate("profile_update")["data"]
+    with pytest.raises(ValidationError):
+        ProfileMessage(
+            session_id="s1",
+            identity_id="i1",
+            ts=datetime.fromisoformat("2026-12-14T01:00:00"),
+            profile=profile,
+        )
+
+
+COMPANY = Path(__file__).parents[1] / "decoy" / "universe" / "company.json"
+
+
+def test_artifact_fixture_follows_the_universe():
+    # the Universe (company.json) is the source for names, hosts and key formats
+    company = json.loads(COMPANY.read_text())
+    content = generate("generate_artifact")["data"]["content"]
+    assert re.search(company["patterns"]["aws_key"], content)
+    assert company["cloud"]["backup_bucket"] in content
+    assert company["cloud"]["region"] in content
+
+
+def _use_fixtures(monkeypatch, tmp_path, fixtures):
+    path = tmp_path / "fixtures.json"
+    path.write_text(json.dumps(fixtures))
+    monkeypatch.setattr(llm_stub, "FIXTURES_FILE", path)
+
+
+def test_broken_scenario_falls_back_to_a_valid_default(monkeypatch, tmp_path):
+    good = generate("profile_update")["data"]
+    bad = {**good, "confidence": 5}
+    _use_fixtures(
+        monkeypatch, tmp_path, {"profile_update": {"default": good, "bad": bad}}
+    )
+    result = generate("profile_update", "t", "bad")
+    assert result["status"] == "fallback"
+    assert result["data"] == good
+
+
+def test_broken_default_gives_error_not_bad_data(monkeypatch, tmp_path):
+    good = generate("profile_update")["data"]
+    bad = {**good, "confidence": 5}
+    _use_fixtures(monkeypatch, tmp_path, {"profile_update": {"default": bad}})
+    result = generate("profile_update")
+    assert result["status"] == "error"
+    assert result["data"] is None
