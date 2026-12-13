@@ -24,6 +24,13 @@ class EventType(str, Enum):
     CONTAINER_DESTROYED = "container_destroyed"
     LLM_CALL = "llm_call"
     HONEYTOKEN_USED = "honeytoken_used"
+    SESSION_STARTED = "session_started"
+    SESSION_ENDED = "session_ended"
+    GATE_DECISION = "gate_decision"
+    CAPACITY_DENIED = "capacity_denied"
+    IP_BLOCKED = "ip_blocked"
+    CONTAINER_ERROR = "container_error"
+    CONTAINER_RESOURCES = "container_resources"
 
 
 class Event(BaseModel):
