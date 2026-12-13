@@ -19,6 +19,9 @@ from registry.models import (
     AuthCheckResponse,
     CredentialKind,
     DoorName,
+    ExpireIdentityResponse,
+    IssueCredentialRequest,
+    IssueCredentialResponse,
 )
 from registry.policy import GatePolicy, load_gate_policy
 
@@ -36,6 +39,21 @@ class AllocationResult(BaseModel):
     reused: bool = False
 
 
+class DestroyResult(BaseModel):
+    """Response from DELETE /containers/{container_id}."""
+
+    destroyed: bool
+    diff_saved: bool
+
+
+class TeardownResult(BaseModel):
+    """Combined result of destroying a container and expiring its identity."""
+
+    destroyed: bool
+    diff_saved: bool
+    expired_count: int | None = None
+
+
 class GateDecision(BaseModel):
     """Result returned by Gate.evaluate / check_gate."""
 
@@ -47,40 +65,79 @@ class GateDecision(BaseModel):
     container: AllocationResult | None = None
     idle_timeout_s: int | None = None
     hard_cap_s: int | None = None
+    ip_blocked: bool = False
+    failures_in_window: int | None = None
+    block_duration_s: int | None = None
+    error_code: str | None = None
 
 
 AuthCheckFn = Callable[[AuthCheckRequest], AuthCheckResponse]
+IssueCredentialFn = Callable[[IssueCredentialRequest], IssueCredentialResponse]
 AllocateFn = Callable[[str], AllocationResult]
+DestroyFn = Callable[[str], DestroyResult]
+ExpireIdentityFn = Callable[[str], ExpireIdentityResponse]
 
 
 class HttpRegistryAuthClient:
-    """Calls the Registry's POST /auth/check endpoint over HTTP."""
+    """Calls the Registry HTTP API (/auth/check and /identities/{id}/expire)."""
 
-    def __init__(self, base_url: str, timeout_s: float = 5.0) -> None:
-        self._client = httpx.Client(base_url=base_url, timeout=timeout_s)
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8001",
+        timeout_s: float = 5.0,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self._owns_client = client is None
+        self._client = client or httpx.Client(base_url=base_url, timeout=timeout_s)
 
     def __call__(self, req: AuthCheckRequest) -> AuthCheckResponse:
         resp = self._client.post("/auth/check", json=req.model_dump())
         resp.raise_for_status()
         return AuthCheckResponse.model_validate(resp.json())
 
+    def issue_credential(self, req: IssueCredentialRequest) -> IssueCredentialResponse:
+        """Issue or retrieve a linked credential via POST /credentials/issue."""
+        resp = self._client.post("/credentials/issue", json=req.model_dump())
+        resp.raise_for_status()
+        return IssueCredentialResponse.model_validate(resp.json())
+
+    def expire_identity(self, identity_id: str) -> ExpireIdentityResponse:
+        """Expire all active credentials for identity_id after container destroy."""
+        resp = self._client.post(f"/identities/{identity_id}/expire")
+        resp.raise_for_status()
+        return ExpireIdentityResponse.model_validate(resp.json())
+
     def close(self) -> None:
-        self._client.close()
+        if self._owns_client:
+            self._client.close()
 
 
 class HttpControllerAllocator:
-    """Calls the Controller's POST /allocate endpoint over HTTP."""
+    """Calls the Controller HTTP API (POST /allocate and DELETE /containers/{id})."""
 
-    def __init__(self, base_url: str, timeout_s: float = 15.0) -> None:
-        self._client = httpx.Client(base_url=base_url, timeout=timeout_s)
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8000",
+        timeout_s: float = 15.0,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self._owns_client = client is None
+        self._client = client or httpx.Client(base_url=base_url, timeout=timeout_s)
 
     def __call__(self, identity_id: str) -> AllocationResult:
         resp = self._client.post("/allocate", json={"identity_id": identity_id})
         resp.raise_for_status()
         return AllocationResult.model_validate(resp.json())
 
+    def destroy(self, container_id: str) -> DestroyResult:
+        """Destroy a container via DELETE /containers/{container_id}."""
+        resp = self._client.delete(f"/containers/{container_id}")
+        resp.raise_for_status()
+        return DestroyResult.model_validate(resp.json())
+
     def close(self) -> None:
-        self._client.close()
+        if self._owns_client:
+            self._client.close()
 
 
 def _parse_exempt_entries(
@@ -100,11 +157,15 @@ class Gate:
         policy: GatePolicy,
         auth_check: AuthCheckFn,
         allocator: AllocateFn | None = None,
+        destroyer: DestroyFn | None = None,
+        expire_identity: ExpireIdentityFn | None = None,
         clock: Callable[[], datetime] = _utc_now,
     ) -> None:
         self._policy = policy
         self._auth_check = auth_check
         self._allocator = allocator
+        self._destroyer = destroyer
+        self._expire_identity = expire_identity
         self._clock = clock
         self._lock = threading.Lock()
         self._exempt_networks = _parse_exempt_entries(policy.rate_limit.exempt_ips)
@@ -131,10 +192,10 @@ class Gate:
             return False
         return True
 
-    def _record_failure_locked(self, source_ip: str, now: datetime) -> bool:
-        """Record a failed login for source_ip. Returns True if it triggered a block."""
+    def _record_failure_locked(self, source_ip: str, now: datetime) -> int | None:
+        """Record a failed login. Returns failure count if it triggered a block."""
         if self.is_exempt(source_ip):
-            return False
+            return None
 
         window = timedelta(seconds=self._policy.rate_limit.window_s)
         cutoff = now - window
@@ -144,12 +205,13 @@ class Gate:
         bucket.append(now)
 
         if len(bucket) > self._policy.rate_limit.max_failed_logins:
+            count = len(bucket)
             self._blocked_until[source_ip] = now + timedelta(
                 seconds=self._policy.rate_limit.block_duration_s
             )
             bucket.clear()
-            return True
-        return False
+            return count
+        return None
 
     def register_session(
         self,
@@ -166,6 +228,53 @@ class Gate:
         """Remove a closed session from active capacity tracking."""
         with self._lock:
             self._active_sessions.pop(session_id, None)
+
+    @property
+    def has_destroyer(self) -> bool:
+        """Return True when a container destroyer callback is configured."""
+        return self._destroyer is not None
+
+    def has_other_sessions_for_container(
+        self, session_id: str, container_id: str
+    ) -> bool:
+        """Return True if another active session still uses container_id."""
+        with self._lock:
+            return any(
+                sid != session_id and cid == container_id
+                for sid, (_, _, cid) in self._active_sessions.items()
+            )
+
+    def end_session(
+        self,
+        session_id: str,
+        container_id: str,
+        identity_id: str,
+    ) -> TeardownResult | None:
+        """Release a session, tearing down container+identity if it was the last one."""
+        if (
+            self.has_other_sessions_for_container(session_id, container_id)
+            or not self.has_destroyer
+        ):
+            self.release_session(session_id)
+            return None
+        return self.teardown_session(session_id, container_id, identity_id)
+
+    def teardown_session(
+        self,
+        session_id: str,
+        container_id: str,
+        identity_id: str,
+    ) -> TeardownResult:
+        """Destroy the container via Controller, then expire identity in Registry (Q10)."""
+        try:
+            return destroy_and_expire(
+                container_id=container_id,
+                identity_id=identity_id,
+                destroyer=self._destroyer,
+                expire_identity=self._expire_identity,
+            )
+        finally:
+            self.release_session(session_id)
 
     def _check_caps_locked(self, source_ip: str, identity_id: str) -> str | None:
         ip_sessions = sum(
@@ -204,8 +313,18 @@ class Gate:
 
         if username in self._policy.denied_users:
             with self._lock:
-                self._record_failure_locked(source_ip, now)
-            return GateDecision(allowed=False, reason="denied_user")
+                failures = self._record_failure_locked(source_ip, now)
+            return GateDecision(
+                allowed=False,
+                reason="denied_user",
+                ip_blocked=failures is not None,
+                failures_in_window=failures,
+                block_duration_s=(
+                    self._policy.rate_limit.block_duration_s
+                    if failures is not None
+                    else None
+                ),
+            )
 
         try:
             auth = self._auth_check(
@@ -223,8 +342,18 @@ class Gate:
 
         if not auth.allowed or auth.identity_id is None:
             with self._lock:
-                self._record_failure_locked(source_ip, now)
-            return GateDecision(allowed=False, reason=auth.reason)
+                failures = self._record_failure_locked(source_ip, now)
+            return GateDecision(
+                allowed=False,
+                reason=auth.reason,
+                ip_blocked=failures is not None,
+                failures_in_window=failures,
+                block_duration_s=(
+                    self._policy.rate_limit.block_duration_s
+                    if failures is not None
+                    else None
+                ),
+            )
 
         with self._lock:
             cap_reason = self._check_caps_locked(source_ip, auth.identity_id)
@@ -235,20 +364,29 @@ class Gate:
                     kind=auth.kind,
                     links_identity=auth.links_identity,
                     identity_id=auth.identity_id,
+                    error_code=cap_reason,
                 )
 
         container: AllocationResult | None = None
         if self._allocator is not None:
             try:
                 container = self._allocator(auth.identity_id)
-            except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+            except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
                 # Fail-safe rule (backend.md §5): if allocate fails, gate never opens.
+                error_code = "allocate_failed"
+                if isinstance(exc, httpx.HTTPStatusError):
+                    error_code = (
+                        "pool_empty"
+                        if exc.response.status_code == 503
+                        else f"http_{exc.response.status_code}"
+                    )
                 return GateDecision(
                     allowed=False,
                     reason="allocate_failed",
                     kind=auth.kind,
                     links_identity=auth.links_identity,
                     identity_id=auth.identity_id,
+                    error_code=error_code,
                 )
 
         hard_cap_s = (
@@ -286,6 +424,27 @@ def check_gate(
     )
 
 
+def destroy_and_expire(
+    container_id: str,
+    identity_id: str,
+    destroyer: DestroyFn | None,
+    expire_identity: ExpireIdentityFn | None = None,
+) -> TeardownResult:
+    """Call DELETE /containers/{id}, then POST /identities/{id}/expire on Registry."""
+    if destroyer is None:
+        raise RuntimeError("No controller destroyer configured on Gate")
+    destroy_res = destroyer(container_id)
+    expired_count: int | None = None
+    if expire_identity is not None:
+        expire_res = expire_identity(identity_id)
+        expired_count = expire_res.expired_count
+    return TeardownResult(
+        destroyed=destroy_res.destroyed,
+        diff_saved=destroy_res.diff_saved,
+        expired_count=expired_count,
+    )
+
+
 def build_default_gate(
     registry_url: str = "http://127.0.0.1:8001",
     controller_url: str | None = None,
@@ -296,4 +455,10 @@ def build_default_gate(
     allocator = (
         HttpControllerAllocator(controller_url) if controller_url is not None else None
     )
-    return Gate(policy=policy, auth_check=auth_client, allocator=allocator)
+    return Gate(
+        policy=policy,
+        auth_check=auth_client,
+        allocator=allocator,
+        destroyer=allocator.destroy if allocator is not None else None,
+        expire_identity=auth_client.expire_identity,
+    )

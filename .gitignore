@@ -6,3 +6,4 @@ evidence/
 *.db
 *.db-wal
 *.db-shm
+edge/keys/
