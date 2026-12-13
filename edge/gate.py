@@ -20,6 +20,8 @@ from registry.models import (
     CredentialKind,
     DoorName,
     ExpireIdentityResponse,
+    IssueCredentialRequest,
+    IssueCredentialResponse,
 )
 from registry.policy import GatePolicy, load_gate_policy
 
@@ -66,6 +68,7 @@ class GateDecision(BaseModel):
 
 
 AuthCheckFn = Callable[[AuthCheckRequest], AuthCheckResponse]
+IssueCredentialFn = Callable[[IssueCredentialRequest], IssueCredentialResponse]
 AllocateFn = Callable[[str], AllocationResult]
 DestroyFn = Callable[[str], DestroyResult]
 ExpireIdentityFn = Callable[[str], ExpireIdentityResponse]
@@ -87,6 +90,12 @@ class HttpRegistryAuthClient:
         resp = self._client.post("/auth/check", json=req.model_dump())
         resp.raise_for_status()
         return AuthCheckResponse.model_validate(resp.json())
+
+    def issue_credential(self, req: IssueCredentialRequest) -> IssueCredentialResponse:
+        """Issue or retrieve a linked credential via POST /credentials/issue."""
+        resp = self._client.post("/credentials/issue", json=req.model_dump())
+        resp.raise_for_status()
+        return IssueCredentialResponse.model_validate(resp.json())
 
     def expire_identity(self, identity_id: str) -> ExpireIdentityResponse:
         """Expire all active credentials for identity_id after container destroy."""
@@ -214,6 +223,36 @@ class Gate:
         """Remove a closed session from active capacity tracking."""
         with self._lock:
             self._active_sessions.pop(session_id, None)
+
+    @property
+    def has_destroyer(self) -> bool:
+        """Return True when a container destroyer callback is configured."""
+        return self._destroyer is not None
+
+    def has_other_sessions_for_container(
+        self, session_id: str, container_id: str
+    ) -> bool:
+        """Return True if another active session still uses container_id."""
+        with self._lock:
+            return any(
+                sid != session_id and cid == container_id
+                for sid, (_, _, cid) in self._active_sessions.items()
+            )
+
+    def end_session(
+        self,
+        session_id: str,
+        container_id: str,
+        identity_id: str,
+    ) -> TeardownResult | None:
+        """Release a session, tearing down container+identity if it was the last one."""
+        if (
+            self.has_other_sessions_for_container(session_id, container_id)
+            or not self.has_destroyer
+        ):
+            self.release_session(session_id)
+            return None
+        return self.teardown_session(session_id, container_id, identity_id)
 
     def teardown_session(
         self,

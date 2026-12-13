@@ -95,3 +95,22 @@ def build_sync_publisher_from_env() -> EventPublisher | None:
         return None
     logger.info("Using Redis event stream publisher at %s", redis_url)
     return RedisEventPublisher(redis_url=redis_url)
+
+
+def build_async_publisher_from_env() -> AsyncEventPublisher | None:
+    """Return an AsyncRedisEventPublisher if REDIS_URL is set, otherwise None."""
+    redis_url = os.getenv("REDIS_URL")
+    if not redis_url:
+        return None
+    logger.info("Using async Redis event stream publisher at %s", redis_url)
+    return AsyncRedisEventPublisher(redis_url=redis_url)
+
+
+async def safe_publish(publisher: AsyncEventPublisher | None, event: Event) -> None:
+    """Publish an event asynchronously without crashing proxies on Redis errors."""
+    if publisher is None:
+        return
+    try:
+        await publisher.publish(event)
+    except (OSError, redis.RedisError) as exc:
+        logger.warning("Failed to publish %s event: %s", event.type.value, exc)
