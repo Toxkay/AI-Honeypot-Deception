@@ -84,6 +84,7 @@ class _SSHSessionState:
     started_at: float
     last_activity: float
     upstream_conn: asyncssh.SSHClientConnection | None = None
+    end_reason: str = "client_disconnect"
     torn_down: bool = False
     teardown_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -127,6 +128,7 @@ class ShellCommandBuffer:
 async def teardown_ssh_state(
     state: _SSHSessionState,
     gate: Gate,
+    publisher: AsyncEventPublisher | None = None,
     on_done: Callable[[str], None] | None = None,
 ) -> None:
     """Idempotently close upstream SSH and tear down container/identity via Gate."""
@@ -159,6 +161,18 @@ async def teardown_ssh_state(
                     )
             else:
                 gate.release_session(state.session_id)
+
+            duration_s = round(max(0.0, time.monotonic() - state.started_at), 3)
+            await safe_publish(
+                publisher,
+                Event(
+                    session_id=state.session_id,
+                    identity_id=identity_id,
+                    door=Door.SSH,
+                    type=EventType.SESSION_ENDED,
+                    payload={"reason": state.end_reason, "duration_s": duration_s},
+                ),
+            )
         finally:
             if on_done is not None:
                 on_done(state.session_id)
@@ -248,6 +262,7 @@ async def _watch_timeouts(
             reason = "idle_timeout"
             break
 
+    state.end_reason = reason
     with contextlib.suppress(Exception):
         upstream_conn.close()
     with contextlib.suppress(Exception):
@@ -280,7 +295,11 @@ async def start_ssh_proxy(
     def _schedule_teardown(state: _SSHSessionState) -> None:
         if state.torn_down:
             return
-        task = asyncio.create_task(teardown_ssh_state(state, gate, _on_teardown_done))
+        task = asyncio.create_task(
+            teardown_ssh_state(
+                state, gate, publisher=publisher, on_done=_on_teardown_done
+            )
+        )
         teardown_tasks.add(task)
         task.add_done_callback(teardown_tasks.discard)
 
@@ -349,6 +368,11 @@ async def start_ssh_proxy(
                 if (decision.allowed and not allowed)
                 else decision.reason
             )
+            container_id = (
+                decision.container.container_id
+                if decision.container is not None
+                else None
+            )
             await safe_publish(
                 publisher,
                 Event(
@@ -363,14 +387,75 @@ async def start_ssh_proxy(
                         "allowed": allowed,
                         "reason": reason,
                         "credential_kind": decision.kind,
-                        "container_id": (
-                            decision.container.container_id
-                            if decision.container is not None
-                            else None
-                        ),
+                        "container_id": container_id,
                     },
                 ),
             )
+            await safe_publish(
+                publisher,
+                Event(
+                    session_id=session_id,
+                    identity_id=decision.identity_id,
+                    door=Door.SSH,
+                    type=EventType.GATE_DECISION,
+                    payload={
+                        "decision": "allow" if allowed else "deny",
+                        "reason": reason,
+                        "username": username,
+                        "credential_kind": decision.kind,
+                        "src_ip": source_ip,
+                    },
+                ),
+            )
+            if decision.ip_blocked:
+                await safe_publish(
+                    publisher,
+                    Event(
+                        identity_id=decision.identity_id,
+                        door=Door.SSH,
+                        type=EventType.IP_BLOCKED,
+                        payload={
+                            "src_ip": source_ip,
+                            "failures_in_window": decision.failures_in_window,
+                            "block_duration_s": decision.block_duration_s,
+                        },
+                    ),
+                )
+            if not allowed and (
+                decision.reason
+                in {"ip_session_cap", "container_cap", "allocate_failed"}
+                or (decision.allowed and decision.container is None)
+            ):
+                await safe_publish(
+                    publisher,
+                    Event(
+                        identity_id=decision.identity_id,
+                        door=Door.SSH,
+                        type=EventType.CAPACITY_DENIED,
+                        payload={
+                            "src_ip": source_ip,
+                            "username": username,
+                            "reason": reason,
+                            "error_code": decision.error_code or reason,
+                        },
+                    ),
+                )
+            if allowed and container_id is not None:
+                await safe_publish(
+                    publisher,
+                    Event(
+                        session_id=session_id,
+                        identity_id=decision.identity_id,
+                        door=Door.SSH,
+                        type=EventType.SESSION_STARTED,
+                        payload={
+                            "src_ip": source_ip,
+                            "username": username,
+                            "credential_kind": decision.kind,
+                            "container_id": container_id,
+                        },
+                    ),
+                )
             return allowed
 
     async def handle_process(process: asyncssh.SSHServerProcess[bytes]) -> None:
@@ -400,6 +485,7 @@ async def start_ssh_proxy(
                 container.container_id,
                 exc,
             )
+            state.end_reason = "proxy_error"
             process.exit(1)
             with contextlib.suppress(Exception):
                 client_conn.close()
@@ -530,6 +616,7 @@ async def start_ssh_proxy(
             process.exit(code)
         except (asyncssh.Error, OSError) as exc:
             logger.warning("SSH relay error for session %s: %s", state.session_id, exc)
+            state.end_reason = "proxy_error"
             with contextlib.suppress(Exception):
                 process.exit(1)
         finally:

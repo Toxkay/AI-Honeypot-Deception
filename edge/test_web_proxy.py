@@ -263,15 +263,27 @@ def test_failed_login_captures_post_body_and_allocates_nothing(
         asyncio.run(scenario())
         assert [e.type for e in publisher.events] == [
             EventType.WEB_POST_BODY,
+            EventType.GATE_DECISION,
             EventType.WEB_REQUEST,
             EventType.WEB_POST_BODY,
+            EventType.GATE_DECISION,
             EventType.WEB_REQUEST,
         ]
         assert publisher.events[0].payload["body"] == "username=root&password=root"
-        assert publisher.events[1].payload["status_code"] == 401
-        assert publisher.events[1].payload["gate_reason"] == "denied_user"
-        assert publisher.events[2].payload["body"] == "username=admin&password=wrong"
-        assert publisher.events[3].payload["gate_reason"] == "invalid_credentials"
+        assert publisher.events[1].payload == {
+            "decision": "deny",
+            "reason": "denied_user",
+            "username": "root",
+            "credential_kind": None,
+            "src_ip": "127.0.0.1",
+        }
+        assert publisher.events[2].payload["status_code"] == 401
+        assert publisher.events[2].payload["gate_reason"] == "denied_user"
+        assert "user_agent" in publisher.events[2].payload
+        assert publisher.events[3].payload["body"] == "username=admin&password=wrong"
+        assert publisher.events[4].payload["decision"] == "deny"
+        assert publisher.events[4].payload["reason"] == "invalid_credentials"
+        assert publisher.events[5].payload["gate_reason"] == "invalid_credentials"
     finally:
         store.close()
 
@@ -338,14 +350,31 @@ def test_valid_login_allocates_and_proxies_authenticated_requests(
 
     try:
         asyncio.run(scenario())
-        assert publisher.events[0].type == EventType.WEB_POST_BODY
-        assert publisher.events[1].type == EventType.WEB_REQUEST
-        assert publisher.events[1].payload["proxied"] is True
-        assert publisher.events[2].type == EventType.WEB_REQUEST
-        assert publisher.events[2].payload["query"] == "q=Nile"
-        assert publisher.events[2].payload["proxied"] is True
-        assert publisher.events[2].session_id == publisher.events[1].session_id
-        assert publisher.events[3].payload["proxied"] is False
+        assert [e.type for e in publisher.events] == [
+            EventType.WEB_POST_BODY,
+            EventType.GATE_DECISION,
+            EventType.SESSION_STARTED,
+            EventType.WEB_REQUEST,
+            EventType.WEB_REQUEST,
+            EventType.WEB_REQUEST,
+            EventType.WEB_REQUEST,
+            EventType.SESSION_ENDED,
+        ]
+        assert publisher.events[1].payload == {
+            "decision": "allow",
+            "reason": "matched_bait_fixed",
+            "username": "admin",
+            "credential_kind": "bait_fixed",
+            "src_ip": "127.0.0.1",
+        }
+        assert publisher.events[2].payload["container_id"] == "decoy-web-0001"
+        assert publisher.events[3].payload["proxied"] is True
+        assert publisher.events[4].payload["query"] == "q=Nile"
+        assert publisher.events[4].payload["proxied"] is True
+        assert publisher.events[4].session_id == publisher.events[3].session_id
+        assert publisher.events[5].payload["proxied"] is False
+        assert publisher.events[7].payload["reason"] == "client_disconnect"
+        assert publisher.events[7].payload["duration_s"] >= 0.0
     finally:
         store.close()
 
@@ -393,6 +422,10 @@ def test_web_session_reaper_tears_down_expired_session(tmp_path: Path) -> None:
 
     try:
         asyncio.run(scenario())
+        ended = [e for e in publisher.events if e.type == EventType.SESSION_ENDED]
+        assert len(ended) == 1
+        assert ended[0].payload["reason"] == "idle_timeout"
+        assert ended[0].payload["duration_s"] >= 0.0
     finally:
         store.close()
 
@@ -487,9 +520,86 @@ def test_linked_env_credential_from_web_works_on_ssh(tmp_path: Path) -> None:
     try:
         asyncio.run(scenario())
         web_env_identity = web_publisher.events[0].identity_id
-        ssh_auth_identity = ssh_publisher.events[0].identity_id
+        ssh_auth_identity = next(
+            e for e in ssh_publisher.events if e.type == EventType.SSH_AUTH_ATTEMPT
+        ).identity_id
         assert web_env_identity is not None
         assert ssh_auth_identity == web_env_identity
         assert ssh_publisher.events[0].payload["credential_kind"] == "generated"
+    finally:
+        store.close()
+
+
+def test_web_post_body_truncated_to_4kib_and_capacity_and_ip_blocked_events(
+    tmp_path: Path,
+) -> None:
+    policy = load_gate_policy().model_copy(deep=True)
+    policy.rate_limit.exempt_ips = []
+    store = RegistryStore(tmp_path / "registry.db", policy)
+    publisher = AsyncInMemoryEventPublisher()
+
+    def failing_allocate(_: str) -> AllocationResult:
+        raise RuntimeError("pool empty")
+
+    gate = Gate(policy=policy, auth_check=store.check_auth, allocator=failing_allocate)
+    oversized_password = "x" * 6000
+
+    async def scenario() -> None:
+        proxy_runner, proxy_port = await _start_edge_web(
+            gate, store, WebProxyConfig(), publisher
+        )
+        base = f"http://127.0.0.1:{proxy_port}"
+        try:
+            async with ClientSession() as client:
+                # 1. Valid credentials with allocator failure + >4 KiB body
+                async with client.post(
+                    f"{base}/login",
+                    data={"username": "admin", "password": "admin123"},
+                    headers={"User-Agent": "EdgeAudit/1.0"},
+                ) as cap_resp:
+                    assert cap_resp.status == 401
+
+                async with client.post(
+                    f"{base}/login",
+                    data={"username": "admin", "password": oversized_password},
+                ) as big_resp:
+                    assert big_resp.status == 401
+
+                # 21 bad attempts to trigger >20 rate-limit block -> IP_BLOCKED
+                for _ in range(21):
+                    async with client.post(
+                        f"{base}/login",
+                        data={"username": "admin", "password": "wrong"},
+                    ) as fail_resp:
+                        assert fail_resp.status == 401
+        finally:
+            await proxy_runner.cleanup()
+
+    try:
+        asyncio.run(scenario())
+        web_reqs = [e for e in publisher.events if e.type == EventType.WEB_REQUEST]
+        assert web_reqs[0].payload["user_agent"] == "EdgeAudit/1.0"
+
+        post_bodies = [e for e in publisher.events if e.type == EventType.WEB_POST_BODY]
+        assert len(post_bodies[1].payload["body"].encode("utf-8")) == 4096
+
+        cap_events = [
+            e for e in publisher.events if e.type == EventType.CAPACITY_DENIED
+        ]
+        assert len(cap_events) == 1
+        assert cap_events[0].payload == {
+            "src_ip": "127.0.0.1",
+            "username": "admin",
+            "reason": "allocate_failed",
+            "error_code": "allocate_failed",
+        }
+
+        blocked_events = [e for e in publisher.events if e.type == EventType.IP_BLOCKED]
+        assert len(blocked_events) == 1
+        assert blocked_events[0].payload == {
+            "src_ip": "127.0.0.1",
+            "failures_in_window": 21,
+            "block_duration_s": policy.rate_limit.block_duration_s,
+        }
     finally:
         store.close()

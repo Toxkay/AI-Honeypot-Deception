@@ -234,12 +234,18 @@ def test_root_and_bad_password_denied_without_allocation(tmp_path: Path) -> None
         asyncio.run(scenario())
         assert [e.type for e in publisher.events] == [
             EventType.SSH_AUTH_ATTEMPT,
+            EventType.GATE_DECISION,
             EventType.SSH_AUTH_ATTEMPT,
+            EventType.GATE_DECISION,
         ]
         assert publisher.events[0].payload["allowed"] is False
         assert publisher.events[0].payload["reason"] == "denied_user"
-        assert publisher.events[1].payload["allowed"] is False
-        assert publisher.events[1].payload["reason"] == "invalid_credentials"
+        assert publisher.events[1].payload["decision"] == "deny"
+        assert publisher.events[1].payload["reason"] == "denied_user"
+        assert publisher.events[2].payload["allowed"] is False
+        assert publisher.events[2].payload["reason"] == "invalid_credentials"
+        assert publisher.events[3].payload["decision"] == "deny"
+        assert publisher.events[3].payload["reason"] == "invalid_credentials"
     finally:
         store.close()
 
@@ -300,17 +306,36 @@ def test_bait_pair_exec_reoriginates_and_tears_down_on_disconnect(
         asyncio.run(scenario())
         assert [e.type for e in publisher.events] == [
             EventType.SSH_AUTH_ATTEMPT,
+            EventType.GATE_DECISION,
+            EventType.SESSION_STARTED,
             EventType.SSH_COMMAND,
             EventType.SSH_COMMAND,
+            EventType.SESSION_ENDED,
         ]
         auth_evt = publisher.events[0]
         assert auth_evt.payload["allowed"] is True
         assert auth_evt.session_id is not None
         assert auth_evt.identity_id is not None
-        assert publisher.events[1].session_id == auth_evt.session_id
-        assert publisher.events[1].identity_id == auth_evt.identity_id
-        assert publisher.events[1].payload["command"] == "whoami"
-        assert publisher.events[2].payload["command"] == "fail-cmd"
+        assert publisher.events[1].payload == {
+            "decision": "allow",
+            "reason": "matched_bait_fixed",
+            "username": "admin",
+            "credential_kind": "bait_fixed",
+            "src_ip": "127.0.0.1",
+        }
+        assert publisher.events[2].payload == {
+            "src_ip": "127.0.0.1",
+            "username": "admin",
+            "credential_kind": "bait_fixed",
+            "container_id": "decoy-ssh-0001",
+        }
+        assert publisher.events[3].session_id == auth_evt.session_id
+        assert publisher.events[3].identity_id == auth_evt.identity_id
+        assert publisher.events[3].payload["command"] == "whoami"
+        assert publisher.events[4].payload["command"] == "fail-cmd"
+        assert publisher.events[5].session_id == auth_evt.session_id
+        assert publisher.events[5].payload["reason"] == "client_disconnect"
+        assert publisher.events[5].payload["duration_s"] >= 0.0
     finally:
         store.close()
 
@@ -390,6 +415,7 @@ def test_interactive_shell_relays_io_and_captures_commands(tmp_path: Path) -> No
 def test_idle_timeout_closes_session_and_tears_down(tmp_path: Path) -> None:
     policy = load_gate_policy()
     store = RegistryStore(tmp_path / "registry.db", policy)
+    publisher = AsyncInMemoryEventPublisher()
     proxy_client_key = asyncssh.generate_private_key("ssh-ed25519")
     proxy_pub_key = asyncssh.import_public_key(proxy_client_key.export_public_key())
 
@@ -412,6 +438,7 @@ def test_idle_timeout_closes_session_and_tears_down(tmp_path: Path) -> None:
                 proxy_client_key=proxy_client_key,
                 idle_timeout_override_s=0.15,
             ),
+            publisher=publisher,
         )
         try:
             async with asyncssh.connect(
@@ -434,6 +461,12 @@ def test_idle_timeout_closes_session_and_tears_down(tmp_path: Path) -> None:
 
     try:
         asyncio.run(scenario())
+        started = [e for e in publisher.events if e.type == EventType.SESSION_STARTED]
+        ended = [e for e in publisher.events if e.type == EventType.SESSION_ENDED]
+        assert len(started) == 1
+        assert len(ended) == 1
+        assert ended[0].payload["reason"] == "idle_timeout"
+        assert ended[0].payload["duration_s"] >= 0.0
     finally:
         store.close()
 
@@ -498,5 +531,81 @@ def test_generated_credential_works_and_expires_after_disconnect(
 
     try:
         asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_capacity_denied_and_ip_blocked_events(tmp_path: Path) -> None:
+    policy = load_gate_policy().model_copy(deep=True)
+    policy.rate_limit.exempt_ips = []
+    store = RegistryStore(tmp_path / "registry.db", policy)
+    publisher = AsyncInMemoryEventPublisher()
+    proxy_client_key = asyncssh.generate_private_key("ssh-ed25519")
+
+    def failing_allocate(_: str) -> AllocationResult:
+        raise RuntimeError("controller down")
+
+    gate = Gate(
+        policy=policy,
+        auth_check=store.check_auth,
+        allocator=failing_allocate,
+    )
+
+    async def scenario() -> None:
+        handle = await start_ssh_proxy(
+            gate=gate,
+            config=SSHProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                server_host_key=tmp_path / "host_key",
+                proxy_client_key=proxy_client_key,
+            ),
+            publisher=publisher,
+        )
+        try:
+            # 1. Valid credentials with allocator failure -> CAPACITY_DENIED
+            with pytest.raises(asyncssh.PermissionDenied):
+                await asyncssh.connect(
+                    "127.0.0.1",
+                    port=handle.port,
+                    username="admin",
+                    password="admin123",
+                    known_hosts=None,
+                    preferred_auth=["password"],
+                )
+
+            # 2. Exceed 20 failures in 60s -> IP_BLOCKED on the 21st attempt
+            for _ in range(21):
+                with pytest.raises(asyncssh.PermissionDenied):
+                    await asyncssh.connect(
+                        "127.0.0.1",
+                        port=handle.port,
+                        username="admin",
+                        password="wrong",
+                        known_hosts=None,
+                        preferred_auth=["password"],
+                    )
+        finally:
+            await handle.close()
+
+    try:
+        asyncio.run(scenario())
+        cap_events = [
+            e for e in publisher.events if e.type == EventType.CAPACITY_DENIED
+        ]
+        assert len(cap_events) == 1
+        assert cap_events[0].payload == {
+            "src_ip": "127.0.0.1",
+            "username": "admin",
+            "reason": "allocate_failed",
+            "error_code": "allocate_failed",
+        }
+        blocked_events = [e for e in publisher.events if e.type == EventType.IP_BLOCKED]
+        assert len(blocked_events) == 1
+        assert blocked_events[0].payload == {
+            "src_ip": "127.0.0.1",
+            "failures_in_window": 21,
+            "block_duration_s": policy.rate_limit.block_duration_s,
+        }
     finally:
         store.close()

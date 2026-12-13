@@ -65,6 +65,10 @@ class GateDecision(BaseModel):
     container: AllocationResult | None = None
     idle_timeout_s: int | None = None
     hard_cap_s: int | None = None
+    ip_blocked: bool = False
+    failures_in_window: int | None = None
+    block_duration_s: int | None = None
+    error_code: str | None = None
 
 
 AuthCheckFn = Callable[[AuthCheckRequest], AuthCheckResponse]
@@ -188,10 +192,10 @@ class Gate:
             return False
         return True
 
-    def _record_failure_locked(self, source_ip: str, now: datetime) -> bool:
-        """Record a failed login for source_ip. Returns True if it triggered a block."""
+    def _record_failure_locked(self, source_ip: str, now: datetime) -> int | None:
+        """Record a failed login. Returns failure count if it triggered a block."""
         if self.is_exempt(source_ip):
-            return False
+            return None
 
         window = timedelta(seconds=self._policy.rate_limit.window_s)
         cutoff = now - window
@@ -201,12 +205,13 @@ class Gate:
         bucket.append(now)
 
         if len(bucket) > self._policy.rate_limit.max_failed_logins:
+            count = len(bucket)
             self._blocked_until[source_ip] = now + timedelta(
                 seconds=self._policy.rate_limit.block_duration_s
             )
             bucket.clear()
-            return True
-        return False
+            return count
+        return None
 
     def register_session(
         self,
@@ -308,8 +313,18 @@ class Gate:
 
         if username in self._policy.denied_users:
             with self._lock:
-                self._record_failure_locked(source_ip, now)
-            return GateDecision(allowed=False, reason="denied_user")
+                failures = self._record_failure_locked(source_ip, now)
+            return GateDecision(
+                allowed=False,
+                reason="denied_user",
+                ip_blocked=failures is not None,
+                failures_in_window=failures,
+                block_duration_s=(
+                    self._policy.rate_limit.block_duration_s
+                    if failures is not None
+                    else None
+                ),
+            )
 
         try:
             auth = self._auth_check(
@@ -327,8 +342,18 @@ class Gate:
 
         if not auth.allowed or auth.identity_id is None:
             with self._lock:
-                self._record_failure_locked(source_ip, now)
-            return GateDecision(allowed=False, reason=auth.reason)
+                failures = self._record_failure_locked(source_ip, now)
+            return GateDecision(
+                allowed=False,
+                reason=auth.reason,
+                ip_blocked=failures is not None,
+                failures_in_window=failures,
+                block_duration_s=(
+                    self._policy.rate_limit.block_duration_s
+                    if failures is not None
+                    else None
+                ),
+            )
 
         with self._lock:
             cap_reason = self._check_caps_locked(source_ip, auth.identity_id)
@@ -339,20 +364,29 @@ class Gate:
                     kind=auth.kind,
                     links_identity=auth.links_identity,
                     identity_id=auth.identity_id,
+                    error_code=cap_reason,
                 )
 
         container: AllocationResult | None = None
         if self._allocator is not None:
             try:
                 container = self._allocator(auth.identity_id)
-            except (httpx.HTTPError, OSError, RuntimeError, ValueError):
+            except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
                 # Fail-safe rule (backend.md §5): if allocate fails, gate never opens.
+                error_code = "allocate_failed"
+                if isinstance(exc, httpx.HTTPStatusError):
+                    error_code = (
+                        "pool_empty"
+                        if exc.response.status_code == 503
+                        else f"http_{exc.response.status_code}"
+                    )
                 return GateDecision(
                     allowed=False,
                     reason="allocate_failed",
                     kind=auth.kind,
                     links_identity=auth.links_identity,
                     identity_id=auth.identity_id,
+                    error_code=error_code,
                 )
 
         hard_cap_s = (

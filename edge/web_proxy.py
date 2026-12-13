@@ -48,6 +48,7 @@ VISITOR_COOKIE_NAME = "vessara_vid"
 SESSION_COOKIE_NAME = "vessara_edge_sid"
 DEFAULT_SERVER_HEADER = "nginx/1.22.1"
 MAX_POST_BODY_BYTES = 65536
+EVENT_POST_BODY_MAX_BYTES = 4096
 PROTECTED_PREFIXES = ("/customers", "/orders", "/invoices", "/admin")
 
 _HOP_BY_HOP_REQ_HEADERS = frozenset(
@@ -163,6 +164,10 @@ def _build_upstream_headers(request: web.Request, source_ip: str) -> dict[str, s
     return headers
 
 
+def _truncate_post_body(raw_body: bytes) -> str:
+    return raw_body[:EVENT_POST_BODY_MAX_BYTES].decode("utf-8", errors="replace")
+
+
 def _parse_login_credentials(raw_body: bytes, content_type: str) -> tuple[str, str]:
     text = raw_body.decode("utf-8", errors="replace")
     if "application/json" in content_type.lower():
@@ -202,7 +207,12 @@ def _response_with_server_header(
     )
 
 
-async def _teardown_web_session(session: _WebSession, gate: Gate) -> None:
+async def _teardown_web_session(
+    session: _WebSession,
+    gate: Gate,
+    publisher: AsyncEventPublisher | None = None,
+    reason: str = "client_disconnect",
+) -> None:
     if session.torn_down:
         return
     session.torn_down = True
@@ -220,6 +230,17 @@ async def _teardown_web_session(session: _WebSession, gate: Gate) -> None:
             session.container.container_id,
             exc,
         )
+    duration_s = round(max(0.0, time.monotonic() - session.created_at), 3)
+    await safe_publish(
+        publisher,
+        Event(
+            session_id=session.session_id,
+            identity_id=session.identity_id,
+            door=Door.WEB,
+            type=EventType.SESSION_ENDED,
+            payload={"reason": reason, "duration_s": duration_s},
+        ),
+    )
 
 
 def build_web_app(
@@ -252,6 +273,7 @@ def build_web_app(
             "query": request.query_string,
             "status_code": status_code,
             "redirect_location": redirect_location,
+            "user_agent": request.headers.get("User-Agent"),
             "src_ip": source_ip,
             "proxied": proxied,
         }
@@ -272,16 +294,18 @@ def build_web_app(
         while True:
             await asyncio.sleep(cfg.reaper_interval_s)
             now = time.monotonic()
-            expired: list[_WebSession] = []
+            expired: list[tuple[_WebSession, str]] = []
             for sid, sess in list(sessions.items()):
-                if (
-                    now - sess.created_at >= sess.hard_cap_s
-                    or now - sess.last_activity >= sess.idle_timeout_s
-                ):
+                if now - sess.created_at >= sess.hard_cap_s:
                     sessions.pop(sid, None)
-                    expired.append(sess)
-            for sess in expired:
-                await _teardown_web_session(sess, gate)
+                    expired.append((sess, "hard_cap"))
+                elif now - sess.last_activity >= sess.idle_timeout_s:
+                    sessions.pop(sid, None)
+                    expired.append((sess, "idle_timeout"))
+            for sess, end_reason in expired:
+                await _teardown_web_session(
+                    sess, gate, publisher=publisher, reason=end_reason
+                )
 
     async def on_startup(_: web.Application) -> None:
         client_holder["client"] = ClientSession(
@@ -298,7 +322,9 @@ def build_web_app(
                 await task
         for sid in list(sessions.keys()):
             sess = sessions.pop(sid)
-            await _teardown_web_session(sess, gate)
+            await _teardown_web_session(
+                sess, gate, publisher=publisher, reason="client_disconnect"
+            )
         client = client_holder.pop("client", None)
         if client is not None:
             await client.close()
@@ -311,12 +337,21 @@ def build_web_app(
         if sess is None or sess.torn_down:
             return None
         now = time.monotonic()
-        if (
-            now - sess.created_at >= sess.hard_cap_s
-            or now - sess.last_activity >= sess.idle_timeout_s
-        ):
+        if now - sess.created_at >= sess.hard_cap_s:
             sessions.pop(sid, None)
-            asyncio.create_task(_teardown_web_session(sess, gate))
+            asyncio.create_task(
+                _teardown_web_session(
+                    sess, gate, publisher=publisher, reason="hard_cap"
+                )
+            )
+            return None
+        if now - sess.last_activity >= sess.idle_timeout_s:
+            sessions.pop(sid, None)
+            asyncio.create_task(
+                _teardown_web_session(
+                    sess, gate, publisher=publisher, reason="idle_timeout"
+                )
+            )
             return None
         sess.last_activity = now
         return sess
@@ -442,7 +477,7 @@ def build_web_app(
                     "path": request.path,
                     "src_ip": source_ip,
                     "content_type": request.content_type,
-                    "body": raw_body.decode("utf-8", errors="replace"),
+                    "body": _truncate_post_body(raw_body),
                 },
             ),
         )
@@ -464,9 +499,71 @@ def build_web_app(
                 source_ip,
                 visitor_key,
             )
-            gate_reason = decision.reason
+            allowed = bool(
+                decision.allowed
+                and decision.container is not None
+                and decision.identity_id is not None
+            )
+            gate_reason = (
+                "no_container"
+                if (decision.allowed and not allowed)
+                else decision.reason
+            )
+            sid = str(uuid4()) if allowed else None
+
+            await safe_publish(
+                publisher,
+                Event(
+                    session_id=sid,
+                    identity_id=decision.identity_id,
+                    door=Door.WEB,
+                    type=EventType.GATE_DECISION,
+                    payload={
+                        "decision": "allow" if allowed else "deny",
+                        "reason": gate_reason,
+                        "username": username,
+                        "credential_kind": decision.kind,
+                        "src_ip": source_ip,
+                    },
+                ),
+            )
+            if decision.ip_blocked:
+                await safe_publish(
+                    publisher,
+                    Event(
+                        identity_id=decision.identity_id,
+                        door=Door.WEB,
+                        type=EventType.IP_BLOCKED,
+                        payload={
+                            "src_ip": source_ip,
+                            "failures_in_window": decision.failures_in_window,
+                            "block_duration_s": decision.block_duration_s,
+                        },
+                    ),
+                )
+            if not allowed and (
+                decision.reason
+                in {"ip_session_cap", "container_cap", "allocate_failed"}
+                or (decision.allowed and decision.container is None)
+            ):
+                await safe_publish(
+                    publisher,
+                    Event(
+                        identity_id=decision.identity_id,
+                        door=Door.WEB,
+                        type=EventType.CAPACITY_DENIED,
+                        payload={
+                            "src_ip": source_ip,
+                            "username": username,
+                            "reason": gate_reason,
+                            "error_code": decision.error_code or gate_reason,
+                        },
+                    ),
+                )
+
             if (
-                not decision.allowed
+                not allowed
+                or sid is None
                 or decision.container is None
                 or decision.identity_id is None
             ):
@@ -486,7 +583,6 @@ def build_web_app(
                 )
                 return resp
 
-            sid = str(uuid4())
             now = time.monotonic()
             idle_s = float(
                 cfg.idle_timeout_override_s
@@ -513,6 +609,21 @@ def build_web_app(
             )
             sessions[sid] = session
             new_session = True
+            await safe_publish(
+                publisher,
+                Event(
+                    session_id=sid,
+                    identity_id=decision.identity_id,
+                    door=Door.WEB,
+                    type=EventType.SESSION_STARTED,
+                    payload={
+                        "src_ip": source_ip,
+                        "username": username,
+                        "credential_kind": decision.kind,
+                        "container_id": decision.container.container_id,
+                    },
+                ),
+            )
 
         try:
             resp = await _forward_to_container(request, session, raw_body, source_ip)
@@ -524,7 +635,9 @@ def build_web_app(
             )
             if new_session:
                 sessions.pop(session.session_id, None)
-                await _teardown_web_session(session, gate)
+                await _teardown_web_session(
+                    session, gate, publisher=publisher, reason="proxy_error"
+                )
             resp = _response_with_server_header(
                 cfg.server_header,
                 status=502,
@@ -580,7 +693,7 @@ def build_web_app(
                         "path": request.path,
                         "src_ip": source_ip,
                         "content_type": request.content_type,
-                        "body": raw_body.decode("utf-8", errors="replace"),
+                        "body": _truncate_post_body(raw_body),
                     },
                 ),
             )
@@ -612,7 +725,9 @@ def build_web_app(
         if request.path == "/logout":
             resp.del_cookie(SESSION_COOKIE_NAME, path="/")
             sessions.pop(session.session_id, None)
-            await _teardown_web_session(session, gate)
+            await _teardown_web_session(
+                session, gate, publisher=publisher, reason="client_disconnect"
+            )
 
         await _emit_web_request(
             request,
