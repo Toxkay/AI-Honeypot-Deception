@@ -96,8 +96,9 @@
   ],
 
   "service_accounts": [
-    { "username": "deploy", "kind": "shell",  "purpose": "portal deployment and nightly backup upload", "shell_access": true,  "privileged": false, "created": "2021-11-15", "note": "SSH user for the per-visitor credential issued at /.env" },
-    { "username": "admin",  "kind": "portal", "purpose": "shared portal administrator login",           "shell_access": false, "privileged": false, "created": "2023-02-06", "note": "fixed bait pair; the password is owned by the registry, never stored here" }
+    { "username": "deploy", "kind": "shell",  "purpose": "portal deployment and nightly backup upload", "shell_access": true, "privileged": true,  "created": "2021-11-15", "note": "SSH user for the per-visitor credential issued at /.env; no portal users row" },
+    { "username": "admin",  "kind": "portal", "purpose": "shared portal administrator login",           "shell_access": true, "privileged": true,  "created": "2023-02-06", "note": "fixed bait pair; the password is owned by the registry, never stored here" },
+    { "username": "backup", "kind": "shell",  "purpose": "backup archive sync and staging",             "shell_access": true, "privileged": false, "created": "2021-11-15", "note": "SSH-only fixed bait account; no portal users row" }
   ],
 
   "projects": [
