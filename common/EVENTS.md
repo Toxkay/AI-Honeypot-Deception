@@ -29,14 +29,14 @@ The code checks the envelope. The payload keys below are the agreed contract bet
 
 | `type` | `door` | When | Required keys | Optional keys |
 |---|---|---|---|---|
-| `ssh_auth_attempt` | `ssh` | An SSH login was checked, allowed or not | `username`, `allowed`, `reason` | `credential_kind`, `src_ip` (proposal) |
-| `ssh_command` | `ssh` | The attacker sent a command | `command` | `cwd` (proposal; the proxy may not know it) |
+| `ssh_auth_attempt` | `ssh` | Every login attempt at the SSH front door, allowed or not (one event per attempt) | `username`, `allowed`, `reason` | `credential_kind`, `src_ip` (proposal) |
+| `ssh_command` | `ssh` | The attacker sent a command | `command` | `cwd` (the proxy cannot track the shell's folder reliably, so it is usually absent) |
 | `web_request` | `web` | An HTTP request reached the web proxy | `method`, `path` | `query`, `status_code`, `redirect_location`, `user_agent`, `src_ip` (proposal) |
 | `web_post_body` | `web` | A POST body was captured | `path`, `body` (cut to 4 KiB) | |
 | `credential_issued` | `web` | The registry created a generated credential | `username`, `source_ip` | |
 | `session_started` | `ssh`, `web` | A proxied session begins after the gate passes | `src_ip`, `username`, `credential_kind` (`bait_fixed` or `generated`), `container_id` | |
 | `session_ended` | `ssh`, `web` | A proxied session ends | `reason` (`idle_timeout`, `hard_cap`, `client_disconnect`, `proxy_error` or `brain_error`), `duration_s` | |
-| `gate_decision` | `ssh`, `web` | Every gate evaluation, allow or deny | `decision` (`allow` or `deny`), `reason`, `username`, `credential_kind`, `src_ip` | |
+| `gate_decision` | `ssh`, `web` | The gate's verdict on both doors, after the rate limit, the root check, registry authentication and the container cap checks | `decision` (`allow` or `deny`), `reason`, `username`, `credential_kind`, `src_ip` | |
 | `capacity_denied` | `ssh`, `web` | Login was valid but no container could be given (cap reached, `pool_empty` or `allocate_failed`) | `src_ip`, `username`, `reason`, `error_code` | |
 | `ip_blocked` | `ssh`, `web` | The rate limit blocked an IP | `src_ip`, `failures_in_window`, `block_duration_s` | |
 
