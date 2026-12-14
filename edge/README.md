@@ -69,8 +69,9 @@ Attacker / Tester
 | --- | --- | --- |
 | Policy | `edge/gate.yaml`, `registry/policy.py` | 3 `bait_fixed` pairs (`admin`/`admin123`, `deploy`/`deploy2024`, `backup`/`backup`), `denied_users: [root]`, rate limit (>20 failures/60s → 900s block, `127.0.0.1` & `::1` exempt), `max_sessions_per_ip: 3`, `max_containers: 2`, idle `900s`, hard cap `7200s` (`1800s` for `bait_fixed`). |
 | Registry | `registry/main.py`, `registry/API.md` | FastAPI + SQLite (`WAL`): `/health`, `/credentials/issue`, `/auth/check`, `/identities/{id}`, `/identities/{id}/expire`, `/identities/{id}/signals`. Env: `REGISTRY_DB_PATH`, `GATE_YAML_PATH`, `REDIS_URL`. |
-| SSH Proxy | `edge/ssh_proxy.py` | AsyncSSH server. Env: `SSH_PROXY_HOST` (`0.0.0.0`), `SSH_PROXY_PORT` (`2222`), `SSH_HOST_KEY_PATH` (`edge/keys/ssh_host_ed25519_key`), `PROXY_CLIENT_KEY_PATH` (`edge/keys/proxy_client_ed25519_key`), `SSH_SERVER_BANNER`, `REGISTRY_URL`, `CONTROLLER_URL`, `REDIS_URL`. |
-| Web Proxy | `edge/web_proxy.py`, `edge/templates/` | aiohttp bait + reverse proxy (`Server: nginx/1.22.1`). Env: `WEB_PROXY_HOST` (`0.0.0.0`), `WEB_PROXY_PORT` (`8080`), `WEB_TEMPLATES_DIR` (`edge/templates`), `WEB_STATIC_DIR`, `CONTAINER_HTTP_PORT` (`80`), `WEB_SERVER_HEADER`, `REGISTRY_URL`, `CONTROLLER_URL`, `REDIS_URL`. |
+| SSH Proxy | `edge/ssh_proxy.py` | AsyncSSH server. Env: `SSH_PROXY_HOST` (`0.0.0.0`), `SSH_PROXY_PORT` (`2222`), `SSH_HOST_KEY_PATH` (`edge/keys/ssh_host_ed25519_key`), `PROXY_CLIENT_KEY_PATH` (`edge/keys/proxy_client_ed25519_key`), `SSH_SERVER_BANNER`, `REGISTRY_URL`, `CONTROLLER_URL`, `REDIS_URL`, `BRAIN_HEALTH_URL`. |
+| Web Proxy | `edge/web_proxy.py`, `edge/templates/` | aiohttp bait + reverse proxy (`Server: nginx/1.22.1`). Env: `WEB_PROXY_HOST` (`0.0.0.0`), `WEB_PROXY_PORT` (`8080`), `WEB_TEMPLATES_DIR` (`edge/templates`), `WEB_STATIC_DIR`, `CONTAINER_HTTP_PORT` (`80`), `WEB_SERVER_HEADER`, `REGISTRY_URL`, `CONTROLLER_URL`, `REDIS_URL`, `BRAIN_HEALTH_URL`. |
+| Brain Guard | `edge/brain_guard.py` | Optional `BRAIN_HEALTH_URL` monitor; terminates active SSH/Web sessions with `session_ended(reason="brain_error")` after consecutive health-check failures. |
 | Tier 0 & Identity | `edge/tier0.py`, `edge/identity.py` | Captures HASSH, offered SSH pubkeys, Web TLS/JA3 + `User-Agent`, login/command cadence (`likely_bot`), and strong/medium/weak identity matching (`is_returner`). |
 | Event Helpers | `edge/events.py` | Publishes all 10 Edge/Registry event types (`ssh_auth_attempt`, `ssh_command`, `web_request`, `web_post_body`, `credential_issued`, `session_started`, `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked`) to Redis Stream `events`. |
 
@@ -87,7 +88,8 @@ uv run pytest edge registry common brain -v
 These tests under `edge/tests/` and `registry/tests/` use in-process mock
 SSH/HTTP backends and an in-memory Redis sink to cover `Gate`, `Registry`, Tier 0
 extraction, strong/medium/weak identity matching, `ssh_proxy`, `web_proxy`,
-`Web /.env -> SSH` linking, timeouts, and event envelopes.
+`Web /.env -> SSH` linking, timeouts, `brain_error` teardown, and front-door
+red-team invariants (`edge/tests/test_redteam.py`).
 
 ---
 

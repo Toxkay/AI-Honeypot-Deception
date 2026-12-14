@@ -13,7 +13,7 @@ import mimetypes
 import os
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ import httpx
 from aiohttp import ClientSession, web
 
 from common.events import Door, Event, EventType
+from edge.brain_guard import BrainHealthConfig, BrainHealthMonitor, BrainProbeFn
 from edge.events import (
     AsyncEventPublisher,
     build_async_publisher_from_env,
@@ -52,6 +53,13 @@ DEFAULT_SERVER_HEADER = "nginx/1.22.1"
 MAX_POST_BODY_BYTES = 65536
 EVENT_POST_BODY_MAX_BYTES = 4096
 PROTECTED_PREFIXES = ("/customers", "/orders", "/invoices", "/admin")
+
+TERMINATE_SESSION_KEY: web.AppKey[Callable[[str, str], Awaitable[bool]]] = web.AppKey(
+    "terminate_session"
+)
+TERMINATE_ALL_SESSIONS_KEY: web.AppKey[Callable[[str], Awaitable[int]]] = web.AppKey(
+    "terminate_all_sessions"
+)
 
 _HOP_BY_HOP_REQ_HEADERS = frozenset(
     {
@@ -100,6 +108,9 @@ class WebProxyConfig:
     reaper_interval_s: float = 5.0
     idle_timeout_override_s: float | None = None
     hard_cap_override_s: float | None = None
+    brain_health_url: str | None = None
+    brain_check_interval_s: float = 5.0
+    brain_failure_threshold: int = 3
 
 
 @dataclass
@@ -252,6 +263,7 @@ def build_web_app(
     publisher: AsyncEventPublisher | None = None,
     record_signals: RecordSignalsFn | None = None,
     behavior_tracker: Tier0BehaviorTracker | None = None,
+    brain_probe: BrainProbeFn | None = None,
 ) -> web.Application:
     """Build the Edge aiohttp web Application."""
     cfg = config or WebProxyConfig()
@@ -260,6 +272,7 @@ def build_web_app(
     sessions: dict[str, _WebSession] = {}
     client_holder: dict[str, ClientSession] = {}
     reaper_holder: dict[str, asyncio.Task[None]] = {}
+    monitor_holder: dict[str, BrainHealthMonitor] = {}
 
     async def _emit_web_request(
         request: web.Request,
@@ -315,24 +328,48 @@ def build_web_app(
                     sess, gate, publisher=publisher, reason=end_reason
                 )
 
+    async def terminate_session(session_id: str, reason: str = "brain_error") -> bool:
+        sess = sessions.pop(session_id, None)
+        if sess is None:
+            return False
+        await _teardown_web_session(sess, gate, publisher=publisher, reason=reason)
+        return True
+
+    async def terminate_all_sessions(reason: str = "brain_error") -> int:
+        active = [sessions.pop(sid) for sid in list(sessions.keys())]
+        for sess in active:
+            await _teardown_web_session(sess, gate, publisher=publisher, reason=reason)
+        return len(active)
+
     async def on_startup(_: web.Application) -> None:
         client_holder["client"] = ClientSession(
             timeout=aiohttp.ClientTimeout(total=cfg.upstream_timeout_s),
             cookie_jar=aiohttp.DummyCookieJar(),
         )
         reaper_holder["task"] = asyncio.create_task(_reap_loop())
+        monitor = BrainHealthMonitor(
+            config=BrainHealthConfig(
+                health_url=cfg.brain_health_url,
+                check_interval_s=cfg.brain_check_interval_s,
+                failure_threshold=cfg.brain_failure_threshold,
+            ),
+            on_failure=lambda: terminate_all_sessions(reason="brain_error"),
+            probe=brain_probe,
+        )
+        if monitor.enabled:
+            monitor_holder["monitor"] = monitor
+            monitor.start()
 
     async def on_cleanup(_: web.Application) -> None:
+        monitor = monitor_holder.pop("monitor", None)
+        if monitor is not None:
+            await monitor.stop()
         task = reaper_holder.pop("task", None)
         if task is not None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-        for sid in list(sessions.keys()):
-            sess = sessions.pop(sid)
-            await _teardown_web_session(
-                sess, gate, publisher=publisher, reason="client_disconnect"
-            )
+        await terminate_all_sessions(reason="client_disconnect")
         client = client_holder.pop("client", None)
         if client is not None:
             await client.close()
@@ -865,6 +902,8 @@ def build_web_app(
         return resp
 
     app = web.Application()
+    app[TERMINATE_SESSION_KEY] = terminate_session
+    app[TERMINATE_ALL_SESSIONS_KEY] = terminate_all_sessions
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     app.router.add_route("*", "/{tail:.*}", handle_all)
@@ -899,6 +938,7 @@ def main() -> None:
         static_dir=Path(static_env) if static_env else None,
         container_http_port=int(os.getenv("CONTAINER_HTTP_PORT", "80")),
         server_header=os.getenv("WEB_SERVER_HEADER", DEFAULT_SERVER_HEADER),
+        brain_health_url=os.getenv("BRAIN_HEALTH_URL"),
     )
     publisher = build_async_publisher_from_env()
     app = build_web_app(
