@@ -21,7 +21,7 @@ makes the rest coherent:
 | 1 | `GET /login` | no | none | no | no | none |
 | 2 | `GET /` dashboard | yes | **none** | no | no | none |
 | 3 | `GET /customers?q=&page=` | yes | customers | yes (total, page count) | 25, `name ASC, id ASC` | table `customers` |
-| 4 | `GET /customers/<code>` | yes | customers, orders, invoices | scoped only | none | the customer row + slices `(orders, customer_id)` and `(invoices, customer_id)` |
+| 4 | `GET /customers/<code>` | yes | customers, orders, invoices | scoped only | none | the customer row + slice `(orders, customer_id)` + slices `(invoices, order_id)` for each linked order (fail-closed to related tables if IDs are unresolved) |
 | 5 | `GET /orders?status=&page=` | yes | orders | yes | 25, `booked_at DESC, id DESC` | table `orders` |
 | 6 | `GET /orders/<ref>` | yes | orders, customers | no | none | the two rows |
 | 7 | `GET /invoices?status=&page=` | yes | invoices | yes (total, sum) | 25, `issued_at DESC, id DESC` | table `invoices` |
@@ -120,3 +120,22 @@ These exist because a re-served page must be byte-identical.
 which is **not** an observation of the `customers` table. The ledger must record the
 redirect and nothing more, or the table would be frozen by a request that never read
 it.
+
+### Detail-page 404 absent-key freeze & fail-closed resolution
+
+- A `404` on `/customers/<code>`, `/orders/<ref>`, or `/invoices/<invoice_no>` freezes
+  that specific **absent lookup key** (`absent_row` on `(customers, code, <code>)`,
+  `(orders, ref, <ref>)`, or `(invoices, invoice_no, <invoice_no>)`) so sequential IDs
+  observed as `404` cannot later be injected and flip to `200`.
+- When resolving a `200` detail page without pre-resolved `entity_ids`, `observables.py`
+  **fails closed** by freezing the related tables (`orders` + `invoices` for
+  `customer_detail`, `customers` for `order_detail`, `orders` + `customers` for
+  `invoice_detail`) rather than leaving them injectable.
+
+## Container deploy manifest (`/opt/portal`)
+
+Only the runtime application files are deployed into `/opt/portal` in `golden-base`:
+
+- **Ship:** `__init__.py`, `app.py`, `db.py`, `wsgi.py`, `templates/`, `static/`,
+  `requirements.txt` (plus seeded `data/portal.db` and `data/sync_status.json`).
+- **Never ship into the container:** `observables.py`, `routes.md`, or `__pycache__/`.

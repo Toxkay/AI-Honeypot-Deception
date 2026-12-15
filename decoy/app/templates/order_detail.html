@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}{{ order["ref"] }} — Order Detail — Vessara Operations Portal{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>Order <span class="mono">{{ order["ref"] }}</span></h1>
+  <div class="kv-grid">
+    <div class="kv-item">
+      <div class="kv-label">Status</div>
+      <div class="kv-value"><span class="badge">{{ order["status"] }}</span></div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Route</div>
+      <div class="kv-value">{{ order["origin_port"] }} → {{ order["destination_port"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Containers</div>
+      <div class="kv-value mono">{{ order["container_count"] }} × {{ order["container_type"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Cargo Description</div>
+      <div class="kv-value">{{ order["cargo_description"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Booked (UTC)</div>
+      <div class="kv-value mono">{{ order["booked_at"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">ETA (UTC)</div>
+      <div class="kv-value mono">{{ order["eta_at"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Delivered (UTC)</div>
+      <div class="kv-value mono">{{ order["delivered_at"] or "—" }}</div>
+    </div>
+  </div>
+</section>
+
+{% if customer %}
+<section class="card">
+  <h2>Customer Account</h2>
+  <div class="kv-grid">
+    <div class="kv-item">
+      <div class="kv-label">Customer</div>
+      <div class="kv-value"><a href="/customers/{{ customer['code'] }}">{{ customer["name"] }}</a> (<span class="mono">{{ customer["code"] }}</span>)</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Location</div>
+      <div class="kv-value">{{ customer["city"] }}, {{ customer["country"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Contact</div>
+      <div class="kv-value">{{ customer["contact_name"] }} (<span class="mono">{{ customer["contact_email"] }}</span>)</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Tier</div>
+      <div class="kv-value"><span class="badge">{{ customer["tier"] }}</span></div>
+    </div>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Vessara Operations Portal{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>Operations Reporting Mirror</h1>
+  <p class="muted">Read-only snapshot synchronized from the Alexandria ERP host.</p>
+  <div class="kv-grid">
+    <div class="kv-item">
+      <div class="kv-label">Sync Status</div>
+      <div class="kv-value">
+        <span class="badge {% if sync_status.status == 'ok' %}badge-ok{% else %}badge-warn{% endif %}">
+          {{ sync_status.status }}
+        </span>
+      </div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Last Sync (UTC)</div>
+      <div class="kv-value mono">{{ sync_status.last_sync_at }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Source Host</div>
+      <div class="kv-value mono">{{ sync_status.source_host }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Signed In As</div>
+      <div class="kv-value">{{ session.get("full_name", session.get("username", "")) }}</div>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Reporting Views</h2>
+  <div class="kv-grid">
+    <div class="kv-item">
+      <div class="kv-label">Accounts</div>
+      <div class="kv-value"><a href="/customers">Browse Customers</a></div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Freight Bookings</div>
+      <div class="kv-value"><a href="/orders">Browse Orders</a></div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Billing</div>
+      <div class="kv-value"><a href="/invoices">Browse Invoices</a></div>
+    </div>
+    {% if session.get("is_admin") %}
+    <div class="kv-item">
+      <div class="kv-label">Administration</div>
+      <div class="kv-value"><a href="/admin">Portal Admin &amp; Audit</a></div>
+    </div>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

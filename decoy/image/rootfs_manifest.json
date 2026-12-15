@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "host": "alex-app01.corp.vessara.com",
+  "last_sync_at": "2026-12-03T06:00:00Z",
+  "prerequisites": [
+    "Debian 12 built-in backup user defaults to /var/backups and /usr/sbin/nologin; run: usermod -d /home/backup -m -s /bin/bash backup before installing /home/backup files.",
+    "Never overwrite ~/.ssh/authorized_keys; Security B's controller installs PROXY_PUBLIC_KEY at container allocation."
+  ],
+  "portal_deploy_allowlist": {
+    "src_root": "decoy/app",
+    "dest_root": "/opt/portal",
+    "owner": "portal",
+    "group": "portal",
+    "include": [
+      "__init__.py",
+      "app.py",
+      "db.py",
+      "wsgi.py",
+      "requirements.txt",
+      "static/logo.svg",
+      "static/style.css",
+      "templates/404.html",
+      "templates/admin.html",
+      "templates/base.html",
+      "templates/customer_detail.html",
+      "templates/customers.html",
+      "templates/dashboard.html",
+      "templates/error.html",
+      "templates/invoice_detail.html",
+      "templates/invoices.html",
+      "templates/login.html",
+      "templates/order_detail.html",
+      "templates/orders.html"
+    ],
+    "exclude": [
+      "observables.py",
+      "routes.md",
+      "__pycache__"
+    ],
+    "data_files": [
+      {
+        "dest": "/opt/portal/data/portal.db",
+        "owner": "root",
+        "group": "portal",
+        "mode": "0440",
+        "generated_by": "decoy/image/build_seed.py"
+      },
+      {
+        "dest": "/opt/portal/data/sync_status.json",
+        "owner": "root",
+        "group": "portal",
+        "mode": "0644",
+        "generated_by": "decoy/image/build_seed.py"
+      }
+    ]
+  },
+  "files": [
+    {
+      "src": "decoy/image/rootfs/home/deploy/.bash_history",
+      "dest": "/home/deploy/.bash_history",
+      "owner": "deploy",
+      "group": "deploy",
+      "mode": "0600",
+      "mtime": "2026-12-02T22:18:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/deploy/.ssh/config",
+      "dest": "/home/deploy/.ssh/config",
+      "owner": "deploy",
+      "group": "deploy",
+      "mode": "0600",
+      "mtime": "2026-10-12T10:15:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/deploy/HANDOVER.txt",
+      "dest": "/home/deploy/HANDOVER.txt",
+      "owner": "deploy",
+      "group": "deploy",
+      "mode": "0640",
+      "mtime": "2026-11-29T09:30:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/admin/.bash_history",
+      "dest": "/home/admin/.bash_history",
+      "owner": "admin",
+      "group": "admin",
+      "mode": "0600",
+      "mtime": "2026-11-28T16:40:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/backup/.bash_history",
+      "dest": "/home/backup/.bash_history",
+      "owner": "backup",
+      "group": "backup",
+      "mode": "0600",
+      "mtime": "2026-12-03T02:15:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/mfahmy/.bash_history",
+      "dest": "/home/mfahmy/.bash_history",
+      "owner": "mfahmy",
+      "group": "mfahmy",
+      "mode": "0600",
+      "mtime": "2026-11-28T15:10:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/mfahmy/access_review_q4.txt",
+      "dest": "/home/mfahmy/access_review_q4.txt",
+      "owner": "mfahmy",
+      "group": "mfahmy",
+      "mode": "0640",
+      "mtime": "2026-11-28T15:00:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/yadel/.bash_history",
+      "dest": "/home/yadel/.bash_history",
+      "owner": "yadel",
+      "group": "yadel",
+      "mode": "0600",
+      "mtime": "2026-12-01T14:22:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/yadel/.ssh/config",
+      "dest": "/home/yadel/.ssh/config",
+      "owner": "yadel",
+      "group": "yadel",
+      "mode": "0600",
+      "mtime": "2026-09-18T12:00:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/yadel/vsp-2026-01-notes.txt",
+      "dest": "/home/yadel/vsp-2026-01-notes.txt",
+      "owner": "yadel",
+      "group": "yadel",
+      "mode": "0644",
+      "mtime": "2026-11-30T14:00:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/hsherif/.bash_history",
+      "dest": "/home/hsherif/.bash_history",
+      "owner": "hsherif",
+      "group": "hsherif",
+      "mode": "0600",
+      "mtime": "2026-11-25T11:05:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/knabil/.bash_history",
+      "dest": "/home/knabil/.bash_history",
+      "owner": "knabil",
+      "group": "knabil",
+      "mode": "0600",
+      "mtime": "2026-11-26T09:42:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/home/alotfy/.bash_history",
+      "dest": "/home/alotfy/.bash_history",
+      "owner": "alotfy",
+      "group": "alotfy",
+      "mode": "0600",
+      "mtime": "2026-11-24T13:30:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/opt/backups/nightly_sync.sh",
+      "dest": "/opt/backups/nightly_sync.sh",
+      "owner": "deploy",
+      "group": "deploy",
+      "mode": "0750",
+      "mtime": "2026-10-20T08:00:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/opt/backups/nightly_sync.log",
+      "dest": "/opt/backups/nightly_sync.log",
+      "owner": "deploy",
+      "group": "deploy",
+      "mode": "0640",
+      "mtime": "2026-12-03T06:00:00Z"
+    },
+    {
+      "src": "decoy/image/rootfs/opt/backups/manifest-2026-12-02.txt",
+      "dest": "/opt/backups/manifest-2026-12-02.txt",
+      "owner": "backup",
+      "group": "backup",
+      "mode": "0640",
+      "mtime": "2026-12-02T06:05:00Z"
+    }
+  ]
+}

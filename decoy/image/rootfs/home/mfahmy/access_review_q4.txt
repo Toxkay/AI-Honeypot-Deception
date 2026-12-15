@@ -1,0 +1,21 @@
+Vessara Logistics S.A.E. - Q4 Quarterly Access Review
+Completed: 2026-11-28
+Reviewer: mfahmy (Systems Administrator, Alexandria HQ)
+Approved by: mkamel (Managing Director)
+
+Host Inventory Reviewed:
+- alex-app01.corp.vessara.com (Operations Portal and ops SSH, Debian 12)
+- alex-db01.corp.vessara.com (ERP database, Debian 12)
+- alex-bak01.corp.vessara.com (Backup target, Debian 12)
+- cai-file01.corp.vessara.com (Cairo office file share, Debian 11)
+- psd-ops01.corp.vessara.com (Port Said desk workstation, Debian 11)
+
+Accounts on alex-app01:
+- Interactive service accounts: deploy (sudo), admin (sudo), backup (no sudo)
+- Operations and IT staff shells: mfahmy, yadel, hsherif, knabil, alotfy
+- Application runtime user: portal (no login shell, /opt/portal)
+- Root login disabled.
+
+Notes:
+- Portal database file /opt/portal/data/portal.db verified read-only (0440 root:portal).
+- Compliance sign-off filed with ihamdy (Cairo office).

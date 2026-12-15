@@ -1,0 +1,9 @@
+# Nightly backup archive manifest - alex-app01.corp.vessara.com
+# Generated: 2026-12-02T06:05:00Z
+# S3 Target: s3://vessara-backups-alex/nightly/alex-app01/2026-12-02/ (eu-central-1)
+# Secondary Target: backup@alex-bak01.corp.vessara.com:/srv/archive/alex-app01/
+# Account: backup
+
+8b4e2f19a7c3056d4e1f92a8c7b35d0e1a29f4c68e3b7d50a1c9e4f2836b0a17  /opt/portal/data/portal.db
+4f1c9a63d8e27b05c1a49e72f38b6d10e9a2c47f5b831d60e4a9c2f7b183d542  /opt/portal/data/sync_status.json
+c92a7e41b6d83f05e2a19c74d8b35f60a1e4c927d5b83f10a6c4e2f981b7d304  /opt/backups/nightly_sync.log

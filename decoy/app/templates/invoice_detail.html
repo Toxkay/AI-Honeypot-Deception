@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}{{ invoice["invoice_no"] }} — Invoice Detail — Vessara Operations Portal{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>Invoice <span class="mono">{{ invoice["invoice_no"] }}</span></h1>
+  <div class="kv-grid">
+    <div class="kv-item">
+      <div class="kv-label">Amount</div>
+      <div class="kv-value mono">{{ invoice["amount_minor"]|money(invoice["currency"]) }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Status</div>
+      <div class="kv-value"><span class="badge">{{ invoice["status"] }}</span></div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Issued (UTC)</div>
+      <div class="kv-value mono">{{ invoice["issued_at"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Due (UTC)</div>
+      <div class="kv-value mono">{{ invoice["due_at"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Paid (UTC)</div>
+      <div class="kv-value mono">{{ invoice["paid_at"] or "—" }}</div>
+    </div>
+  </div>
+</section>
+
+{% if order %}
+<section class="card">
+  <h2>Linked Order</h2>
+  <div class="kv-grid">
+    <div class="kv-item">
+      <div class="kv-label">Order Ref</div>
+      <div class="kv-value mono"><a href="/orders/{{ order['ref'] }}">{{ order["ref"] }}</a></div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Route</div>
+      <div class="kv-value">{{ order["origin_port"] }} → {{ order["destination_port"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Containers</div>
+      <div class="kv-value mono">{{ order["container_count"] }} × {{ order["container_type"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Order Status</div>
+      <div class="kv-value"><span class="badge">{{ order["status"] }}</span></div>
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{% if customer %}
+<section class="card">
+  <h2>Linked Customer</h2>
+  <div class="kv-grid">
+    <div class="kv-item">
+      <div class="kv-label">Customer</div>
+      <div class="kv-value"><a href="/customers/{{ customer['code'] }}">{{ customer["name"] }}</a> (<span class="mono">{{ customer["code"] }}</span>)</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Location</div>
+      <div class="kv-value">{{ customer["city"] }}, {{ customer["country"] }}</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Contact</div>
+      <div class="kv-value">{{ customer["contact_name"] }} (<span class="mono">{{ customer["contact_email"] }}</span>)</div>
+    </div>
+    <div class="kv-item">
+      <div class="kv-label">Tier</div>
+      <div class="kv-value"><span class="badge">{{ customer["tier"] }}</span></div>
+    </div>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

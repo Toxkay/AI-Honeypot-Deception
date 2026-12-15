@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Customers — Vessara Operations Portal{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>Customers</h1>
+  <form class="toolbar" method="get" action="/customers">
+    <input type="text" name="q" value="{{ q }}" placeholder="Search by name, code, or city">
+    <button type="submit">Search</button>
+    {% if q %}
+    <a href="/customers">Clear</a>
+    {% endif %}
+  </form>
+  <p class="muted">Showing {{ customers|length }} of {{ total }} matching accounts (page {{ page }} of {{ total_pages }}).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Code</th>
+        <th>Name</th>
+        <th>City</th>
+        <th>Country</th>
+        <th>Contact</th>
+        <th>Tier</th>
+        <th>Created (UTC)</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for customer in customers %}
+      <tr>
+        <td class="mono">
+          {% if customer["code"] %}
+          <a href="/customers/{{ customer['code'] }}">{{ customer["code"] }}</a>
+          {% else %}
+          —
+          {% endif %}
+        </td>
+        <td>{{ customer["name"] }}</td>
+        <td>{{ customer["city"] }}</td>
+        <td>{{ customer["country"] }}</td>
+        <td>{{ customer["contact_name"] }}</td>
+        <td><span class="badge">{{ customer["tier"] }}</span></td>
+        <td class="mono">{{ customer["created_at"] }}</td>
+      </tr>
+      {% else %}
+      <tr>
+        <td colspan="7" class="muted">No customer accounts found.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <div class="pagination">
+    <div>
+      {% if page > 1 %}
+      <a class="btn" href="{{ url_for('customers_list', q=q, page=page - 1) }}">Previous</a>
+      {% endif %}
+    </div>
+    <span class="muted">Page {{ page }} of {{ total_pages }}</span>
+    <div>
+      {% if page < total_pages %}
+      <a class="btn" href="{{ url_for('customers_list', q=q, page=page + 1) }}">Next</a>
+      {% endif %}
+    </div>
+  </div>
+</section>
+{% endblock %}
