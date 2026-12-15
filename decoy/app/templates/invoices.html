@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Invoices — Vessara Operations Portal{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>Invoices</h1>
+  <form class="toolbar" method="get" action="/invoices">
+    <select name="status">
+      <option value="">All statuses</option>
+      {% for opt in status_options %}
+      <option value="{{ opt }}" {% if status_filter == opt %}selected{% endif %}>{{ opt }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit">Filter</button>
+    {% if status_filter %}
+    <a href="/invoices">Clear</a>
+    {% endif %}
+  </form>
+  <p class="muted">
+    Showing {{ invoices|length }} of {{ total }} invoices (page {{ page }} of {{ total_pages }}).
+    {% if currency_sums %}
+    Scope totals: <span class="mono">{{ currency_sums|join(" | ") }}</span>
+    {% endif %}
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>Invoice No</th>
+        <th>Order ID</th>
+        <th>Amount</th>
+        <th>Status</th>
+        <th>Issued (UTC)</th>
+        <th>Due (UTC)</th>
+        <th>Paid (UTC)</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for inv in invoices %}
+      <tr>
+        <td class="mono"><a href="/invoices/{{ inv['invoice_no'] }}">{{ inv["invoice_no"] }}</a></td>
+        <td class="mono">{{ inv["order_id"] }}</td>
+        <td class="mono">{{ inv["amount_minor"]|money(inv["currency"]) }}</td>
+        <td><span class="badge">{{ inv["status"] }}</span></td>
+        <td class="mono">{{ inv["issued_at"] }}</td>
+        <td class="mono">{{ inv["due_at"] }}</td>
+        <td class="mono">{{ inv["paid_at"] or "—" }}</td>
+      </tr>
+      {% else %}
+      <tr>
+        <td colspan="7" class="muted">No invoices match the selected filter.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <div class="pagination">
+    <div>
+      {% if page > 1 %}
+      <a class="btn" href="{{ url_for('invoices_list', status=status_filter, page=page - 1) }}">Previous</a>
+      {% endif %}
+    </div>
+    <span class="muted">Page {{ page }} of {{ total_pages }}</span>
+    <div>
+      {% if page < total_pages %}
+      <a class="btn" href="{{ url_for('invoices_list', status=status_filter, page=page + 1) }}">Next</a>
+      {% endif %}
+    </div>
+  </div>
+</section>
+{% endblock %}

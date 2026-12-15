@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Orders — Vessara Operations Portal{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>Orders</h1>
+  <form class="toolbar" method="get" action="/orders">
+    <select name="status">
+      <option value="">All statuses</option>
+      {% for opt in status_options %}
+      <option value="{{ opt }}" {% if status_filter == opt %}selected{% endif %}>{{ opt }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit">Filter</button>
+    {% if status_filter %}
+    <a href="/orders">Clear</a>
+    {% endif %}
+  </form>
+  <p class="muted">Showing {{ orders|length }} of {{ total }} orders (page {{ page }} of {{ total_pages }}).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Ref</th>
+        <th>Route</th>
+        <th>Containers</th>
+        <th>Cargo</th>
+        <th>Status</th>
+        <th>Booked (UTC)</th>
+        <th>ETA (UTC)</th>
+        <th>Delivered (UTC)</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for order in orders %}
+      <tr>
+        <td class="mono"><a href="/orders/{{ order['ref'] }}">{{ order["ref"] }}</a></td>
+        <td>{{ order["origin_port"] }} → {{ order["destination_port"] }}</td>
+        <td class="mono">{{ order["container_count"] }} × {{ order["container_type"] }}</td>
+        <td>{{ order["cargo_description"] }}</td>
+        <td><span class="badge">{{ order["status"] }}</span></td>
+        <td class="mono">{{ order["booked_at"] }}</td>
+        <td class="mono">{{ order["eta_at"] }}</td>
+        <td class="mono">{{ order["delivered_at"] or "—" }}</td>
+      </tr>
+      {% else %}
+      <tr>
+        <td colspan="8" class="muted">No orders match the selected filter.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <div class="pagination">
+    <div>
+      {% if page > 1 %}
+      <a class="btn" href="{{ url_for('orders_list', status=status_filter, page=page - 1) }}">Previous</a>
+      {% endif %}
+    </div>
+    <span class="muted">Page {{ page }} of {{ total_pages }}</span>
+    <div>
+      {% if page < total_pages %}
+      <a class="btn" href="{{ url_for('orders_list', status=status_filter, page=page + 1) }}">Next</a>
+      {% endif %}
+    </div>
+  </div>
+</section>
+{% endblock %}
