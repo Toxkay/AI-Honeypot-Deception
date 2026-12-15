@@ -8,15 +8,15 @@ authoritative specification.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
-from urllib.parse import parse_qs, urlsplit
+from typing import Any, Literal
+from urllib.parse import parse_qs
 
 DEFAULT_PAGE_SIZE = 25
 ADMIN_AUDIT_PAGE_SIZE = 50
 
-FreezeKind = Literal["table", "slice", "row", "whole_datastore"]
+FreezeKind = Literal["table", "slice", "row", "absent_row", "whole_datastore"]
 
 _SQLI_CHAR_RE = re.compile(r"""['";\\=()%_<>\|\+]|\-\-|/\*|\*/""")
 _SQLI_KEYWORD_RE = re.compile(
@@ -48,6 +48,10 @@ class FreezeUnit:
     @classmethod
     def for_row(cls, table: str, column: str, value: str | int) -> FreezeUnit:
         return cls(kind="row", table=table, column=column, value=value)
+
+    @classmethod
+    def for_absent_row(cls, table: str, column: str, value: str | int) -> FreezeUnit:
+        return cls(kind="absent_row", table=table, column=column, value=value)
 
     @classmethod
     def whole_datastore(cls) -> FreezeUnit:
@@ -142,7 +146,7 @@ PAGE_ROUTES: tuple[RouteSpec, ...] = (
         auth_required=True,
         admin_required=False,
         tables=("customers", "orders", "invoices"),
-        scope=("customers:code", "orders:customer_id", "invoices:customer_id"),
+        scope=("customers:code", "orders:customer_id", "invoices:order_id"),
         projection="single_row",
         aggregates=True,
         paginated=False,
@@ -332,6 +336,12 @@ _ROUTE_PATTERNS: tuple[tuple[str, re.Pattern[str], RouteSpec], ...] = (
     ("GET", re.compile(r"^/admin$"), ROUTES_BY_NAME["admin_panel"]),
 )
 
+_DETAIL_ABSENT_KEYS: dict[str, tuple[str, str, str]] = {
+    "customer_detail": ("customers", "code", "code"),
+    "order_detail": ("orders", "ref", "ref"),
+    "invoice_detail": ("invoices", "invoice_no", "invoice_no"),
+}
+
 
 def is_plain_customer_query(q: str) -> bool:
     """Return True only when ``q`` looks like a plain text search, not SQLi."""
@@ -343,10 +353,19 @@ def is_plain_customer_query(q: str) -> bool:
     return not _SQLI_KEYWORD_RE.search(stripped)
 
 
-def match_route(method: str, path: str) -> tuple[RouteSpec | None, dict[str, str]]:
-    """Match an HTTP method and URL path to its ``RouteSpec`` and parameters."""
+def match_route(
+    method: str,
+    path: str,
+    *,
+    strip_query: bool = True,
+) -> tuple[RouteSpec | None, dict[str, str]]:
+    """Match an HTTP method and URL path to its ``RouteSpec`` and parameters.
+
+    Avoids ``urlsplit`` so already-decoded paths containing ``#`` are not
+    truncated. When ``strip_query`` is True, any ``?...`` suffix is removed.
+    """
     norm_method = "GET" if method.upper() == "HEAD" else method.upper()
-    clean_path = urlsplit(path).path
+    clean_path = path.split("?", 1)[0] if strip_query else path
     for route_method, pattern, spec in _ROUTE_PATTERNS:
         if norm_method != route_method:
             continue
@@ -360,19 +379,29 @@ def resolve_observation(
     method: str,
     path: str,
     *,
-    query: str = "",
+    query: str | None = None,
     status_code: int = 200,
     redirect_location: str | None = None,
-    entity_ids: Mapping[str, int | str] | None = None,
+    entity_ids: Mapping[str, Any] | None = None,
 ) -> ObservationFreeze:
     """Compute freeze units for an observed HTTP request/response pair.
 
     Unauthenticated redirects (such as 302 to ``/login``), 401/403 denials,
-    404 responses, and non-page endpoints never freeze any database table.
+    unmatched 404s, and non-page endpoints never freeze any database table.
+    Detail-page 404s freeze the absent lookup key so it cannot later flip to 200.
+    Detail-page 200s fail closed to related tables when ``entity_ids`` is absent.
     """
-    parsed_url = urlsplit(path)
-    effective_query = query if query else parsed_url.query
-    spec, params = match_route(method, parsed_url.path)
+    if query is not None:
+        clean_path = path
+        effective_query = query.lstrip("?")
+    elif "?" in path:
+        clean_path, raw_query = path.split("?", 1)
+        effective_query = raw_query.lstrip("?")
+    else:
+        clean_path = path
+        effective_query = ""
+
+    spec, params = match_route(method, clean_path, strip_query=False)
 
     if 300 <= status_code < 400 or redirect_location == "/login":
         return ObservationFreeze(
@@ -382,6 +411,15 @@ def resolve_observation(
         )
 
     if status_code == 404:
+        if spec is not None and spec.name in _DETAIL_ABSENT_KEYS:
+            table, col, param_key = _DETAIL_ABSENT_KEYS[spec.name]
+            return ObservationFreeze(
+                route_name=spec.name,
+                freeze_units=(
+                    FreezeUnit.for_absent_row(table, col, params[param_key]),
+                ),
+                is_not_found=True,
+            )
         return ObservationFreeze(
             route_name=spec.name if spec else None,
             freeze_units=(),
@@ -402,8 +440,7 @@ def resolve_observation(
 
     if spec.name == "customers_list":
         q_vals = parse_qs(effective_query, keep_blank_values=True).get("q", [""])
-        q_val = q_vals[0] if q_vals else ""
-        if not is_plain_customer_query(q_val):
+        if any(not is_plain_customer_query(val) for val in q_vals):
             return ObservationFreeze(
                 route_name=spec.name,
                 freeze_units=(FreezeUnit.whole_datastore(),),
@@ -449,24 +486,40 @@ def resolve_observation(
         units: list[FreezeUnit] = [
             FreezeUnit.for_row("customers", "code", params["code"])
         ]
-        if "customer_id" in ids:
+        if "customer_id" in ids and ids["customer_id"] is not None:
             cid = ids["customer_id"]
             units.append(FreezeUnit.for_slice("orders", "customer_id", cid))
-            units.append(FreezeUnit.for_slice("invoices", "customer_id", cid))
+            order_ids = ids.get("order_ids")
+            if isinstance(order_ids, Sequence) and not isinstance(
+                order_ids, (str, bytes)
+            ):
+                for oid in order_ids:
+                    units.append(FreezeUnit.for_slice("invoices", "order_id", oid))
+            else:
+                units.append(FreezeUnit.for_table("invoices"))
+        else:
+            units.append(FreezeUnit.for_table("orders"))
+            units.append(FreezeUnit.for_table("invoices"))
         return ObservationFreeze(route_name=spec.name, freeze_units=tuple(units))
 
     if spec.name == "order_detail":
         units = [FreezeUnit.for_row("orders", "ref", params["ref"])]
-        if "customer_id" in ids:
+        if "customer_id" in ids and ids["customer_id"] is not None:
             units.append(FreezeUnit.for_row("customers", "id", ids["customer_id"]))
+        else:
+            units.append(FreezeUnit.for_table("customers"))
         return ObservationFreeze(route_name=spec.name, freeze_units=tuple(units))
 
     if spec.name == "invoice_detail":
         units = [FreezeUnit.for_row("invoices", "invoice_no", params["invoice_no"])]
-        if "order_id" in ids:
+        if "order_id" in ids and ids["order_id"] is not None:
             units.append(FreezeUnit.for_row("orders", "id", ids["order_id"]))
-        if "customer_id" in ids:
+        else:
+            units.append(FreezeUnit.for_table("orders"))
+        if "customer_id" in ids and ids["customer_id"] is not None:
             units.append(FreezeUnit.for_row("customers", "id", ids["customer_id"]))
+        else:
+            units.append(FreezeUnit.for_table("customers"))
         return ObservationFreeze(route_name=spec.name, freeze_units=tuple(units))
 
     return ObservationFreeze(route_name=spec.name, freeze_units=())

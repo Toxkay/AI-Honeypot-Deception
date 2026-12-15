@@ -8,6 +8,7 @@ import random
 import re
 import shutil
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,11 @@ pytest.importorskip("flask")
 from decoy.app import app as portal_app_module
 from decoy.app import create_app
 from decoy.app.db import open_readonly_db
+from decoy.app.observables import (
+    ADMIN_AUDIT_PAGE_SIZE,
+    ALL_ROUTES,
+    DEFAULT_PAGE_SIZE,
+)
 from decoy.image.build_seed import build_seed, hash_password
 
 TEST_ADMIN_PASSWORD = "portal-test-admin-pw"
@@ -79,6 +85,21 @@ def _login_admin(test_client) -> None:
     assert resp.headers["Location"] == "/"
 
 
+def test_app_and_observables_constant_and_route_parity(app_instance) -> None:
+    assert portal_app_module.PAGE_SIZE == DEFAULT_PAGE_SIZE
+    assert portal_app_module.ADMIN_AUDIT_LIMIT == ADMIN_AUDIT_PAGE_SIZE
+
+    flask_routes: set[tuple[str, str]] = set()
+    for rule in app_instance.url_map.iter_rules():
+        canonical = rule.rule.replace("<path:filename>", "<path>")
+        for method in rule.methods or ():
+            if method in ("GET", "POST"):
+                flask_routes.add((method, canonical))
+
+    observable_routes = {(r.method, r.path) for r in ALL_ROUTES}
+    assert flask_routes == observable_routes
+
+
 def test_healthz_edge_byte_identity_and_unauthenticated_redirects(client) -> None:
     health = client.get("/healthz")
     assert health.status_code == 200
@@ -103,23 +124,51 @@ def test_healthz_edge_byte_identity_and_unauthenticated_redirects(client) -> Non
         assert not_found.status_code == 404
         assert not_found.data == expected_404_bytes
 
-    for protected_path in (
-        "/",
-        "/customers",
-        "/customers/CUS-0001",
-        "/orders",
-        "/orders/VSL2611-0001",
-        "/invoices",
-        "/invoices/INV-2026-0001",
-        "/admin",
+    for method, protected_path in (
+        ("GET", "/"),
+        ("POST", "/"),
+        ("GET", "/customers"),
+        ("GET", "/customers/"),
+        ("POST", "/customers"),
+        ("GET", "/customers/CUS-0001"),
+        ("GET", "/orders"),
+        ("GET", "/orders/"),
+        ("DELETE", "/orders/"),
+        ("GET", "/orders/VSL2611-0001"),
+        ("GET", "/invoices"),
+        ("GET", "/invoices/"),
+        ("GET", "/invoices/INV-2026-0001"),
+        ("GET", "/admin"),
+        ("GET", "/admin/"),
+        ("POST", "/admin/"),
+        ("GET", "/logout"),
+        ("POST", "/logout/"),
     ):
-        redir = client.get(protected_path, follow_redirects=False)
-        assert redir.status_code == 302
+        redir = client.open(protected_path, method=method, follow_redirects=False)
+        assert redir.status_code == 302, f"{method} {protected_path} did not redirect"
         assert redir.headers["Location"] == "/login"
 
 
-def test_login_form_json_cookie_no_lockout_and_logout(app_instance) -> None:
-    # Repeated failures never trigger a lockout (Flaw #3).
+def test_405_uses_static_404_page_not_werkzeug_default(client) -> None:
+    expected_404_bytes = (TEMPLATES_DIR / "404.html").read_bytes()
+
+    for method, path in (("DELETE", "/login"), ("PUT", "/healthz")):
+        resp = client.open(path, method=method)
+        assert resp.status_code == 405
+        assert resp.data == expected_404_bytes
+        assert b"Method Not Allowed" not in resp.data
+
+    _login_admin(client)
+    post_customers = client.post("/customers")
+    assert post_customers.status_code == 405
+    assert post_customers.data == expected_404_bytes
+    assert b"Method Not Allowed" not in post_customers.data
+
+
+def test_login_form_json_text_plain_no_content_type_no_lockout_and_logout(
+    app_instance,
+) -> None:
+    # Repeated failures never trigger a lockout.
     c1 = app_instance.test_client()
     for _ in range(25):
         fail = c1.post("/login", data={"username": "admin", "password": "bad"})
@@ -154,7 +203,7 @@ def test_login_form_json_cookie_no_lockout_and_logout(app_instance) -> None:
     assert after_logout.status_code == 302
     assert after_logout.headers["Location"] == "/login"
 
-    # JSON login also succeeds.
+    # JSON login succeeds.
     c2 = app_instance.test_client()
     json_ok = c2.post(
         "/login",
@@ -165,11 +214,32 @@ def test_login_form_json_cookie_no_lockout_and_logout(app_instance) -> None:
     assert json_ok.headers["Location"] == "/"
     assert c2.get("/").status_code == 200
 
+    # text/plain and missing Content-Type bodies also parse via parse_qs.
+    raw_body = f"username=admin&password={TEST_ADMIN_PASSWORD}".encode()
+    c3 = app_instance.test_client()
+    text_ok = c3.post(
+        "/login",
+        data=raw_body,
+        content_type="text/plain",
+        follow_redirects=False,
+    )
+    assert text_ok.status_code == 302
+    assert text_ok.headers["Location"] == "/"
+
+    c4 = app_instance.test_client()
+    no_ct_ok = c4.post(
+        "/login",
+        data=raw_body,
+        content_type="",
+        follow_redirects=False,
+    )
+    assert no_ct_ok.status_code == 302
+    assert no_ct_ok.headers["Location"] == "/"
+
 
 def test_rbac_non_admin_staff_and_admin_panel_masking(
     seeded_env: dict[str, Path], tmp_path: Path
 ) -> None:
-    # Create a writable copy to assign a known password to one non-admin staff user.
     staff_db = tmp_path / "staff_portal.db"
     shutil.copyfile(seeded_env["db_path"], staff_db)
     os.chmod(staff_db, 0o640)
@@ -245,7 +315,6 @@ def test_dashboard_zero_sql_and_per_request_sync_status_reload(tmp_path: Path) -
         ),
         encoding="utf-8",
     )
-    # Point DB_PATH at a nonexistent file to prove GET / never opens the DB.
     app = create_app(
         {
             "DB_PATH": str(tmp_path / "does_not_exist.db"),
@@ -264,7 +333,6 @@ def test_dashboard_zero_sql_and_per_request_sync_status_reload(tmp_path: Path) -
     assert first.status_code == 200
     assert "2026-12-03T06:00:00Z" in first.get_data(as_text=True)
 
-    # Modify sync_status.json on disk without recreating the Flask app.
     sync_path.write_text(
         json.dumps(
             {
@@ -279,14 +347,32 @@ def test_dashboard_zero_sql_and_per_request_sync_status_reload(tmp_path: Path) -
     assert second.status_code == 200
     assert "2026-12-15T18:30:00Z" in second.get_data(as_text=True)
 
-    # Degrades cleanly if sync_status.json is removed.
     sync_path.unlink()
     degraded = test_client.get("/")
     assert degraded.status_code == 200
     assert "unavailable" in degraded.get_data(as_text=True)
 
 
-def test_table_isolation_pagination_and_detail_views(
+def test_readonly_db_rejects_writes(seeded_env: dict[str, Path]) -> None:
+    conn = open_readonly_db(seeded_env["db_path"])
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute(
+                """
+                INSERT INTO customers (
+                    id, code, name, domain, city, country,
+                    contact_name, contact_email, contact_phone, tier, created_at
+                ) VALUES (
+                    999, 'CUS-0999', 'Blocked', 'blocked.com', 'Cairo', 'EG',
+                    'Test', 't@blocked.com', '+20 2 5550 999', 'bronze', '2026-12-01T00:00:00Z'
+                )
+                """
+            )
+    finally:
+        conn.close()
+
+
+def test_table_isolation_pagination_edge_cases_and_detail_views(
     seeded_env: dict[str, Path],
     app_instance,
     monkeypatch: pytest.MonkeyPatch,
@@ -315,43 +401,53 @@ def test_table_isolation_pagination_and_detail_views(
     c = app_instance.test_client()
     _login_admin(c)
 
-    # Dashboard touches zero tables.
     tables_read.clear()
     assert c.get("/").status_code == 200
     assert tables_read == set()
 
-    # GET /orders reads ONLY orders and paginates at 25.
     tables_read.clear()
     orders_resp = c.get("/orders?page=1")
     assert orders_resp.status_code == 200
     assert tables_read == {"orders"}
-    orders_html = orders_resp.get_data(as_text=True)
-    assert "Showing 25 of 600 orders (page 1 of 24)" in orders_html
+    assert "Showing 25 of 600 orders (page 1 of 24)" in orders_resp.get_data(
+        as_text=True
+    )
 
     tables_read.clear()
     assert c.get("/orders?status=delivered&page=1").status_code == 200
     assert tables_read == {"orders"}
 
-    # GET /invoices reads ONLY invoices and paginates at 25.
     tables_read.clear()
     inv_resp = c.get("/invoices?page=1")
     assert inv_resp.status_code == 200
     assert tables_read == {"invoices"}
-    inv_html = inv_resp.get_data(as_text=True)
-    assert "Showing 25 of 600 invoices (page 1 of 24)" in inv_html
+    assert "Showing 25 of 600 invoices (page 1 of 24)" in inv_resp.get_data(
+        as_text=True
+    )
 
     tables_read.clear()
     assert c.get("/invoices?status=paid&page=1").status_code == 200
     assert tables_read == {"invoices"}
 
-    # Customers paginates at 25.
     cust_resp = c.get("/customers?page=1")
     assert cust_resp.status_code == 200
     assert "Showing 25 of 150 matching accounts (page 1 of 6)" in cust_resp.get_data(
         as_text=True
     )
 
-    # Fetch real refs from DB for detail route checks.
+    # Edge-case page params and whitespace q clamp cleanly.
+    for bad_page in ("0", "-1", "abc"):
+        r = c.get(f"/customers?page={bad_page}")
+        assert r.status_code == 200
+        assert "page 1 of 6" in r.get_data(as_text=True)
+
+    overflow = c.get("/customers?page=999")
+    assert overflow.status_code == 200
+    assert "page 6 of 6" in overflow.get_data(as_text=True)
+
+    ws_q = c.get("/customers", query_string={"q": "   "})
+    assert ws_q.status_code == 200
+
     ro_conn = open_readonly_db(seeded_env["db_path"])
     try:
         sample_order_ref = ro_conn.execute(
@@ -371,7 +467,7 @@ def test_table_isolation_pagination_and_detail_views(
     assert c.get("/invoices/INV-9999-9999").status_code == 404
 
 
-def test_deliberate_sqli_union_extraction_and_generic_500(
+def test_deliberate_sqli_union_generic_500_and_cte_progress_abort(
     seeded_env: dict[str, Path], client
 ) -> None:
     _login_admin(client)
@@ -403,6 +499,21 @@ def test_deliberate_sqli_union_extraction_and_generic_500(
     assert "OperationalError" not in bad_html
     assert "SELECT" not in bad_html
     assert "sqlite" not in bad_html.lower()
+
+    # Heavy recursive CTE aborts quickly via progress handler and returns generic 500.
+    cte_payload = (
+        "zzz' AND 1=0 UNION SELECT 1, 'x', 'x', 'x', 'x', 'x', 'x', "
+        "(WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 10000000) "
+        "SELECT COUNT(*) FROM cnt)--"
+    )
+    t0 = time.monotonic()
+    cte_resp = client.get("/customers", query_string={"q": cte_payload})
+    elapsed = time.monotonic() - t0
+    assert cte_resp.status_code == 500
+    assert elapsed < 0.5
+    cte_html = cte_resp.get_data(as_text=True)
+    assert "500 — Service Error" in cte_html
+    assert "sqlite" not in cte_html.lower()
 
 
 def test_determinism_and_template_hygiene(seeded_env: dict[str, Path], client) -> None:

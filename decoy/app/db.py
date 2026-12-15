@@ -1,7 +1,7 @@
-"""Self-contained read-only datastore and auth helpers for the portal app.
+"""Self-contained read-only datastore and authentication helpers.
 
-This module intentionally has zero imports outside the Python 3.11+ standard
-library so ``decoy/app/`` can be deployed standalone under ``/opt/portal``.
+Uses only the Python 3.11+ standard library so the portal application can run
+standalone under ``/opt/portal``.
 """
 
 from __future__ import annotations
@@ -15,15 +15,31 @@ from typing import Any
 from urllib.parse import quote
 
 DEFAULT_SOURCE_HOST = "alex-db01.corp.vessara.com"
+PROGRESS_HANDLER_STEP = 10_000
+MAX_PROGRESS_TICKS = 100
 
 
-def open_readonly_db(db_path: str | Path) -> sqlite3.Connection:
-    """Open the portal database strictly read-only with ``query_only`` enabled."""
+def open_readonly_db(
+    db_path: str | Path,
+    *,
+    max_ticks: int = MAX_PROGRESS_TICKS,
+    step: int = PROGRESS_HANDLER_STEP,
+) -> sqlite3.Connection:
+    """Open the portal database strictly read-only with a bounded query budget."""
     resolved = Path(db_path).resolve()
     encoded_path = quote(resolved.as_posix(), safe="/")
     conn = sqlite3.connect(f"file:{encoded_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON;")
+
+    ticks = 0
+
+    def _progress_guard() -> int:
+        nonlocal ticks
+        ticks += 1
+        return 1 if ticks > max_ticks else 0
+
+    conn.set_progress_handler(_progress_guard, step)
     return conn
 
 

@@ -7,8 +7,10 @@ import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs
 
 from flask import Flask, Response, g, render_template, request, session
+from werkzeug.exceptions import HTTPException
 
 try:
     from .db import (
@@ -37,6 +39,13 @@ DEFAULT_SECRET_KEY = "vessara-ops-portal-alex-app01-static-signing-key-v1"
 
 PAGE_SIZE = 25
 ADMIN_AUDIT_LIMIT = 50
+PROTECTED_PREFIXES: tuple[str, ...] = (
+    "/customers",
+    "/orders",
+    "/invoices",
+    "/admin",
+    "/logout",
+)
 ORDER_STATUS_OPTIONS: tuple[str, ...] = (
     "booked",
     "in_transit",
@@ -54,7 +63,7 @@ INVOICE_STATUS_OPTIONS: tuple[str, ...] = (
 
 
 def _raw_html_response(filename: str, status: int) -> Response:
-    """Serve static HTML templates as exact UTF-8 bytes to match Edge verbatim."""
+    """Serve static HTML files directly as raw UTF-8 bytes."""
     raw_bytes = (TEMPLATES_DIR / filename).read_bytes()
     return Response(raw_bytes, status=status, content_type="text/html; charset=utf-8")
 
@@ -82,6 +91,14 @@ def _is_authenticated() -> bool:
     return isinstance(session.get("user_id"), int) and bool(session.get("username"))
 
 
+def _is_protected_path(path: str) -> bool:
+    if path == "/":
+        return True
+    return any(
+        path == prefix or path.startswith(f"{prefix}/") for prefix in PROTECTED_PREFIXES
+    )
+
+
 def _extract_login_credentials() -> tuple[str, str]:
     if request.is_json:
         payload = request.get_json(silent=True)
@@ -93,7 +110,10 @@ def _extract_login_credentials() -> tuple[str, str]:
                 password if isinstance(password, str) else str(password),
             )
         return "", ""
-    return request.form.get("username", ""), request.form.get("password", "")
+    if request.form:
+        return request.form.get("username", ""), request.form.get("password", "")
+    parsed = parse_qs(request.get_data(as_text=True), keep_blank_values=True)
+    return parsed.get("username", [""])[0], parsed.get("password", [""])[0]
 
 
 def _render_error(status_code: int, title: str, message: str) -> Response:
@@ -138,6 +158,12 @@ def create_app(config: Mapping[str, Any] | None = None) -> Flask:
             conn = open_readonly_db(app.config["DB_PATH"])
             g._portal_db = conn
         return conn
+
+    @app.before_request
+    def enforce_protected_redirects() -> Response | None:
+        if not _is_authenticated() and _is_protected_path(request.path):
+            return _redirect_location("/login")
+        return None
 
     @app.teardown_appcontext
     def close_db(_exc: BaseException | None) -> None:
@@ -223,7 +249,6 @@ def create_app(config: Mapping[str, Any] | None = None) -> Flask:
                     (PAGE_SIZE, offset),
                 ).fetchall()
             else:
-                # Deliberate Flaw #2: single-interpolation SQLi on read-only DB.
                 sql = (
                     "SELECT id, code, name, city, country, contact_name, tier, created_at "
                     "FROM customers "
@@ -655,6 +680,10 @@ def create_app(config: Mapping[str, Any] | None = None) -> Flask:
     def handle_not_found(_err: Any) -> Response:
         return _raw_html_response("404.html", 404)
 
+    @app.errorhandler(405)
+    def handle_method_not_allowed(_err: Any) -> Response:
+        return _raw_html_response("404.html", 405)
+
     @app.errorhandler(403)
     def handle_forbidden(_err: Any) -> Response:
         return _render_error(
@@ -662,6 +691,23 @@ def create_app(config: Mapping[str, Any] | None = None) -> Flask:
             "403 — Access Denied",
             "You do not have permission to access this page.",
         )
+
+    @app.errorhandler(HTTPException)
+    def handle_http_exception(err: HTTPException) -> Response:
+        code = err.code or 500
+        if code == 403:
+            return _render_error(
+                403,
+                "403 — Access Denied",
+                "You do not have permission to access this page.",
+            )
+        if code >= 500:
+            return _render_error(
+                code,
+                f"{code} — Service Error",
+                "Unable to process the request at this time.",
+            )
+        return _raw_html_response("404.html", code)
 
     @app.errorhandler(500)
     def handle_server_error(_err: Any) -> Response:

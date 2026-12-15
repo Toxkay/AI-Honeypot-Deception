@@ -1,6 +1,9 @@
-"""Tests for route observable metadata and freeze-unit resolution."""
+"""Tests for route observable metadata, freeze-unit resolution, and source hygiene."""
 
 from __future__ import annotations
+
+import re
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +18,21 @@ from decoy.app.observables import (
     match_route,
     resolve_observation,
 )
+
+APP_DIR = Path(__file__).resolve().parents[1] / "app"
+SHIPPED_PY_FILES = ("__init__.py", "app.py", "db.py", "wsgi.py")
+SHIPPED_FORBIDDEN_RE = re.compile(
+    r"decoy|honeypot|flaw|\bsqli\b|\bfake\b|canary|freeze",
+    re.IGNORECASE,
+)
+
+
+def test_shipped_runtime_python_source_hygiene() -> None:
+    """Ensure shipped /opt/portal Python sources contain no telltale terms."""
+    for filename in SHIPPED_PY_FILES:
+        source = (APP_DIR / filename).read_text(encoding="utf-8")
+        match = SHIPPED_FORBIDDEN_RE.search(source)
+        assert match is None, f"Forbidden term {match.group(0)!r} found in {filename}"
 
 
 def test_exact_nine_page_routes_match_routes_md() -> None:
@@ -83,7 +101,7 @@ def test_exact_nine_page_routes_match_routes_md() -> None:
             "auth_required": True,
             "admin_required": False,
             "tables": ("customers", "orders", "invoices"),
-            "scope": ("customers:code", "orders:customer_id", "invoices:customer_id"),
+            "scope": ("customers:code", "orders:customer_id", "invoices:order_id"),
             "projection": "single_row",
             "aggregates": True,
             "paginated": False,
@@ -211,10 +229,42 @@ def test_plain_customer_queries_freeze_only_customers_table(plain_q: str) -> Non
 )
 def test_sqli_customer_queries_escalate_to_whole_datastore_freeze(sqli_q: str) -> None:
     assert not is_plain_customer_query(sqli_q)
-    obs = resolve_observation("GET", "/customers", query=f"q={sqli_q}", status_code=200)
-    assert obs.route_name == "customers_list"
-    assert obs.freeze_whole_datastore is True
-    assert obs.freeze_units == (FreezeUnit.whole_datastore(),)
+    for status in (200, 500):
+        obs = resolve_observation(
+            "GET", "/customers", query=f"q={sqli_q}", status_code=status
+        )
+        assert obs.route_name == "customers_list"
+        assert obs.freeze_whole_datastore is True
+        assert obs.freeze_units == (FreezeUnit.whole_datastore(),)
+
+
+def test_question_prefixed_query_duplicate_q_and_decoded_hash_path() -> None:
+    plain_prefixed = resolve_observation(
+        "GET", "/customers", query="?q=Nileweave&page=2", status_code=200
+    )
+    assert not plain_prefixed.freeze_whole_datastore
+    assert plain_prefixed.freeze_units == (FreezeUnit.for_table("customers"),)
+
+    sqli_prefixed = resolve_observation(
+        "GET", "/customers", query="?q=' OR 1=1--", status_code=200
+    )
+    assert sqli_prefixed.freeze_whole_datastore is True
+    assert sqli_prefixed.freeze_units == (FreezeUnit.whole_datastore(),)
+
+    dup_q = resolve_observation(
+        "GET", "/customers", query="q=Nileweave&q=' OR 1=1--", status_code=200
+    )
+    assert dup_q.freeze_whole_datastore is True
+    assert dup_q.freeze_units == (FreezeUnit.whole_datastore(),)
+
+    # Decoded path containing '#' must not be truncated by urlsplit.
+    hash_path_404 = resolve_observation(
+        "GET", "/customers/CUS#01", query="", status_code=404
+    )
+    assert hash_path_404.route_name == "customer_detail"
+    assert hash_path_404.freeze_units == (
+        FreezeUnit.for_absent_row("customers", "code", "CUS#01"),
+    )
 
 
 def test_authenticated_detail_and_list_freeze_units() -> None:
@@ -222,12 +272,29 @@ def test_authenticated_detail_and_list_freeze_units() -> None:
     assert dash.freeze_units == ()
 
     cust = resolve_observation(
-        "GET", "/customers/CUS-0001", status_code=200, entity_ids={"customer_id": 1}
+        "GET",
+        "/customers/CUS-0001",
+        status_code=200,
+        entity_ids={"customer_id": 1, "order_ids": (10, 22)},
     )
     assert cust.freeze_units == (
         FreezeUnit.for_row("customers", "code", "CUS-0001"),
         FreezeUnit.for_slice("orders", "customer_id", 1),
-        FreezeUnit.for_slice("invoices", "customer_id", 1),
+        FreezeUnit.for_slice("invoices", "order_id", 10),
+        FreezeUnit.for_slice("invoices", "order_id", 22),
+    )
+
+    # When customer_id is known but order_ids is omitted, fail closed on invoices.
+    cust_no_orders_list = resolve_observation(
+        "GET",
+        "/customers/CUS-0001",
+        status_code=200,
+        entity_ids={"customer_id": 1},
+    )
+    assert cust_no_orders_list.freeze_units == (
+        FreezeUnit.for_row("customers", "code", "CUS-0001"),
+        FreezeUnit.for_slice("orders", "customer_id", 1),
+        FreezeUnit.for_table("invoices"),
     )
 
     orders = resolve_observation(
@@ -266,6 +333,58 @@ def test_authenticated_detail_and_list_freeze_units() -> None:
     )
 
 
+def test_detail_pages_fail_closed_when_entity_ids_missing() -> None:
+    cust = resolve_observation(
+        "GET", "/customers/CUS-0001", status_code=200, entity_ids=None
+    )
+    assert cust.freeze_units == (
+        FreezeUnit.for_row("customers", "code", "CUS-0001"),
+        FreezeUnit.for_table("orders"),
+        FreezeUnit.for_table("invoices"),
+    )
+
+    order = resolve_observation(
+        "GET", "/orders/VSL2611-0001", status_code=200, entity_ids=None
+    )
+    assert order.freeze_units == (
+        FreezeUnit.for_row("orders", "ref", "VSL2611-0001"),
+        FreezeUnit.for_table("customers"),
+    )
+
+    inv = resolve_observation(
+        "GET", "/invoices/INV-2026-0001", status_code=200, entity_ids=None
+    )
+    assert inv.freeze_units == (
+        FreezeUnit.for_row("invoices", "invoice_no", "INV-2026-0001"),
+        FreezeUnit.for_table("orders"),
+        FreezeUnit.for_table("customers"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_unit"),
+    [
+        (
+            "/customers/CUS-9999",
+            FreezeUnit.for_absent_row("customers", "code", "CUS-9999"),
+        ),
+        (
+            "/orders/VSL9999-9999",
+            FreezeUnit.for_absent_row("orders", "ref", "VSL9999-9999"),
+        ),
+        (
+            "/invoices/INV-9999-9999",
+            FreezeUnit.for_absent_row("invoices", "invoice_no", "INV-9999-9999"),
+        ),
+    ],
+)
+def test_detail_404_freezes_absent_key(path: str, expected_unit: FreezeUnit) -> None:
+    obs = resolve_observation("GET", path, status_code=404)
+    assert obs.is_not_found is True
+    assert not obs.freeze_whole_datastore
+    assert obs.freeze_units == (expected_unit,)
+
+
 @pytest.mark.parametrize(
     ("method", "path", "query", "status_code", "redirect_location"),
     [
@@ -276,7 +395,6 @@ def test_authenticated_detail_and_list_freeze_units() -> None:
         ("GET", "/admin", "", 302, "/login"),
         ("POST", "/login", "", 401, None),
         ("GET", "/admin", "", 403, None),
-        ("GET", "/customers/CUS-9999", "", 404, None),
         ("GET", "/does-not-exist", "", 404, None),
         ("GET", "/orders", "", 500, None),
         ("GET", "/customers", "q=Nileweave", 500, None),
