@@ -1,6 +1,6 @@
 # Brain contract (v0.2 draft, owner: Fares)
 
-Approval: D (streams, profile and action fields) - pending. C (artifact side) - pending.
+Approval: D (streams, profile, action fields, goal values, llm_call) - approved (2026-12-14). C (artifact side) - pending.
 
 ## Hardware
 The team runs `LLM_PROVIDER=stub` for now. E tests local LLMs first and picks a hardware profile (H0 to H3) from the results. Teammates download the chosen model only after that. Until then every timeout in the LLM layer is a placeholder.
@@ -56,14 +56,14 @@ The profile and the action are wrapped before they go on a stream, so readers kn
 | `ts` | datetime with timezone | no (auto-filled, UTC) | When the Brain produced it. A time without a timezone is rejected. |
 | `profile` (ProfileMessage) or `proposal` (ActionMessage) | object | **yes** | The profile or the action above. |
 
-## Proposals for D (waiting for confirmation)
+## Agreed with D (documented in `common/EVENTS.md`)
 
 ### Goal values
-D's rules must use these exact values for `goal_hint`, because the profile `goal` uses the same list:
+D's rules (`goal_hint`) and the Brain's profile `goal` both use these exact values:
 `credential_hunting`, `reconnaissance`, `data_theft`, `unknown`.
 
 ### `llm_call` event payload
-The Brain sends one `llm_call` event per call to the LLM layer. `door` is `internal`. `session_id` is set when the call belongs to a session. The payload never contains prompt text or attacker text.
+The Brain sends one `llm_call` event per call to the LLM layer on the `events` stream. `door` is `internal`. `session_id` and `identity_id` are set when the call belongs to a session. The payload never contains prompt text or attacker text.
 
 | Key | Required | Meaning |
 |---|---|---|
@@ -85,7 +85,8 @@ The Brain sends one `llm_call` event per call to the LLM layer. `door` is `inter
 ## Redis Streams
 | Stream | Written by | Read by |
 |---|---|---|
+| events | Brain (`llm_call`) | ingest, rules, dashboard |
 | profiles | Brain | dashboard, injector |
-| actions | Brain | injector |
+| actions | Brain | dashboard, injector |
 
-Each message holds one field named `data`, containing a ProfileMessage or ActionMessage as JSON.
+Each message holds one field named `data`. On `events` it contains an event matching `common/EVENTS.md`. On `profiles` and `actions` it contains a `ProfileMessage` or `ActionMessage` as JSON.
