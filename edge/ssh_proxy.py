@@ -22,6 +22,7 @@ import asyncssh
 import httpx
 
 from common.events import Door, Event, EventType
+from edge.brain_guard import BrainHealthConfig, BrainHealthMonitor, BrainProbeFn
 from edge.events import (
     AsyncEventPublisher,
     build_async_publisher_from_env,
@@ -74,6 +75,9 @@ class SSHProxyConfig:
     idle_timeout_override_s: float | None = None
     hard_cap_override_s: float | None = None
     upstream_connect_timeout_s: float = 10.0
+    brain_health_url: str | None = None
+    brain_check_interval_s: float = 5.0
+    brain_failure_threshold: int = 3
 
 
 @dataclass
@@ -202,15 +206,56 @@ class SSHProxyHandle:
         server: asyncssh.SSHAcceptor,
         host_key: asyncssh.SSHKey,
         teardown_tasks: set[asyncio.Task[None]],
-        active_conns: dict[str, asyncssh.SSHServerConnection],
+        active_states: dict[str, tuple[_SSHSessionState, asyncssh.SSHServerConnection]],
         all_torn_down: asyncio.Event,
+        schedule_teardown: Callable[[_SSHSessionState], None],
     ) -> None:
         self.server = server
         self.host_key = host_key
         self._teardown_tasks = teardown_tasks
-        self._active_conns = active_conns
+        self._active_states = active_states
         self._all_torn_down = all_torn_down
+        self._schedule_teardown = schedule_teardown
+        self._brain_monitor: BrainHealthMonitor | None = None
         self.port = int(server.sockets[0].getsockname()[1])
+
+    def attach_brain_monitor(self, monitor: BrainHealthMonitor) -> None:
+        """Attach an active BrainHealthMonitor so close() stops it cleanly."""
+        self._brain_monitor = monitor
+
+    async def terminate_session(
+        self, session_id: str, reason: str = "brain_error"
+    ) -> bool:
+        """Close and tear down a single active SSH session with the given reason."""
+        entry = self._active_states.get(session_id)
+        if entry is None:
+            return False
+        state, conn = entry
+        state.end_reason = reason
+        if state.upstream_conn is not None:
+            with contextlib.suppress(Exception):
+                state.upstream_conn.close()
+        with contextlib.suppress(Exception):
+            conn.close()
+        self._schedule_teardown(state)
+        await self.wait_teardowns()
+        return True
+
+    async def terminate_all_sessions(self, reason: str = "brain_error") -> int:
+        """Close and tear down all active SSH sessions with the given reason."""
+        entries = list(self._active_states.values())
+        if not entries:
+            return 0
+        for state, conn in entries:
+            state.end_reason = reason
+            if state.upstream_conn is not None:
+                with contextlib.suppress(Exception):
+                    state.upstream_conn.close()
+            with contextlib.suppress(Exception):
+                conn.close()
+            self._schedule_teardown(state)
+        await self.wait_teardowns()
+        return len(entries)
 
     async def wait_teardowns(self, timeout: float = 5.0) -> None:
         """Wait for all active sessions to finish disconnecting and tearing down."""
@@ -225,8 +270,10 @@ class SSHProxyHandle:
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def close(self) -> None:
-        """Stop accepting connections, close open sessions, and drain teardowns."""
-        for conn in list(self._active_conns.values()):
+        """Stop monitor, stop accepting connections, close open sessions, and drain."""
+        if self._brain_monitor is not None:
+            await self._brain_monitor.stop()
+        for _, conn in list(self._active_states.values()):
             with contextlib.suppress(Exception):
                 conn.close()
         self.server.close()
@@ -291,6 +338,7 @@ async def start_ssh_proxy(
     config: SSHProxyConfig,
     publisher: AsyncEventPublisher | None = None,
     behavior_tracker: Tier0BehaviorTracker | None = None,
+    brain_probe: BrainProbeFn | None = None,
 ) -> SSHProxyHandle:
     """Start the Edge AsyncSSH proxy server and return its handle."""
     host_key = (
@@ -301,13 +349,13 @@ async def start_ssh_proxy(
     client_key = load_client_key(config.proxy_client_key)
     tracker = behavior_tracker or Tier0BehaviorTracker()
     teardown_tasks: set[asyncio.Task[None]] = set()
-    active_conns: dict[str, asyncssh.SSHServerConnection] = {}
+    active_states: dict[str, tuple[_SSHSessionState, asyncssh.SSHServerConnection]] = {}
     all_torn_down = asyncio.Event()
     all_torn_down.set()
 
     def _on_teardown_done(session_id: str) -> None:
-        active_conns.pop(session_id, None)
-        if not active_conns:
+        active_states.pop(session_id, None)
+        if not active_states:
             all_torn_down.set()
 
     def _schedule_teardown(state: _SSHSessionState) -> None:
@@ -406,7 +454,7 @@ async def start_ssh_proxy(
                     started_at=now,
                     last_activity=now,
                 )
-                active_conns[session_id] = self._conn
+                active_states[session_id] = (state, self._conn)
                 all_torn_down.clear()
                 self._conn.set_extra_info(session_state=state)
 
@@ -696,13 +744,27 @@ async def start_ssh_proxy(
         agent_forwarding=False,
         allow_scp=False,
     )
-    return SSHProxyHandle(
+    handle = SSHProxyHandle(
         server=server,
         host_key=host_key,
         teardown_tasks=teardown_tasks,
-        active_conns=active_conns,
+        active_states=active_states,
         all_torn_down=all_torn_down,
+        schedule_teardown=_schedule_teardown,
     )
+    monitor = BrainHealthMonitor(
+        config=BrainHealthConfig(
+            health_url=config.brain_health_url,
+            check_interval_s=config.brain_check_interval_s,
+            failure_threshold=config.brain_failure_threshold,
+        ),
+        on_failure=lambda: handle.terminate_all_sessions(reason="brain_error"),
+        probe=brain_probe,
+    )
+    if monitor.enabled:
+        handle.attach_brain_monitor(monitor)
+        monitor.start()
+    return handle
 
 
 async def _serve_forever(
@@ -745,6 +807,7 @@ def main() -> None:
             os.getenv("PROXY_CLIENT_KEY_PATH", str(DEFAULT_CLIENT_KEY_PATH))
         ),
         server_version=os.getenv("SSH_SERVER_BANNER", DEFAULT_SERVER_BANNER),
+        brain_health_url=os.getenv("BRAIN_HEALTH_URL"),
     )
     publisher = build_async_publisher_from_env()
     asyncio.run(_serve_forever(gate=gate, config=config, publisher=publisher))
