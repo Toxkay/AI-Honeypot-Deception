@@ -236,3 +236,106 @@ def test_expire_on_destroy_and_24h_unused_ttl(tmp_path: Path) -> None:
         assert persisted.status_code == 200
         assert persisted.json()["credentials"][0]["status"] == "expired"
         assert client2.get("/identities/id-doesnotexist").status_code == 404
+
+
+def test_registry_signals_and_identity_matching_invariants(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "registry.db")
+    with TestClient(app) as client:
+        # 1. /.env records source_ip + web_cookie; POST /identities/{id}/signals records TLS/UA
+        issued = client.post(
+            "/credentials/issue",
+            json={"visitor_key": "vid-sig-1", "source_ip": "198.51.100.10"},
+        ).json()
+        sig_res = client.post(
+            f"/identities/{issued['identity_id']}/signals",
+            json={
+                "door": "web",
+                "source_ip": "198.51.100.10",
+                "visitor_key": "vid-sig-1",
+                "tls_fingerprint": "ja3-1",
+                "user_agent": "curl/8.5",
+            },
+        )
+        assert sig_res.status_code == 200
+        assert sig_res.json()["recorded_count"] == 4
+
+        ident = client.get(f"/identities/{issued['identity_id']}").json()
+        kinds = {s["signal_kind"]: s["signal_strength"] for s in ident["signals"]}
+        assert kinds == {
+            "web_cookie": "medium",
+            "tls_fingerprint": "medium",
+            "source_ip": "weak",
+            "user_agent": "weak",
+        }
+
+        # Unknown identity returns 404
+        assert (
+            client.post(
+                "/identities/id-missing/signals",
+                json={"door": "web", "source_ip": "1.2.3.4"},
+            ).status_code
+            == 404
+        )
+
+        # 2. SSH login with generated credential from same IP corroborates -> is_returner=True
+        ssh_auth = client.post(
+            "/auth/check",
+            json={
+                "username": issued["username"],
+                "password": issued["password"],
+                "door": "ssh",
+                "source_ip": "198.51.100.10",
+                "hassh": "c" * 32,
+            },
+        ).json()
+        assert ssh_auth["allowed"] is True
+        assert ssh_auth["identity_id"] == issued["identity_id"]
+        assert ssh_auth["is_returner"] is True
+        assert ssh_auth["matched_strong_signals"] == ["generated_credential"]
+        assert ssh_auth["corroborating_signals"] == ["source_ip"]
+
+        # 3. Two bait_fixed logins sharing IP + HASSH + UA stay unmerged (distinct identities)
+        bait1 = client.post(
+            "/auth/check",
+            json={
+                "username": "admin",
+                "password": "admin123",
+                "door": "ssh",
+                "source_ip": "203.0.113.99",
+                "hassh": "d" * 32,
+                "user_agent": "UA-1",
+                "ssh_pubkey_fingerprints": ["SHA256:attackerKeyA"],
+            },
+        ).json()
+        bait2 = client.post(
+            "/auth/check",
+            json={
+                "username": "admin",
+                "password": "admin123",
+                "door": "ssh",
+                "source_ip": "203.0.113.99",
+                "hassh": "d" * 32,
+                "user_agent": "UA-1",
+            },
+        ).json()
+        assert bait1["identity_id"] != bait2["identity_id"]
+        assert bait2["links_identity"] is False
+        assert bait2["is_returner"] is False
+
+        # 4. Offering the same SSH pubkey + HASSH merges into bait1 as a returner
+        bait3 = client.post(
+            "/auth/check",
+            json={
+                "username": "deploy",
+                "password": "deploy2024",
+                "door": "ssh",
+                "source_ip": "192.0.2.77",
+                "hassh": "d" * 32,
+                "ssh_pubkey_fingerprints": ["SHA256:attackerKeyA"],
+            },
+        ).json()
+        assert bait3["identity_id"] == bait1["identity_id"]
+        assert bait3["links_identity"] is True
+        assert bait3["is_returner"] is True
+        assert bait3["matched_strong_signals"] == ["ssh_pubkey"]
+        assert bait3["corroborating_signals"] == ["hassh"]

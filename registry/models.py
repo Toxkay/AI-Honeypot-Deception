@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 DoorName = Literal["ssh", "web"]
 CredentialKind = Literal["generated", "bait_fixed"]
 CredentialStatus = Literal["active", "expired"]
+SignalStrength = Literal["strong", "medium", "weak"]
 
 
 class IssueCredentialRequest(BaseModel):
@@ -41,6 +42,11 @@ class AuthCheckRequest(BaseModel):
     door: DoorName
     source_ip: str = Field(min_length=1, max_length=64)
     visitor_key: str | None = Field(default=None, min_length=1, max_length=200)
+    ssh_pubkey_fingerprints: list[str] = Field(default_factory=list)
+    hassh: str | None = Field(default=None, max_length=64)
+    tls_fingerprint: str | None = Field(default=None, max_length=256)
+    user_agent: str | None = Field(default=None, max_length=512)
+    timing_bucket: str | None = Field(default=None, max_length=64)
 
 
 class AuthCheckResponse(BaseModel):
@@ -51,6 +57,42 @@ class AuthCheckResponse(BaseModel):
     kind: CredentialKind | None = None
     links_identity: bool = False
     identity_id: str | None = None
+    is_returner: bool = False
+    matched_strong_signals: list[str] = Field(default_factory=list)
+    corroborating_signals: list[str] = Field(default_factory=list)
+
+
+class IdentitySignalSummary(BaseModel):
+    """Tier 0 signal stored for an attacker identity."""
+
+    signal_kind: str
+    signal_strength: SignalStrength
+    signal_value: str
+    door: DoorName
+    first_seen_at: str
+    last_seen_at: str
+
+
+class RecordSignalsRequest(BaseModel):
+    """Request payload for POST /identities/{identity_id}/signals."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    door: DoorName
+    source_ip: str | None = Field(default=None, max_length=64)
+    ssh_pubkey_fingerprints: list[str] = Field(default_factory=list)
+    visitor_key: str | None = Field(default=None, min_length=1, max_length=200)
+    hassh: str | None = Field(default=None, max_length=64)
+    tls_fingerprint: str | None = Field(default=None, max_length=256)
+    user_agent: str | None = Field(default=None, max_length=512)
+    timing_bucket: str | None = Field(default=None, max_length=64)
+
+
+class RecordSignalsResponse(BaseModel):
+    """Response payload for POST /identities/{identity_id}/signals."""
+
+    identity_id: str
+    recorded_count: int
 
 
 class ExpireIdentityResponse(BaseModel):
@@ -80,3 +122,4 @@ class IdentityResponse(BaseModel):
     source_ip: str
     created_at: str
     credentials: list[CredentialSummary]
+    signals: list[IdentitySignalSummary] = Field(default_factory=list)

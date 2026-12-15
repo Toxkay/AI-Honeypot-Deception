@@ -52,7 +52,7 @@ sudo iptables -I DOCKER-USER -o virbr0 -m conntrack --ctstate RELATED,ESTABLISHE
 | Network ACL | `decoy-acl` attached to `incusbr0` (allows `10.77.0.1` → TCP `22,80,443` ingress and UDP `67` DHCP egress; default drop + logged) |
 | Profile | `decoy` (`limits.cpu=2`, `limits.memory=1GiB`, `limits.processes=512`, `eth0` on `incusbr0` with IPv4/MAC/port isolation, `root` 5 GiB on `warm-pool`) |
 | Golden image | `golden-base` (Debian 12, `sshd`, `/healthz` placeholder `portal.service`, `deploy`/`admin`/`backup` + 5 locked staff accounts, UTC) |
-| Repo & venv | `/home/ubuntu/AI-Honeypot-Deception` with `.venv` (`controller/requirements.txt` installed) |
+| Repo & venv | `/home/ubuntu/AI-Honeypot-Deception` with `.venv` (`controller/`, `edge/`, `registry/` deps) and `redis-server` (see `edge/README.md` to run live Edge + Controller tests) |
 | Proxy test keypair | `/home/ubuntu/proxy_test_key` and `/home/ubuntu/proxy_test_key.pub` |
 
 ---

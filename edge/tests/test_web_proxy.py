@@ -94,6 +94,7 @@ async def _start_edge_web(
         issue_credential=store.issue_credential,
         config=config,
         publisher=publisher,
+        record_signals=store.record_signals,
     )
     runner = web.AppRunner(app)
     await runner.setup()
@@ -601,5 +602,77 @@ def test_web_post_body_truncated_to_4kib_and_capacity_and_ip_blocked_events(
             "failures_in_window": 21,
             "block_duration_s": policy.rate_limit.block_duration_s,
         }
+    finally:
+        store.close()
+
+
+def test_web_proxy_records_tls_signals_and_flags_returner_on_login(
+    tmp_path: Path,
+) -> None:
+    policy = load_gate_policy()
+    store = RegistryStore(tmp_path / "registry.db", policy)
+    publisher = AsyncInMemoryEventPublisher()
+
+    async def scenario() -> None:
+        upstream_runner, upstream_port, _ = await _start_mock_upstream_web()
+        controller = SpyController(http_port=upstream_port)
+        gate = Gate(
+            policy=policy,
+            auth_check=store.check_auth,
+            allocator=controller.allocate,
+            destroyer=controller.destroy,
+            expire_identity=store.expire_identity,
+        )
+        proxy_runner, proxy_port = await _start_edge_web(
+            gate,
+            store,
+            WebProxyConfig(container_http_port=upstream_port),
+            publisher,
+        )
+        base = f"http://127.0.0.1:{proxy_port}"
+        try:
+            async with ClientSession(cookie_jar=CookieJar(unsafe=True)) as client:
+                async with client.get(
+                    f"{base}/.env",
+                    headers={
+                        "X-TLS-JA3": "ja3-demo-fp",
+                        "User-Agent": "ReturnerTest/1.0",
+                    },
+                ) as env_resp:
+                    assert env_resp.status == 200
+                    env_body = await env_resp.text()
+
+                password = next(
+                    line.split("=", 1)[1]
+                    for line in env_body.splitlines()
+                    if line.startswith("DEPLOY_PASSWORD=")
+                )
+
+                async with client.post(
+                    f"{base}/login",
+                    data={"username": "deploy", "password": password},
+                    headers={
+                        "X-TLS-JA3": "ja3-demo-fp",
+                        "User-Agent": "ReturnerTest/1.0",
+                    },
+                    allow_redirects=False,
+                ) as login_resp:
+                    assert login_resp.status == 302
+        finally:
+            await proxy_runner.cleanup()
+            await upstream_runner.cleanup()
+
+    try:
+        asyncio.run(scenario())
+        started = [e for e in publisher.events if e.type == EventType.SESSION_STARTED]
+        assert len(started) == 1
+        assert started[0].payload["tls_fingerprint"] == "ja3-demo-fp"
+        assert started[0].payload["is_returner"] is True
+
+        ident = store.get_identity(started[0].identity_id)
+        assert ident is not None
+        signal_pairs = {(s.signal_kind, s.signal_value) for s in ident.signals}
+        assert ("tls_fingerprint", "ja3-demo-fp") in signal_pairs
+        assert ("user_agent", "ReturnerTest/1.0") in signal_pairs
     finally:
         store.close()

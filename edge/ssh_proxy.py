@@ -22,12 +22,14 @@ import asyncssh
 import httpx
 
 from common.events import Door, Event, EventType
+from edge.brain_guard import BrainHealthConfig, BrainHealthMonitor, BrainProbeFn
 from edge.events import (
     AsyncEventPublisher,
     build_async_publisher_from_env,
     safe_publish,
 )
 from edge.gate import Gate, GateDecision, build_default_gate, check_gate
+from edge.tier0 import Tier0BehaviorTracker, extract_ssh_tier0
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +75,9 @@ class SSHProxyConfig:
     idle_timeout_override_s: float | None = None
     hard_cap_override_s: float | None = None
     upstream_connect_timeout_s: float = 10.0
+    brain_health_url: str | None = None
+    brain_check_interval_s: float = 5.0
+    brain_failure_threshold: int = 3
 
 
 @dataclass
@@ -129,6 +134,7 @@ async def teardown_ssh_state(
     state: _SSHSessionState,
     gate: Gate,
     publisher: AsyncEventPublisher | None = None,
+    behavior_tracker: Tier0BehaviorTracker | None = None,
     on_done: Callable[[str], None] | None = None,
 ) -> None:
     """Idempotently close upstream SSH and tear down container/identity via Gate."""
@@ -162,6 +168,16 @@ async def teardown_ssh_state(
             else:
                 gate.release_session(state.session_id)
 
+            likely_bot = (
+                behavior_tracker.get_session_likely_bot(
+                    state.session_id, state.source_ip
+                )
+                if behavior_tracker is not None
+                else False
+            )
+            if behavior_tracker is not None:
+                behavior_tracker.clear_session(state.session_id)
+
             duration_s = round(max(0.0, time.monotonic() - state.started_at), 3)
             await safe_publish(
                 publisher,
@@ -170,7 +186,11 @@ async def teardown_ssh_state(
                     identity_id=identity_id,
                     door=Door.SSH,
                     type=EventType.SESSION_ENDED,
-                    payload={"reason": state.end_reason, "duration_s": duration_s},
+                    payload={
+                        "reason": state.end_reason,
+                        "duration_s": duration_s,
+                        "likely_bot": likely_bot,
+                    },
                 ),
             )
         finally:
@@ -186,15 +206,56 @@ class SSHProxyHandle:
         server: asyncssh.SSHAcceptor,
         host_key: asyncssh.SSHKey,
         teardown_tasks: set[asyncio.Task[None]],
-        active_conns: dict[str, asyncssh.SSHServerConnection],
+        active_states: dict[str, tuple[_SSHSessionState, asyncssh.SSHServerConnection]],
         all_torn_down: asyncio.Event,
+        schedule_teardown: Callable[[_SSHSessionState], None],
     ) -> None:
         self.server = server
         self.host_key = host_key
         self._teardown_tasks = teardown_tasks
-        self._active_conns = active_conns
+        self._active_states = active_states
         self._all_torn_down = all_torn_down
+        self._schedule_teardown = schedule_teardown
+        self._brain_monitor: BrainHealthMonitor | None = None
         self.port = int(server.sockets[0].getsockname()[1])
+
+    def attach_brain_monitor(self, monitor: BrainHealthMonitor) -> None:
+        """Attach an active BrainHealthMonitor so close() stops it cleanly."""
+        self._brain_monitor = monitor
+
+    async def terminate_session(
+        self, session_id: str, reason: str = "brain_error"
+    ) -> bool:
+        """Close and tear down a single active SSH session with the given reason."""
+        entry = self._active_states.get(session_id)
+        if entry is None:
+            return False
+        state, conn = entry
+        state.end_reason = reason
+        if state.upstream_conn is not None:
+            with contextlib.suppress(Exception):
+                state.upstream_conn.close()
+        with contextlib.suppress(Exception):
+            conn.close()
+        self._schedule_teardown(state)
+        await self.wait_teardowns()
+        return True
+
+    async def terminate_all_sessions(self, reason: str = "brain_error") -> int:
+        """Close and tear down all active SSH sessions with the given reason."""
+        entries = list(self._active_states.values())
+        if not entries:
+            return 0
+        for state, conn in entries:
+            state.end_reason = reason
+            if state.upstream_conn is not None:
+                with contextlib.suppress(Exception):
+                    state.upstream_conn.close()
+            with contextlib.suppress(Exception):
+                conn.close()
+            self._schedule_teardown(state)
+        await self.wait_teardowns()
+        return len(entries)
 
     async def wait_teardowns(self, timeout: float = 5.0) -> None:
         """Wait for all active sessions to finish disconnecting and tearing down."""
@@ -209,8 +270,10 @@ class SSHProxyHandle:
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def close(self) -> None:
-        """Stop accepting connections, close open sessions, and drain teardowns."""
-        for conn in list(self._active_conns.values()):
+        """Stop monitor, stop accepting connections, close open sessions, and drain."""
+        if self._brain_monitor is not None:
+            await self._brain_monitor.stop()
+        for _, conn in list(self._active_states.values()):
             with contextlib.suppress(Exception):
                 conn.close()
         self.server.close()
@@ -274,6 +337,8 @@ async def start_ssh_proxy(
     gate: Gate,
     config: SSHProxyConfig,
     publisher: AsyncEventPublisher | None = None,
+    behavior_tracker: Tier0BehaviorTracker | None = None,
+    brain_probe: BrainProbeFn | None = None,
 ) -> SSHProxyHandle:
     """Start the Edge AsyncSSH proxy server and return its handle."""
     host_key = (
@@ -282,14 +347,15 @@ async def start_ssh_proxy(
         else load_or_create_host_key(config.server_host_key)
     )
     client_key = load_client_key(config.proxy_client_key)
+    tracker = behavior_tracker or Tier0BehaviorTracker()
     teardown_tasks: set[asyncio.Task[None]] = set()
-    active_conns: dict[str, asyncssh.SSHServerConnection] = {}
+    active_states: dict[str, tuple[_SSHSessionState, asyncssh.SSHServerConnection]] = {}
     all_torn_down = asyncio.Event()
     all_torn_down.set()
 
     def _on_teardown_done(session_id: str) -> None:
-        active_conns.pop(session_id, None)
-        if not active_conns:
+        active_states.pop(session_id, None)
+        if not active_states:
             all_torn_down.set()
 
     def _schedule_teardown(state: _SSHSessionState) -> None:
@@ -297,7 +363,11 @@ async def start_ssh_proxy(
             return
         task = asyncio.create_task(
             teardown_ssh_state(
-                state, gate, publisher=publisher, on_done=_on_teardown_done
+                state,
+                gate,
+                publisher=publisher,
+                behavior_tracker=tracker,
+                on_done=_on_teardown_done,
             )
         )
         teardown_tasks.add(task)
@@ -306,6 +376,7 @@ async def start_ssh_proxy(
     class EdgeSSHServer(asyncssh.SSHServer):
         def __init__(self) -> None:
             self._conn: asyncssh.SSHServerConnection | None = None
+            self._offered_pubkeys: list[str] = []
 
         def connection_made(self, conn: asyncssh.SSHServerConnection) -> None:
             self._conn = conn
@@ -321,6 +392,13 @@ async def start_ssh_proxy(
             return True
 
         def public_key_auth_supported(self) -> bool:
+            return True
+
+        def validate_public_key(self, username: str, key: asyncssh.SSHKey) -> bool:
+            fp = key.get_fingerprint("sha256")
+            if fp and fp not in self._offered_pubkeys:
+                self._offered_pubkeys.append(fp)
+            # Capture offered key fingerprints for Tier 0 while Gate still governs auth.
             return False
 
         def kbdint_auth_supported(self) -> bool:
@@ -332,8 +410,25 @@ async def start_ssh_proxy(
             peername = self._conn.get_extra_info("peername")
             source_ip = str(peername[0]) if peername else "unknown"
 
+            tier0 = extract_ssh_tier0(self._conn, self._offered_pubkeys)
+            timing = tracker.record_credential_attempt(
+                source_ip, "ssh", username, password
+            )
+            timing_bucket = "rapid_spray" if timing.likely_bot else "interactive"
+
             decision = await asyncio.to_thread(
-                check_gate, gate, username, password, "ssh", source_ip
+                check_gate,
+                gate,
+                username,
+                password,
+                "ssh",
+                source_ip,
+                None,
+                tier0.offered_pubkey_fingerprints,
+                tier0.hassh,
+                None,
+                None,
+                timing_bucket,
             )
             allowed = bool(
                 decision.allowed
@@ -359,7 +454,7 @@ async def start_ssh_proxy(
                     started_at=now,
                     last_activity=now,
                 )
-                active_conns[session_id] = self._conn
+                active_states[session_id] = (state, self._conn)
                 all_torn_down.clear()
                 self._conn.set_extra_info(session_state=state)
 
@@ -388,6 +483,11 @@ async def start_ssh_proxy(
                         "reason": reason,
                         "credential_kind": decision.kind,
                         "container_id": container_id,
+                        "hassh": tier0.hassh,
+                        "client_version": tier0.client_version,
+                        "offered_pubkey_fingerprints": tier0.offered_pubkey_fingerprints,
+                        "likely_bot": timing.likely_bot,
+                        "is_returner": decision.is_returner,
                     },
                 ),
             )
@@ -453,6 +553,9 @@ async def start_ssh_proxy(
                             "username": username,
                             "credential_kind": decision.kind,
                             "container_id": container_id,
+                            "hassh": tier0.hassh,
+                            "is_returner": decision.is_returner,
+                            "likely_bot": timing.likely_bot,
                         },
                     ),
                 )
@@ -497,6 +600,7 @@ async def start_ssh_proxy(
         is_exec = process.command is not None
 
         if is_exec:
+            cmd_timing = tracker.record_command_timing(state.session_id)
             await safe_publish(
                 publisher,
                 Event(
@@ -509,6 +613,7 @@ async def start_ssh_proxy(
                         "mode": "exec",
                         "username": state.username,
                         "src_ip": state.source_ip,
+                        "interval_ms": cmd_timing.last_interval_ms,
                     },
                 ),
             )
@@ -542,6 +647,7 @@ async def start_ssh_proxy(
                 state.last_activity = time.monotonic()
                 if not is_exec:
                     for cmd in cmd_buffer.feed(chunk):
+                        cmd_timing = tracker.record_command_timing(state.session_id)
                         await safe_publish(
                             publisher,
                             Event(
@@ -554,6 +660,7 @@ async def start_ssh_proxy(
                                     "mode": "shell",
                                     "username": state.username,
                                     "src_ip": state.source_ip,
+                                    "interval_ms": cmd_timing.last_interval_ms,
                                 },
                             ),
                         )
@@ -637,13 +744,27 @@ async def start_ssh_proxy(
         agent_forwarding=False,
         allow_scp=False,
     )
-    return SSHProxyHandle(
+    handle = SSHProxyHandle(
         server=server,
         host_key=host_key,
         teardown_tasks=teardown_tasks,
-        active_conns=active_conns,
+        active_states=active_states,
         all_torn_down=all_torn_down,
+        schedule_teardown=_schedule_teardown,
     )
+    monitor = BrainHealthMonitor(
+        config=BrainHealthConfig(
+            health_url=config.brain_health_url,
+            check_interval_s=config.brain_check_interval_s,
+            failure_threshold=config.brain_failure_threshold,
+        ),
+        on_failure=lambda: handle.terminate_all_sessions(reason="brain_error"),
+        probe=brain_probe,
+    )
+    if monitor.enabled:
+        handle.attach_brain_monitor(monitor)
+        monitor.start()
+    return handle
 
 
 async def _serve_forever(
@@ -686,6 +807,7 @@ def main() -> None:
             os.getenv("PROXY_CLIENT_KEY_PATH", str(DEFAULT_CLIENT_KEY_PATH))
         ),
         server_version=os.getenv("SSH_SERVER_BANNER", DEFAULT_SERVER_BANNER),
+        brain_health_url=os.getenv("BRAIN_HEALTH_URL"),
     )
     publisher = build_async_publisher_from_env()
     asyncio.run(_serve_forever(gate=gate, config=config, publisher=publisher))

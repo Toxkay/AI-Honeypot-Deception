@@ -323,12 +323,14 @@ def test_bait_pair_exec_reoriginates_and_tears_down_on_disconnect(
             "credential_kind": "bait_fixed",
             "src_ip": "127.0.0.1",
         }
-        assert publisher.events[2].payload == {
-            "src_ip": "127.0.0.1",
-            "username": "admin",
-            "credential_kind": "bait_fixed",
-            "container_id": "decoy-ssh-0001",
-        }
+        session_started_payload = publisher.events[2].payload
+        assert session_started_payload["src_ip"] == "127.0.0.1"
+        assert session_started_payload["username"] == "admin"
+        assert session_started_payload["credential_kind"] == "bait_fixed"
+        assert session_started_payload["container_id"] == "decoy-ssh-0001"
+        assert len(session_started_payload["hassh"]) == 32
+        assert session_started_payload["is_returner"] is False
+        assert session_started_payload["likely_bot"] is False
         assert publisher.events[3].session_id == auth_evt.session_id
         assert publisher.events[3].identity_id == auth_evt.identity_id
         assert publisher.events[3].payload["command"] == "whoami"
@@ -607,5 +609,84 @@ def test_capacity_denied_and_ip_blocked_events(tmp_path: Path) -> None:
             "failures_in_window": 21,
             "block_duration_s": policy.rate_limit.block_duration_s,
         }
+    finally:
+        store.close()
+
+
+def test_ssh_proxy_captures_hassh_and_offered_pubkey_merges_returner(
+    tmp_path: Path,
+) -> None:
+    policy = load_gate_policy()
+    store = RegistryStore(tmp_path / "registry.db", policy)
+    publisher = AsyncInMemoryEventPublisher()
+    proxy_client_key = asyncssh.generate_private_key("ssh-ed25519")
+    proxy_pub_key = asyncssh.import_public_key(proxy_client_key.export_public_key())
+    attacker_key = asyncssh.generate_private_key("ssh-ed25519")
+    expected_fp = attacker_key.get_fingerprint("sha256")
+
+    async def scenario() -> None:
+        backend, backend_port = await _start_mock_backend(proxy_pub_key)
+        controller = SpyController(backend_port)
+        gate = Gate(
+            policy=policy,
+            auth_check=store.check_auth,
+            allocator=controller.allocate,
+            destroyer=controller.destroy,
+            expire_identity=store.expire_identity,
+        )
+        handle = await start_ssh_proxy(
+            gate=gate,
+            config=SSHProxyConfig(
+                host="127.0.0.1",
+                port=0,
+                server_host_key=tmp_path / "host_key",
+                proxy_client_key=proxy_client_key,
+            ),
+            publisher=publisher,
+        )
+        try:
+            # 1st login offers attacker_key (rejected for pubkey auth, allowed via password)
+            async with asyncssh.connect(
+                "127.0.0.1",
+                port=handle.port,
+                username="admin",
+                password="admin123",
+                client_keys=[attacker_key],
+                known_hosts=None,
+            ) as conn1:
+                res = await conn1.run("whoami", check=True)
+                assert res.stdout.strip() == "admin"
+            await handle.wait_teardowns()
+
+            # 2nd login offers same attacker_key -> merges into same identity & flags returner
+            async with asyncssh.connect(
+                "127.0.0.1",
+                port=handle.port,
+                username="deploy",
+                password="deploy2024",
+                client_keys=[attacker_key],
+                known_hosts=None,
+            ) as conn2:
+                res2 = await conn2.run("whoami", check=True)
+                assert res2.stdout.strip() == "deploy"
+            await handle.wait_teardowns()
+        finally:
+            await handle.close()
+            backend.close()
+            await backend.wait_closed()
+
+    try:
+        asyncio.run(scenario())
+        auth_events = [
+            e for e in publisher.events if e.type == EventType.SSH_AUTH_ATTEMPT
+        ]
+        assert len(auth_events) == 2
+        assert auth_events[0].identity_id is not None
+        assert auth_events[1].identity_id == auth_events[0].identity_id
+        assert len(auth_events[0].payload["hassh"]) == 32
+        assert "AsyncSSH" in (auth_events[0].payload["client_version"] or "")
+        assert expected_fp in auth_events[0].payload["offered_pubkey_fingerprints"]
+        assert auth_events[0].payload["is_returner"] is False
+        assert auth_events[1].payload["is_returner"] is True
     finally:
         store.close()
