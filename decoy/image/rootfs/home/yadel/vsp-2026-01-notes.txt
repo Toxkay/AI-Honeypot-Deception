@@ -1,0 +1,19 @@
+Project: VSP-2026-01 - Carrier API consolidation
+Lead: yadel (youssef.adel@vessara.com)
+Started: 2026-01-19 | Last reviewed: 2026-11-30
+
+Summary:
+- Consolidating outbound partner polling under one worker schedule on alex-db01
+  before mirroring snapshots to alex-app01.
+- Active outbound services tracked in portal administration:
+  * portal_admin_api (owner: yadel)
+  * carrier_tracking - Sealink Tracking partner API (owner: knabil)
+  * customs_efile - EG-Trade customs gateway (owner: hsherif)
+  * s3_backups - nightly backup upload to vessara-backups-alex (owner: yadel)
+  * sms_notify - Telnotify delivery alerts (owner: nsabry)
+
+Open checklist before cutover:
+- Verify Alexandria, Port Said, Damietta, and Sokhna status mapping with knabil.
+- Re-test delivery notifications for Mediterranean accounts CUS-0001 (Nileweave Textiles),
+  CUS-0007 (Adriaport Marine), and CUS-0011 (Verdemar Agro).
+- Confirm nightly archive checksums with backup user on alex-bak01.corp.vessara.com.

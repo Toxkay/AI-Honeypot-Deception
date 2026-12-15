@@ -1,0 +1,16 @@
+2026-11-30T05:58:12Z [nightly_sync] Starting mirror pull from alex-db01.corp.vessara.com
+2026-11-30T05:59:04Z [nightly_sync] Checksum verified for portal.db snapshot
+2026-11-30T05:59:41Z [nightly_sync] Uploading nightly archive to s3://vessara-backups-alex/nightly/alex-app01/ (eu-central-1) and alex-bak01.corp.vessara.com
+2026-11-30T06:00:00Z [nightly_sync] Mirror sync completed cleanly at 2026-11-30T06:00:00Z
+2026-12-01T05:58:09Z [nightly_sync] Starting mirror pull from alex-db01.corp.vessara.com
+2026-12-01T05:59:01Z [nightly_sync] Checksum verified for portal.db snapshot
+2026-12-01T05:59:38Z [nightly_sync] Uploading nightly archive to s3://vessara-backups-alex/nightly/alex-app01/ (eu-central-1) and alex-bak01.corp.vessara.com
+2026-12-01T06:00:00Z [nightly_sync] Mirror sync completed cleanly at 2026-12-01T06:00:00Z
+2026-12-02T05:58:14Z [nightly_sync] Starting mirror pull from alex-db01.corp.vessara.com
+2026-12-02T05:59:08Z [nightly_sync] Checksum verified for portal.db snapshot
+2026-12-02T05:59:44Z [nightly_sync] Uploading nightly archive to s3://vessara-backups-alex/nightly/alex-app01/ (eu-central-1) and alex-bak01.corp.vessara.com
+2026-12-02T06:00:00Z [nightly_sync] Mirror sync completed cleanly at 2026-12-02T06:00:00Z
+2026-12-03T05:58:11Z [nightly_sync] Starting mirror pull from alex-db01.corp.vessara.com
+2026-12-03T05:59:02Z [nightly_sync] Checksum verified for portal.db snapshot
+2026-12-03T05:59:39Z [nightly_sync] Uploading nightly archive to s3://vessara-backups-alex/nightly/alex-app01/ (eu-central-1) and alex-bak01.corp.vessara.com
+2026-12-03T06:00:00Z [nightly_sync] Mirror sync completed cleanly at 2026-12-03T06:00:00Z
