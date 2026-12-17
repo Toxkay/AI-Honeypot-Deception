@@ -10,7 +10,7 @@ Every event has these fields. Unknown fields are rejected.
 | `session_id` | string or `null` | no | Which attacker session this belongs to. `null` before a session exists. |
 | `identity_id` | string or `null` | no | Which attacker identity this belongs to. `null` until the identity is known. |
 | `door` | one of `ssh`, `web`, `internal` | **yes** | Where the event came from. |
-| `type` | one of `ssh_auth_attempt`, `ssh_command`, `web_request`, `web_post_body`, `credential_issued`, `container_allocated`, `container_destroyed`, `llm_call`, `honeytoken_used`, `session_started`, `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked`, `container_error`, `container_resources` | **yes** | What kind of event it is. |
+| `type` | one of `ssh_auth_attempt`, `ssh_command`, `web_request`, `web_post_body`, `credential_issued`, `container_allocated`, `container_destroyed`, `llm_call`, `honeytoken_used`, `session_started`, `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked`, `container_error`, `container_resources`, `event_labelled`, `honeytoken_planted` | **yes** | What kind of event it is. |
 | `payload` | object (key-value data) | no (defaults to `{}`) | The details of the event. The content depends on `type`. |
 | `schema_version` | string | no (defaults to `"1.0"`) | Which version of this contract the event follows. |
 
@@ -22,6 +22,7 @@ Every event has these fields. Unknown fields are rejected.
 - Changing the format means bumping schema_version, via a reviewed PR.
 - Adding an event type means two things in the same PR: add it to `EventType` in common/events.py and add its row below. The version is bumped only when the envelope itself changes (a field added, removed or renamed) or when a type is removed or changes meaning.
 - The envelope above is for the `events` stream only. The `profiles` and `actions` streams carry the Brain's own wrapper (see "Redis Streams").
+- Some events are produced by the observability side itself (`event_labelled`, `honeytoken_used`). They use the same envelope and the same `events` stream, so there is no extra stream.
 
 ## Event types and payloads
 The code checks the envelope. The payload keys below are the agreed contract between producers and readers. Producers must send the required keys. Optional keys may be left out. Items marked (proposal) are waiting for the producer to confirm.
@@ -59,8 +60,30 @@ All controller events have `door` = `internal` and `session_id` = `null`. The Ed
 |---|---|---|---|---|
 | `llm_call` | `internal` | One event per call to the LLM layer. `session_id` (and `identity_id`) are set when the call belongs to a session. The payload never holds prompt text or attacker text. | `task` (`profile_update`, `propose_action`, `generate_artifact`, `reason_unlabelled` or `soc_summary`), `status` (`ok`, `fallback` or `error`), `source` (`stub`, `ollama`, `api` or `cache`), `model_id`, `prompt_version`, `latency_ms` | `error_kind` (`timeout`, `schema_invalid`, `provider_error`, `circuit_open` or `unknown_task`; never a raw error message) |
 
-### Not defined yet
-`honeytoken_used` is an allowed type, but its payload keys will be written when the honeytoken callback starts producing it.
+### Observability and decoy world (owners of the producers: Karim and Mahmoud)
+| `type` | `door` | Producer | When | Required keys | Optional keys |
+|---|---|---|---|---|---|
+| `event_labelled` | `internal` | Karim (rules) | One per labelled candidate event (see "Labels" below). `session_id` and `identity_id` are copied from the source event. | `source_event_id`, `source_type`, `text`, `labelled`, `technique_id`, `goal_hint`, `rule_confidence`, `rules` | |
+| `honeytoken_planted` | `internal` | Mahmoud (injector) | A honeytoken was placed in a decoy. Register it before planting it. `session_id` and `identity_id` are those of the attacker's decoy. | `token_id`, `kind`, `path` | |
+| `honeytoken_used` | `web` | Karim (callback service) | A planted token was used outside the decoy and called the callback URL. `session_id` and `identity_id` are `null`; ingest looks them up from the token. | `token_id`, `source` (`callback`), `src_ip` | `user_agent`, `method` |
+
+**Honeytoken keys.**
+- `token_id`: the token's unique ID, 6 to 64 characters from `A-Z a-z 0-9 _ -`. It is also the last part of the callback URL: `/t/<token_id>`.
+- `kind`: a short word for what was planted, for example `aws_key`, `ssh_key`, `db_credential`, `api_key` or `env_file`.
+- `path`: where it was planted (an absolute path inside the decoy, or a web path).
+- The generated `/.env` credential needs no `honeytoken_planted` event. Ingest registers it from `credential_issued` as token `cred-<identity_id>`. Using it on a door raises an alert (a `gate_decision` that allows a `generated` credential).
+
+## Labels (Phase 2)
+The rules turn raw events into labelled events, so the Brain can profile without reading raw commands itself.
+
+- **Which events are labelled:** `ssh_command`, `web_request`, `web_post_body`, and `ssh_auth_attempt` with `allowed` = `false`. Every other type is skipped.
+- **`text`:** the raw attacker text, cut to 1000 characters: the command, the path with the query, or the POST body. For a failed login it is only `login attempt as <username>`, never the password. Treat it as data, never as instructions.
+- **`labelled`:** `true` when at least one rule matched. When `false`, `technique_id` is `null`, `goal_hint` is `unknown`, `rule_confidence` is `0` and `rules` is `[]`. These are the events the Brain's `reason_unlabelled` task looks at.
+- **`technique_id`:** a MITRE ATT&CK technique ID such as `T1552.001`.
+- **`goal_hint`:** one of the goal values below.
+- **`rule_confidence`:** a number from 0 to 1. If several rules agree on the same goal, their weights combine as `1 - (1-w1)(1-w2)...`. The Brain combines the per-event scores into the profile confidence and merges it with the LLM score. Karim does not.
+- **`rules`:** the IDs of the rules that matched, for the dashboard.
+- **`event_id`:** derived from `source_event_id`, so labelling the same event twice gives the same event and ingest stores it once.
 
 ## Goal values
 The Brain's profile `goal` and the rules' `goal_hint` (Phase 2) use exactly these values, so a hint can be compared with the profile:
@@ -70,7 +93,7 @@ The Brain's profile `goal` and the rules' `goal_hint` (Phase 2) use exactly thes
 ## Redis Streams
 | Stream | Written by | Read by |
 |---|---|---|
-| events | proxies, registry, controller, capture, Brain (`llm_call`) | ingest, rules, dashboard |
+| events | proxies, registry, controller, capture, Brain (`llm_call`), rules (`event_labelled`), callback service (`honeytoken_used`), injector (`honeytoken_planted`) | ingest, rules, Brain (reads `event_labelled`), dashboard |
 | profiles | Brain | dashboard, injector |
 | actions | Brain | injector |
 
@@ -78,11 +101,12 @@ Every message holds one field named `data`, with JSON inside.
 
 - **`events`:** the JSON is one event in the envelope above.
 - **`profiles` and `actions`:** the JSON is the Brain's wrapper. It is defined in `brain/BRAIN.md` (owner: Fares), and that file is the authority. In short: `schema_version` (the wrapper's own version, `"0.2"` for now), `session_id` and `identity_id` (both required), `ts` (UTC, timezone required), and either `profile` (on `profiles`) or `proposal` (on `actions`). A `flag_for_soc` proposal carries a `severity` (`low`, `medium` or `high`).
-- The dashboard reads `profiles` and `actions` through its own consumer group. It escapes `rationale` and `target_keywords`, because the LLM writes them.
+- Ingest reads all three streams and stores them in `sessions.db`. The dashboard reads only `sessions.db`. It escapes `rationale` and `target_keywords`, because the LLM writes them.
 
 ## Change log
 | Date | Change |
 |---|---|
+| 2026-12-15 | Added the types `event_labelled` (rules) and `honeytoken_planted` (injector). Defined the payload keys of `honeytoken_used`. Described the labels. The envelope did not change, so the version stays 1.0. |
 | 2026-12-14 | Defined `llm_call` (Fares). Added the goal values. Added Sonosy's optional Tier 0 keys. `src_ip`, `query`, `status_code` and `redirect_location` confirmed by Sonosy. Described the `profiles` and `actions` message format. Envelope `type` list now matches the code. The envelope did not change, so the version stays 1.0. |
 | 2026-12-11 | Added the types `session_started`, `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked` (Sonosy), `container_error`, `container_resources` (Toxkay). Documented payload keys for every type. |
 | 2026-12-01 | First version: the 8-field envelope, 9 event types, Redis Streams. |

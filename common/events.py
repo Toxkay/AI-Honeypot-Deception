@@ -31,6 +31,8 @@ class EventType(str, Enum):
     IP_BLOCKED = "ip_blocked"
     CONTAINER_ERROR = "container_error"
     CONTAINER_RESOURCES = "container_resources"
+    EVENT_LABELLED = "event_labelled"
+    HONEYTOKEN_PLANTED = "honeytoken_planted"
 
 
 class Event(BaseModel):
