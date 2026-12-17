@@ -41,6 +41,32 @@ services:
       REDIS_URL: redis://redis:6379/0
     depends_on:
       - redis
-      
+     
+  callback:
+    build:
+      context: .
+      dockerfile: observability/Dockerfile
+    command: ["uvicorn", "observability.callback:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - redis
+    ports:
+      - "127.0.0.1:8201:8000"
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: observability/Dockerfile
+    command: ["uvicorn", "observability.dashboard:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      SESSIONS_DB: /data/sessions.db
+    depends_on:
+      - ingest
+    ports:
+      - "127.0.0.1:8200:8000"
+    volumes:
+      - sessions-data:/data
+       
 volumes:
   sessions-data:

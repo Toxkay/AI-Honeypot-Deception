@@ -1,0 +1,62 @@
+{% from "_macros.html" import alert_table %}
+<h1>Session {{ session.session_id }}</h1>
+<dl class="facts">
+  <dt>Attacker identity</dt><dd>{{ session.identity_id or "-" }}</dd>
+  <dt>From</dt><dd>{{ session.src_ip or "-" }} as {{ session.username or "-" }} via {{ session.door or "-" }} ({{ session.credential_kind or "-" }} credential)</dd>
+  <dt>Container</dt><dd>{{ session.container_id or "-" }}</dd>
+  <dt>Started</dt><dd>{{ session.started_at|short_ts or "-" }}</dd>
+  <dt>State</dt><dd>{% if session.ended_at %}ended {{ session.ended_at|short_ts }} ({{ session.end_reason }}, {{ session.duration_s }} s){% else %}live{% endif %}</dd>
+</dl>
+
+<h2>Profile</h2>
+{% if profile %}
+<dl class="facts">
+  <dt>Goal</dt><dd>{{ profile.goal }} (confidence {{ "%.2f"|format(profile.confidence) }}, from {{ profile.events_seen }} events)</dd>
+  <dt>Actor</dt><dd>{{ profile.actor_type }}, skill {{ profile.skill_level }}, domain {{ profile.domain }}</dd>
+  <dt>Looking for</dt><dd>{% for k in profile.target_keywords %}<span class="tag">{{ k }}</span>{% else %}-{% endfor %}</dd>
+  <dt>Updated</dt><dd>{{ profile.ts|short_ts }}</dd>
+</dl>
+{% else %}
+<p class="empty">No profile yet. The Brain builds one after a few labelled events.</p>
+{% endif %}
+
+{% if actions %}
+<h2>Brain actions</h2>
+<table>
+  <thead><tr><th>Time</th><th>Action</th><th>Severity</th><th>Rationale</th></tr></thead>
+  <tbody>
+  {% for a in actions %}
+    <tr><td>{{ a.ts|short_ts }}</td><td>{{ a.action }}</td><td>{{ a.severity or "-" }}</td><td class="detail">{{ a.rationale }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+<h2>Alerts</h2>
+{{ alert_table(alerts) }}
+
+<h2>Timeline</h2>
+<table>
+  <thead><tr><th>Time</th><th>Event</th><th>Door</th><th>What happened</th><th>Label</th></tr></thead>
+  <tbody>
+  {% for e in timeline %}
+    <tr>
+      <td>{{ e.ts|short_ts }}</td>
+      <td>{{ e.type }}</td>
+      <td>{{ e.door }}</td>
+      <td class="detail">{{ e.summary }}</td>
+      <td>
+        {% if e.label %}
+          {% if e.label.labelled %}
+            <span class="label goal-{{ e.label.goal_hint }}">{{ e.label.technique_id }} &middot; {{ e.label.goal_hint }} &middot; {{ "%.2f"|format(e.label.rule_confidence) }}</span>
+          {% else %}
+            <span class="label unlabelled">unlabelled</span>
+          {% endif %}
+        {% endif %}
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5" class="empty">No events.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>

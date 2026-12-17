@@ -1,0 +1,28 @@
+:root { --bg:#12151a; --panel:#1b2028; --line:#2a313c; --text:#e3e8ef; --muted:#8b96a5;
+        --low:#3b82f6; --medium:#f59e0b; --high:#ef4444; --ok:#22c55e; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui, sans-serif; }
+header { display:flex; gap:2rem; align-items:center; padding:.8rem 1.5rem; background:var(--panel); border-bottom:1px solid var(--line); }
+header .brand { font-weight:700; color:var(--text); text-decoration:none; }
+nav a { margin-right:1rem; }
+a { color:#7cb7ff; }
+main { padding:1.5rem; max-width:1300px; margin:0 auto; }
+h1 { font-size:1.4rem; margin:.2rem 0 1rem; } h2 { font-size:1.05rem; margin:1.8rem 0 .6rem; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+table { width:100%; border-collapse:collapse; background:var(--panel); border:1px solid var(--line); }
+th, td { text-align:left; padding:.45rem .7rem; border-bottom:1px solid var(--line); vertical-align:top; }
+th { color:var(--muted); font-weight:600; font-size:.8rem; text-transform:uppercase; }
+td.detail { word-break:break-word; font-family:ui-monospace, monospace; font-size:.85rem; }
+.empty { color:var(--muted); text-align:center; }
+.cards { display:flex; flex-wrap:wrap; gap:.8rem; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:.7rem 1.1rem; min-width:130px; color:var(--muted); }
+.card .n { display:block; font-size:1.7rem; font-weight:700; color:var(--text); }
+.card.sev-high { border-color:var(--high); } .card.sev-medium { border-color:var(--medium); } .card.sev-low { border-color:var(--low); } .card.warn { border-color:var(--medium); }
+.sev { display:inline-block; padding:0 .5rem; border-radius:3px; font-size:.78rem; font-weight:700; text-transform:uppercase; color:#fff; }
+.sev-low { background:var(--low); } .sev-medium { background:var(--medium); color:#1b1300; } .sev-high { background:var(--high); }
+.facts { display:grid; grid-template-columns:max-content 1fr; gap:.2rem 1.2rem; margin:0; }
+.facts dt { color:var(--muted); } .facts dd { margin:0; }
+.tag { display:inline-block; background:var(--line); border-radius:3px; padding:0 .5rem; margin-right:.3rem; }
+.label { display:inline-block; padding:0 .5rem; border-radius:3px; font-size:.78rem; background:var(--line); white-space:nowrap; }
+.label.goal-credential_hunting { background:#7c2d12; } .label.goal-data_theft { background:#7f1d1d; }
+.label.goal-reconnaissance { background:#1e3a5f; } .label.unlabelled { color:var(--muted); }
+.filters a { margin-right:1rem; }
