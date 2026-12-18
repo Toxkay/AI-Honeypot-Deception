@@ -1,6 +1,6 @@
 # Rebuilding the decoy host and golden image
 
-Host settings come from the working VM (Incus 6.0.0, Ubuntu 24.04, 10 Dec 2026).
+Host settings come from the working VM (Incus 6.0.0, Ubuntu 24.04, 18 Dec 2026).
 The commands recreate those settings but have not been run on a fresh machine.
 
 ## 1. Packages
@@ -9,6 +9,11 @@ The commands recreate those settings but have not been run on a fresh machine.
     sudo apt install -y incus zfsutils-linux git python3-venv
     sudo incus admin init --minimal
     sudo adduser "$USER" incus-admin   # then log out and back in
+
+On Ubuntu 26.04 / kernel 7.0+, disable unprivileged AppArmor profile stacking so `systemd-networkd` inside containers can acquire DHCP leases while keeping full AppArmor confinement:
+
+    sudo sh -c 'echo kernel.apparmor_restrict_unprivileged_unconfined=0 > /etc/sysctl.d/99-incus.conf'
+    sudo sysctl -w kernel.apparmor_restrict_unprivileged_unconfined=0
 
 ## 2. Storage
 
@@ -52,13 +57,16 @@ Start the build container:
 Provision it (`incus exec golden-build -- bash`, then run inside). These commands are reconstructed from the working image.
 
     apt update
-    apt install -y openssh-server sudo python3 systemd-resolved curl vim net-tools iputils-ping procps
+    apt install -y openssh-server sudo python3 python3-venv systemd-resolved curl vim net-tools iputils-ping procps
     hostnamectl set-hostname alex-app01
     echo '127.0.1.1 alex-app01.corp.vessara.com alex-app01' >> /etc/hosts
     timedatectl set-timezone Etc/UTC
 
     # keep this order so the UIDs stay 1000-1007
     for u in deploy admin backup mfahmy yadel hsherif knabil alotfy; do useradd -m -s /bin/bash "$u"; done
+    # Debian 12 ships a built-in backup user (/var/backups, /usr/sbin/nologin)
+    usermod -d /home/backup -m -s /bin/bash backup
+    getent passwd backup   # must show /home/backup and /bin/bash
     usermod -aG sudo deploy
     usermod -aG sudo admin
     passwd deploy; passwd admin; passwd backup    # values from A's gate.yaml
@@ -66,53 +74,57 @@ Provision it (`incus exec golden-build -- bash`, then run inside). These command
     for u in mfahmy yadel hsherif knabil alotfy; do passwd -l "$u"; done
 
     useradd -r -d /opt/portal -s /usr/sbin/nologin portal
-    mkdir -p /opt/portal /opt/backups
+    mkdir -p /opt/portal/data /opt/backups
     chown portal:portal /opt/portal
+    chown root:portal /opt/portal/data
+    chmod 0750 /opt/portal/data
 
-Add a small `.bash_history` to each staff home.
+Deploy the real Flask portal (per `decoy/image/README.md` and `decoy/image/rootfs_manifest.json`):
 
-Placeholder portal, until C's app replaces it. Save this as `/usr/local/lib/portal-placeholder.py`:
+1. From the repo on the build host, copy only the 19 allowlisted files listed under `portal_deploy_allowlist.include` in `decoy/image/rootfs_manifest.json` (`decoy/app/...` -> `/opt/portal/...`), owned by `portal:portal`. Exclude `observables.py`, `routes.md`, `__pycache__/`, and any `.env` file.
+2. Create the portal virtualenv inside `golden-build` and install dependencies:
 
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+       incus exec golden-build -- python3 -m venv /opt/portal/.venv
+       incus exec golden-build -- /opt/portal/.venv/bin/pip install --no-cache-dir -r /opt/portal/requirements.txt
 
-    class H(BaseHTTPRequestHandler):
-        def do_GET(self):
-            if self.path == "/healthz":
-                body, code = b"ok", 200
-            else:
-                body, code = b"not found", 404
-            self.send_response(code)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        def log_message(self, *a):
-            pass
+3. Seed the portal database on the build host (keep `manifest.json` outside the container for World State), then push `portal.db` (`0440 root:portal`) and `sync_status.json` (`0644 root:portal`) into `/opt/portal/data/`:
 
-    HTTPServer(("0.0.0.0", 80), H).serve_forever()
+       uv run python -m decoy.image.build_seed \
+         --db-path /tmp/golden-out/portal.db \
+         --sync-status-path /tmp/golden-out/sync_status.json \
+         --manifest-path /var/lib/vessara-world-state/manifest.json
+       incus file push /tmp/golden-out/portal.db golden-build/opt/portal/data/portal.db --uid 0 --gid $(incus exec golden-build -- id -g portal) --mode 0440
+       incus file push /tmp/golden-out/sync_status.json golden-build/opt/portal/data/sync_status.json --uid 0 --gid $(incus exec golden-build -- id -g portal) --mode 0644
 
-Save this as `/etc/systemd/system/portal.service`:
+4. Install the 16 baseline files listed under `files` in `decoy/image/rootfs_manifest.json` with their exact `owner:group`, `mode`, and UTC `mtime`, and set `0700` on created `.ssh` folders (`/home/deploy/.ssh`, `/home/yadel/.ssh`). Do not touch `authorized_keys`.
+   - **Important (`incus exec` stdin bug):** when looping with `while IFS=... read ...`, always pass `</dev/null` to every `incus exec` call inside the loop (e.g. `incus exec golden-build -- chown ... </dev/null`), otherwise `incus exec` consumes the rest of the loop's stdin and exits after the first item.
 
-    [Unit]
-    Description=Operations Portal
-    After=network.target
+5. Save the final `/etc/systemd/system/portal.service` inside `golden-build`:
 
-    [Service]
-    User=portal
-    Group=portal
-    WorkingDirectory=/opt/portal
-    ExecStart=/usr/bin/python3 /usr/local/lib/portal-placeholder.py
-    AmbientCapabilities=CAP_NET_BIND_SERVICE
-    Restart=on-failure
+       [Unit]
+       Description=Vessara Operations Portal
+       After=network.target
 
-    [Install]
-    WantedBy=multi-user.target
+       [Service]
+       User=portal
+       Group=portal
+       WorkingDirectory=/opt/portal
+       ExecStart=/opt/portal/.venv/bin/gunicorn --bind 0.0.0.0:80 --workers 2 wsgi:app
+       AmbientCapabilities=CAP_NET_BIND_SERVICE
+       Restart=on-failure
 
-Then run `systemctl daemon-reload && systemctl enable --now portal`.
+       [Install]
+       WantedBy=multi-user.target
 
-Clean logs, then publish:
+6. Enable, start, and verify the portal inside `golden-build`:
 
-    incus exec golden-build -- sh -c 'truncate -s 0 /var/log/wtmp /var/log/btmp /var/log/lastlog; rm -f /var/lib/wtmpdb/wtmp.db; journalctl --rotate; journalctl --vacuum-time=1s'
+       incus exec golden-build -- systemctl daemon-reload
+       incus exec golden-build -- systemctl enable --now portal
+       incus exec golden-build -- curl -sf http://127.0.0.1/healthz   # must print ok
+
+Clean logs and caches, then publish:
+
+    incus exec golden-build -- sh -c 'rm -f /usr/local/lib/portal-placeholder.py; rm -rf /opt/portal/__pycache__ /root/.cache; truncate -s 0 /var/log/wtmp /var/log/btmp /var/log/lastlog; rm -f /var/lib/wtmpdb/wtmp.db; journalctl --rotate; journalctl --vacuum-time=1s'
     incus stop golden-build
     incus publish golden-build --alias golden-base --reuse
 
