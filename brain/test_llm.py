@@ -20,6 +20,13 @@ EXPECTED_KEYS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _clean_llm_state():
+    llm.reset_runtime_state()
+    yield
+    llm.reset_runtime_state()
+
+
 @pytest.mark.parametrize("task", TASKS)
 def test_default_provider_is_stub_with_exact_keys(monkeypatch, task):
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
@@ -83,8 +90,8 @@ def test_ollama_and_api_providers_return_exact_keys_without_raising(
     result = generate("profile_update", "test prompt", AttackerProfile)
     assert set(result.keys()) == EXPECTED_KEYS
     assert result["source"] == provider
-    assert result["status"] == "error"
-    assert result["data"] is None
+    assert result["status"] == "fallback"
+    assert AttackerProfile.model_validate(result["data"])
     assert result["error"] is not None
 
 
@@ -124,34 +131,147 @@ def test_ollama_provider_success_with_mock_transport(monkeypatch):
     assert AttackerProfile.model_validate(result["data"])
     assert seen_request["url"] == "http://ollama.local:11434/api/chat"
     assert seen_request["body"]["think"] is False
+    assert seen_request["body"]["keep_alive"] == llm.DEFAULT_OLLAMA_KEEP_ALIVE
     assert "format" in seen_request["body"]
 
 
-def test_ollama_provider_invalid_schema_returns_error(monkeypatch):
-    _mock_transport(
-        monkeypatch,
-        lambda req: httpx.Response(
+def test_ollama_provider_retries_once_on_invalid_schema_then_succeeds(monkeypatch):
+    valid_profile = {
+        "schema_version": "0.2",
+        "actor_type": "human",
+        "goal": "credential_hunting",
+        "target_keywords": ["aws", ".ssh"],
+        "skill_level": "medium",
+        "domain": "both",
+        "environment": "linux_server",
+        "confidence": 0.72,
+        "events_seen": 4,
+    }
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content)
+        if calls == 1:
+            return httpx.Response(
+                200,
+                json={"message": {"content": json.dumps({"actor_type": "human"})}},
+            )
+        # Second call should include validation error feedback.
+        assert len(body["messages"]) == 3
+        assert "Validation error:" in body["messages"][2]["content"]
+        return httpx.Response(
             200,
-            json={"message": {"content": json.dumps({"actor_type": "human"})}},
-        ),
-    )
+            json={"message": {"content": json.dumps(valid_profile)}},
+        )
+
+    _mock_transport(monkeypatch, handler)
     monkeypatch.setenv("LLM_PROVIDER", "ollama")
     result = generate("profile_update", "events here", AttackerProfile)
-    assert result["status"] == "error"
-    assert result["data"] is None
-    assert result["error"] is not None
+    assert calls == 2
+    assert result["status"] == "ok"
+    assert result["error"] is None
+    assert AttackerProfile.model_validate(result["data"])
 
 
-def test_ollama_provider_null_message_returns_invalid_json_error(monkeypatch):
+def test_ollama_provider_invalid_schema_falls_back_after_retry(monkeypatch):
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"message": {"content": json.dumps({"actor_type": "human"})}},
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    result = generate("profile_update", "events here", AttackerProfile)
+    assert calls == 2
+    assert result["status"] == "fallback"
+    assert AttackerProfile.model_validate(result["data"])
+    assert "schema_invalid" in result["error"]
+
+
+def test_ollama_provider_null_message_falls_back_with_invalid_json_error(monkeypatch):
     _mock_transport(
         monkeypatch,
         lambda req: httpx.Response(200, json={"message": None}),
     )
     monkeypatch.setenv("LLM_PROVIDER", "ollama")
     result = generate("profile_update", "events here", AttackerProfile)
-    assert result["status"] == "error"
-    assert result["data"] is None
+    assert result["status"] == "fallback"
+    assert AttackerProfile.model_validate(result["data"])
     assert "invalid json" in result["error"]
+
+
+def test_ollama_provider_timeout_returns_fallback(monkeypatch):
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    _mock_transport(monkeypatch, timeout_handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    result = generate("profile_update", "events here", AttackerProfile)
+    assert result["status"] == "fallback"
+    assert AttackerProfile.model_validate(result["data"])
+    assert result["error"].startswith("timeout:")
+
+
+def test_cache_returns_cached_result_without_second_call(monkeypatch):
+    valid_profile = {
+        "schema_version": "0.2",
+        "actor_type": "human",
+        "goal": "credential_hunting",
+        "target_keywords": ["aws"],
+        "skill_level": "medium",
+        "domain": "both",
+        "environment": "linux_server",
+        "confidence": 0.72,
+        "events_seen": 4,
+    }
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"message": {"content": json.dumps(valid_profile)}},
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    first = generate("profile_update", "same prompt", AttackerProfile)
+    second = generate("profile_update", "same prompt", AttackerProfile)
+    assert calls == 1
+    assert first["status"] == "ok"
+    assert first["source"] == "ollama"
+    assert second["status"] == "ok"
+    assert second["source"] == "cache"
+    assert second["data"] == first["data"]
+
+
+def test_circuit_breaker_opens_after_three_failures(monkeypatch):
+    calls = 0
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ConnectError("down", request=request)
+
+    _mock_transport(monkeypatch, fail_handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD):
+        res = generate("profile_update", "prompt", AttackerProfile)
+        assert res["status"] == "fallback"
+    assert calls == llm.CIRCUIT_FAILURE_THRESHOLD
+
+    opened = generate("profile_update", "prompt", AttackerProfile)
+    assert calls == llm.CIRCUIT_FAILURE_THRESHOLD
+    assert opened["status"] == "fallback"
+    assert opened["error"] == "circuit_open"
 
 
 def test_api_provider_success_strips_code_fences(monkeypatch):
@@ -197,8 +317,8 @@ def test_api_provider_http_error_returns_error(monkeypatch):
     monkeypatch.setenv("API_MODEL", "qwen-plus")
 
     result = generate("propose_action", "profile here", ProposedAction)
-    assert result["status"] == "error"
-    assert result["data"] is None
+    assert result["status"] == "fallback"
+    assert ProposedAction.model_validate(result["data"])
     assert "provider_error" in result["error"]
 
 

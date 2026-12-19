@@ -9,7 +9,9 @@ from pydantic import ValidationError
 from brain import llm_stub
 from brain.contracts import (
     ActionMessage,
+    ArtifactType,
     AttackerProfile,
+    GeneratedArtifact,
     ProfileMessage,
     ProposedAction,
 )
@@ -53,6 +55,12 @@ def test_action_fixtures_match_the_contract():
         ProposedAction.model_validate(data)
 
 
+def test_artifact_fixtures_match_the_contract():
+    for scenario in ["default", "honeytoken"]:
+        data = generate("generate_artifact", "test", scenario)["data"]
+        GeneratedArtifact.model_validate(data)
+
+
 def test_profile_rejects_confidence_above_one():
     data = generate("profile_update")["data"]
     data["confidence"] = 1.5
@@ -79,7 +87,47 @@ def test_flag_for_soc_needs_a_severity():
 
 def test_severity_not_allowed_on_other_actions():
     with pytest.raises(ValidationError):
-        ProposedAction(action="add_file", rationale="x", severity="high")
+        ProposedAction(
+            action="add_file",
+            artifact_type=ArtifactType.INTERNAL_NOTE,
+            rationale="x",
+            severity="high",
+        )
+
+
+def test_non_flag_action_needs_artifact_type():
+    with pytest.raises(ValidationError):
+        ProposedAction(action="add_file", rationale="missing artifact type")
+
+
+def test_flag_for_soc_rejects_artifact_type():
+    with pytest.raises(ValidationError):
+        ProposedAction(
+            action="flag_for_soc",
+            severity="high",
+            artifact_type=ArtifactType.INTERNAL_NOTE,
+            rationale="should reject artifact_type",
+        )
+
+
+def test_generated_artifact_rejects_bad_paths_and_modes():
+    base = generate("generate_artifact")["data"]
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate({**base, "target_path": "/etc/passwd"})
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate(
+            {**base, "target_path": "/home/deploy/../etc/passwd"}
+        )
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate({**base, "mode": "4755"})
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate({**base, "owner": "nobody"})
+
+
+def test_generated_artifact_requires_honeytoken_placeholder():
+    base = generate("generate_artifact")["data"]
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate({**base, "honeytoken_kind": "aws_key"})
 
 
 def test_messages_carry_session_identity_and_time():

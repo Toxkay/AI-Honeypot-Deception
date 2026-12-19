@@ -27,6 +27,7 @@
     "default": {
       "schema_version": "0.2",
       "action": "add_file",
+      "artifact_type": "aws_credentials",
       "rationale": "Attacker is looking for cloud credentials and has not checked the home directory yet."
     },
     "flag": {
@@ -38,13 +39,43 @@
     "honeytoken": {
       "schema_version": "0.2",
       "action": "plant_honeytoken",
+      "artifact_type": "aws_credentials",
       "rationale": "Credential hunter, so plant a registered key in a path he has not seen."
     }
   },
   "generate_artifact": {
     "default": {
-      "filename": "s3_backup.env",
-      "content": "# nightly backup upload\nAWS_ACCESS_KEY_ID=AKIA7QXM2LDN4VPR8TJC\nAWS_SECRET_ACCESS_KEY=vjASde5KgyNdHocfCBeqfLCd5MhpRRNdMNAdpcL7\nAWS_DEFAULT_REGION=eu-central-1\nBACKUP_BUCKET=vessara-backups-alex\nBACKUP_PREFIX=nightly/alex-app01/\n"
+      "schema_version": "0.2",
+      "artifact_type": "aws_credentials",
+      "target_path": "/home/deploy/.aws/credentials",
+      "content": "[default]\n# nightly backup upload (alex-app01 -> vessara-backups-alex)\naws_access_key_id = VSLK7QXM2LDN4VPR8TJC\naws_secret_access_key = vjASde5KgyNdHocfCBeqfLCd5MhpRRNdMNAdpcL7\nregion = eu-central-1\nbackup_bucket = vessara-backups-alex\nbackup_prefix = nightly/alex-app01/\n",
+      "owner": "deploy",
+      "group": "deploy",
+      "mode": "0600",
+      "mtime": "2026-11-21T08:14:00Z",
+      "referenced_entities": {
+        "staff_usernames": ["yadel"],
+        "customer_codes": [],
+        "project_codes": ["VSP-2026-01"],
+        "hosts": ["alex-app01.corp.vessara.com"]
+      }
+    },
+    "honeytoken": {
+      "schema_version": "0.2",
+      "artifact_type": "aws_credentials",
+      "target_path": "/home/deploy/.aws/credentials",
+      "content": "[default]\n# nightly backup upload (alex-app01 -> vessara-backups-alex)\naws_access_key_id = {{HONEYTOKEN}}\naws_secret_access_key = vjASde5KgyNdHocfCBeqfLCd5MhpRRNdMNAdpcL7\nregion = eu-central-1\nbackup_bucket = vessara-backups-alex\nbackup_prefix = nightly/alex-app01/\n",
+      "honeytoken_kind": "aws_key",
+      "owner": "deploy",
+      "group": "deploy",
+      "mode": "0600",
+      "mtime": "2026-11-21T08:14:00Z",
+      "referenced_entities": {
+        "staff_usernames": ["yadel"],
+        "customer_codes": [],
+        "project_codes": ["VSP-2026-01"],
+        "hosts": ["alex-app01.corp.vessara.com"]
+      }
     }
   },
   "reason_unlabelled": {

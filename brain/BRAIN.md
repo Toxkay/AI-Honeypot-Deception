@@ -1,6 +1,6 @@
 # Brain contract (v0.2 draft, owner: Fares)
 
-Approval: D (streams, profile, action fields, goal values, llm_call) - approved (2026-12-14). C (artifact side) - pending.
+Approval: D (streams, profile, action fields, goal values, llm_call) - approved (2026-12-14). C (artifact side) - answers folded in, final review pending.
 
 ## Hardware
 The team runs `LLM_PROVIDER=stub` for now. E tests local LLMs first and picks a hardware profile (H0 to H3) from the results. Teammates download the chosen model only after that. Until then every timeout in the LLM layer is a placeholder.
@@ -44,6 +44,36 @@ Output of the `propose_action` task. The LLM only picks one action from the list
 | `action` | one of `add_file`, `plant_honeytoken`, `raise_realism`, `flag_for_soc` | **yes** | What to do next. |
 | `rationale` | string (max 300 characters) | **yes** | Short reason for the choice. Used for logs and the SOC summary. D's dashboard escapes it because the LLM writes it. |
 | `severity` | one of `low`, `medium`, `high` | only for `flag_for_soc` | How serious the alert is. Rejected on any other action. |
+| `artifact_type` | `ArtifactType` enum (see below) | for `add_file`, `plant_honeytoken`, `raise_realism` | Which artifact template/format to produce. Rejected on `flag_for_soc`. |
+
+### `ArtifactType` values
+- Active file types (Phase 1+): `aws_credentials`, `env_backup`, `ssh_config_or_note`, `ops_script`, `internal_note`, `customer_invoice_export`, `backup_manifest_or_log`.
+- Deferred DB type (Phase 2/3): `api_key_record` (uses a separate DB-row schema once the host-side DB insert channel is ready).
+
+## Generated Artifact
+Output of the `generate_artifact` task. Unknown fields are rejected. Use one `target_path` instead of separate filename and path fields so they cannot contradict each other.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `schema_version` | string | no (defaults to `"0.2"`) | Which version of this contract the artifact follows. |
+| `artifact_type` | `ArtifactType` | **yes** | Must match the action's `artifact_type`. |
+| `target_path` | string | **yes** | Normalized absolute POSIX path inside `/home/`, `/opt/`, `/var/www/`, `/srv/`, or `/tmp/` (no `..`, `.`, `//`, or trailing `/`). |
+| `content` | string | **yes** | UTF-8 text (at most 5 MiB). When planting a honeytoken, emit the literal placeholder `{{HONEYTOKEN}}`. |
+| `honeytoken_kind` | one of `aws_key`, `internal_api_key`, `deploy_credential` | when `action == "plant_honeytoken"` | Tells C's injector which token kind to register before substituting `{{HONEYTOKEN}}`. |
+| `owner` | string | no | Valid container account (`deploy`, `admin`, `backup`, `mfahmy`, `yadel`, `hsherif`, `knabil`, `alotfy`, `portal`, `root`). Injector fills defaults if omitted. |
+| `group` | string | no | Same allowed accounts as `owner`. Injector fills defaults if omitted. |
+| `mode` | string | no | 4-digit octal string without setuid/setgid (e.g. `"0600"`, `"0640"`, `"0644"`, `"0750"`). |
+| `mtime` | datetime with timezone | no | UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`), on or after referenced dates and on or before `last_sync_at`. |
+| `referenced_entities` | object | no | Lists of `staff_usernames`, `customer_codes`, `project_codes`, and `hosts` cited in `content`. |
+
+Secret hygiene rules: never use real provider prefixes (`AKIA`, `ghp_`, `sk-`, `xoxb-`; use `VSLK` for AWS-style keys and `vsk_live_` for internal API keys), never name the local portal database engine on `alex-app01`, and never write `fake`, `decoy`, `honeypot`, `canary`, or `placeholder` in generated content.
+
+### Prompt inputs for `generate_artifact`
+- From `AttackerProfile`: `goal`, `target_keywords`, `environment`, `domain`, `skill_level`, `actor_type`, `confidence`.
+- From action and session wrapper: `action`, `rationale`, `login_user` (`deploy`, `admin`, or `backup`).
+- From C's read-only context helper:
+  - Universe slice (`company.json`): `identity`, `sites`, `hosts`, `staff`, `service_accounts` (metadata only), `projects`, anchor `customers`, `services`, `cloud`, `timeline`, `patterns`, `vocabulary`, `forbidden`.
+  - World State slice (per session): `last_sync_at`, `source_host`, `login_user`, `existing_paths`, `frozen_paths`, `frozen_db_scopes`, `reference_samples`.
 
 ## Stream messages
 The profile and the action are wrapped before they go on a stream, so readers know whose they are. The LLM never writes these fields, the Brain code adds them.
@@ -77,7 +107,7 @@ The Brain sends one `llm_call` event per call to the LLM layer on the `events` s
 
 ## Rules
 - Models are in brain/contracts.py. Unknown fields are rejected.
-- Every LLM call goes through `generate()` in brain/llm_stub.py. It never raises, it returns a dict with `status` (`ok`, `fallback` or `error`).
+- Every LLM call goes through `generate()` in brain/llm.py. It never raises, it returns a dict with `status` (`ok`, `fallback` or `error`).
 - With `LLM_PROVIDER=stub` the answers come from brain/fixtures.json.
 - Attacker-controlled text is never copied into the profile or action fields. D's dashboard still escapes `rationale` and `target_keywords`.
 - Changing the format means bumping schema_version, via a reviewed PR.

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from brain.contracts import AttackerProfile, ProposedAction
+from brain.contracts import AttackerProfile, GeneratedArtifact, ProposedAction
 
 # LLM stub for Phase 0.
 # With LLM_PROVIDER=stub there is no model call, generate() just returns the
@@ -23,10 +23,10 @@ TASKS = [
 ]
 
 # model used to check the answer of each task
-# only these two have a contract for now, the other tasks are not checked yet
 MODELS = {
     "profile_update": AttackerProfile,
     "propose_action": ProposedAction,
+    "generate_artifact": GeneratedArtifact,
 }
 
 

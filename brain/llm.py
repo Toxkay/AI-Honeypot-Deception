@@ -1,3 +1,5 @@
+import copy
+import hashlib
 import json
 import os
 import time
@@ -13,9 +15,78 @@ DEFAULT_PROVIDER = "stub"
 DEFAULT_PROMPT_VERSION = "0.1"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3:8b"
+DEFAULT_OLLAMA_KEEP_ALIVE = "10m"
 DEFAULT_API_URL = "https://api.openai.com/v1/chat/completions"
 DEFAULT_TIMEOUT_S = 30.0
 PROVIDERS = ("stub", "ollama", "api")
+
+# Starting per-task timeouts (seconds). Replace after measuring final prompts on H1.
+TASK_TIMEOUTS_S: dict[str, float] = {
+    "profile_update": 5.0,
+    "propose_action": 5.0,
+    "generate_artifact": 10.0,
+    "reason_unlabelled": 5.0,
+    "soc_summary": 60.0,
+}
+
+# Circuit breaker settings (placeholder values per BRAIN.md / Semester 1 plan).
+CIRCUIT_FAILURE_THRESHOLD = 3
+CIRCUIT_COOLDOWN_S = 60.0
+
+# In-memory response cache and per-provider circuit breaker state.
+_CACHE: dict[tuple[str, str, str], tuple[dict, str]] = {}
+_CIRCUIT_STATE: dict[str, dict[str, float | int]] = {}
+
+
+def clear_cache() -> None:
+    """Clear the in-memory LLM response cache."""
+    _CACHE.clear()
+
+
+def reset_circuit_breaker() -> None:
+    """Reset failure counts and open-circuit timers for all providers."""
+    _CIRCUIT_STATE.clear()
+
+
+def reset_runtime_state() -> None:
+    """Reset both cache and circuit breaker state (useful in tests)."""
+    clear_cache()
+    reset_circuit_breaker()
+
+
+def _cache_key(task: str, prompt: str, prompt_version: str) -> tuple[str, str, str]:
+    prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    return (task, prompt_version, prompt_hash)
+
+
+def _get_timeout_s(task: str) -> float:
+    return TASK_TIMEOUTS_S.get(task, DEFAULT_TIMEOUT_S)
+
+
+def _is_circuit_open(provider: str) -> bool:
+    state = _CIRCUIT_STATE.get(provider)
+    if not state:
+        return False
+    open_until = float(state.get("open_until", 0.0))
+    if open_until <= 0.0:
+        return False
+    if time.monotonic() >= open_until:
+        # Cooldown elapsed: allow a probe call (half-open).
+        state["open_until"] = 0.0
+        return False
+    return True
+
+
+def _record_success(provider: str) -> None:
+    _CIRCUIT_STATE.pop(provider, None)
+
+
+def _record_failure(provider: str) -> None:
+    state = _CIRCUIT_STATE.setdefault(provider, {"failures": 0, "open_until": 0.0})
+    failures = int(state["failures"]) + 1
+    state["failures"] = failures
+    if failures >= CIRCUIT_FAILURE_THRESHOLD:
+        state["open_until"] = time.monotonic() + CIRCUIT_COOLDOWN_S
 
 
 def make_result(
@@ -52,6 +123,42 @@ def _validate_schema(
         return validated.model_dump(mode="json"), None
     except ValidationError as e:
         return None, str(e)
+
+
+def _fallback_result(
+    task: str,
+    schema: type[BaseModel] | None,
+    *,
+    scenario: str,
+    error: str,
+    source: str,
+    model_id: str,
+    prompt_version: str,
+    start: float,
+) -> dict:
+    # Try to serve a validated fixture answer so the system keeps working.
+    stub_res = stub_generate(task, prompt="", scenario=scenario)
+    if stub_res["status"] in ("ok", "fallback") and stub_res["data"] is not None:
+        validated, val_err = _validate_schema(stub_res["data"], schema)
+        if val_err is None:
+            return make_result(
+                "fallback",
+                validated,
+                error,
+                source=source,
+                model_id=model_id,
+                prompt_version=prompt_version,
+                start=start,
+            )
+    return make_result(
+        "error",
+        None,
+        error,
+        source=source,
+        model_id=model_id,
+        prompt_version=prompt_version,
+        start=start,
+    )
 
 
 def _call_stub(
@@ -95,9 +202,9 @@ def _parse_json_text(raw: str) -> tuple[dict | None, str | None]:
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as e:
-        return None, f"invalid json: {e}"
+        return None, f"schema_invalid: invalid json: {e}"
     if not isinstance(parsed, dict):
-        return None, "model response must be a JSON object"
+        return None, "schema_invalid: model response must be a JSON object"
     return parsed, None
 
 
@@ -116,44 +223,102 @@ def _http_post_json(
         return resp.json()
 
 
-def _finish_provider_response(
-    raw_content: str,
+def _parse_and_validate(
+    raw_content: str, schema: type[BaseModel] | None
+) -> tuple[dict | None, str | None]:
+    parsed, parse_err = _parse_json_text(raw_content)
+    if parse_err is not None:
+        return None, parse_err
+    validated, val_err = _validate_schema(parsed, schema)
+    if val_err is not None:
+        return None, f"schema_invalid: {val_err}"
+    return validated, None
+
+
+def _retry_message(validation_error: str) -> str:
+    return (
+        "Your previous response did not match the required JSON schema. "
+        f"Validation error: {validation_error}\n"
+        "Respond with ONLY a valid JSON object matching the schema."
+    )
+
+
+def _call_with_retry(
+    send_messages,
+    task: str,
+    prompt: str,
     schema: type[BaseModel] | None,
     *,
+    scenario: str,
     source: str,
     model_id: str,
     prompt_version: str,
     start: float,
 ) -> dict:
-    # Parse model text as JSON, validate against schema if given, and build result.
-    parsed, parse_err = _parse_json_text(raw_content)
-    if parse_err is not None:
-        return make_result(
-            "error",
-            None,
-            parse_err,
-            source=source,
-            model_id=model_id,
-            prompt_version=prompt_version,
-            start=start,
-        )
+    # Send initial prompt; on invalid JSON or schema error, retry once with feedback.
+    messages: list[dict[str, str]] = [{"role": "user", "content": prompt}]
+    last_error = "provider_error: no response"
 
-    validated, val_err = _validate_schema(parsed, schema)
-    if val_err is not None:
-        return make_result(
-            "error",
-            None,
-            val_err,
-            source=source,
-            model_id=model_id,
-            prompt_version=prompt_version,
-            start=start,
-        )
+    for attempt in range(2):
+        try:
+            raw_content = send_messages(messages)
+        except httpx.TimeoutException as e:
+            _record_failure(source)
+            return _fallback_result(
+                task,
+                schema,
+                scenario=scenario,
+                error=f"timeout: {e}",
+                source=source,
+                model_id=model_id,
+                prompt_version=prompt_version,
+                start=start,
+            )
+        except Exception as e:  # noqa: BLE001
+            _record_failure(source)
+            return _fallback_result(
+                task,
+                schema,
+                scenario=scenario,
+                error=f"provider_error: {e}",
+                source=source,
+                model_id=model_id,
+                prompt_version=prompt_version,
+                start=start,
+            )
 
-    return make_result(
-        "ok",
-        validated,
-        None,
+        validated, err = _parse_and_validate(raw_content, schema)
+        if err is None:
+            _record_success(source)
+            if validated is not None:
+                _CACHE[_cache_key(task, prompt, prompt_version)] = (
+                    copy.deepcopy(validated),
+                    model_id,
+                )
+            return make_result(
+                "ok",
+                validated,
+                None,
+                source=source,
+                model_id=model_id,
+                prompt_version=prompt_version,
+                start=start,
+            )
+
+        last_error = err
+        if attempt == 0:
+            messages = [
+                *messages,
+                {"role": "assistant", "content": raw_content},
+                {"role": "user", "content": _retry_message(err)},
+            ]
+
+    _record_failure(source)
+    return _fallback_result(
+        task,
+        schema,
+        scenario=scenario,
+        error=last_error,
         source=source,
         model_id=model_id,
         prompt_version=prompt_version,
@@ -179,35 +344,33 @@ def _call_ollama(
         os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
         or DEFAULT_OLLAMA_MODEL
     )
+    keep_alive = (
+        os.environ.get("OLLAMA_KEEP_ALIVE", DEFAULT_OLLAMA_KEEP_ALIVE).strip()
+        or DEFAULT_OLLAMA_KEEP_ALIVE
+    )
     url = f"{base_url.rstrip('/')}/api/chat"
+    timeout_s = _get_timeout_s(task)
 
-    payload: dict = {
-        "model": model_id,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": False,
-        "think": False,
-        "options": {"temperature": 0.1},
-    }
-    if schema is not None:
-        payload["format"] = schema.model_json_schema()
+    def send_messages(messages: list[dict[str, str]]) -> str:
+        payload: dict = {
+            "model": model_id,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "keep_alive": keep_alive,
+            "options": {"temperature": 0.1},
+        }
+        if schema is not None:
+            payload["format"] = schema.model_json_schema()
+        body = _http_post_json(url, payload, timeout_s=timeout_s, transport=transport)
+        return (body.get("message") or {}).get("content") or ""
 
-    try:
-        body = _http_post_json(url, payload, transport=transport)
-        raw_content = (body.get("message") or {}).get("content") or ""
-    except Exception as e:  # noqa: BLE001
-        return make_result(
-            "error",
-            None,
-            f"provider_error: {e}",
-            source="ollama",
-            model_id=model_id,
-            prompt_version=prompt_version,
-            start=start,
-        )
-
-    return _finish_provider_response(
-        raw_content,
+    return _call_with_retry(
+        send_messages,
+        task,
+        prompt,
         schema,
+        scenario=scenario,
         source="ollama",
         model_id=model_id,
         prompt_version=prompt_version,
@@ -229,22 +392,27 @@ def _call_api(
     api_url = os.environ.get("API_URL", DEFAULT_API_URL).strip() or DEFAULT_API_URL
     api_key = os.environ.get("API_KEY", "").strip()
     model_id = os.environ.get("API_MODEL", "").strip() or "unconfigured"
+    timeout_s = _get_timeout_s(task)
 
     if not api_key:
-        return make_result(
-            "error",
-            None,
-            "provider_error: API_KEY is not set",
+        _record_failure("api")
+        return _fallback_result(
+            task,
+            schema,
+            scenario=scenario,
+            error="provider_error: API_KEY is not set",
             source="api",
             model_id=model_id,
             prompt_version=prompt_version,
             start=start,
         )
     if model_id == "unconfigured":
-        return make_result(
-            "error",
-            None,
-            "provider_error: API_MODEL is not set",
+        _record_failure("api")
+        return _fallback_result(
+            task,
+            schema,
+            scenario=scenario,
+            error="provider_error: API_MODEL is not set",
             source="api",
             model_id=model_id,
             prompt_version=prompt_version,
@@ -255,32 +423,31 @@ def _call_api(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "model": model_id,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.1,
-        "response_format": {"type": "json_object"},
-    }
 
-    try:
-        body = _http_post_json(api_url, payload, headers=headers, transport=transport)
+    def send_messages(messages: list[dict[str, str]]) -> str:
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "temperature": 0.1,
+            "response_format": {"type": "json_object"},
+        }
+        body = _http_post_json(
+            api_url,
+            payload,
+            headers=headers,
+            timeout_s=timeout_s,
+            transport=transport,
+        )
         choices = body.get("choices") or []
         message = (choices[0].get("message") or {}) if choices else {}
-        raw_content = message.get("content") or ""
-    except Exception as e:  # noqa: BLE001
-        return make_result(
-            "error",
-            None,
-            f"provider_error: {e}",
-            source="api",
-            model_id=model_id,
-            prompt_version=prompt_version,
-            start=start,
-        )
+        return message.get("content") or ""
 
-    return _finish_provider_response(
-        raw_content,
+    return _call_with_retry(
+        send_messages,
+        task,
+        prompt,
         schema,
+        scenario=scenario,
         source="api",
         model_id=model_id,
         prompt_version=prompt_version,
@@ -339,6 +506,42 @@ def generate(
 
         # Use the caller's schema, or fall back to the default contract for this task.
         effective_schema = schema if schema is not None else MODELS.get(task)
+
+        # For real providers, check response cache and circuit breaker first.
+        if provider != "stub":
+            cached = _CACHE.get(_cache_key(task, prompt, prompt_version))
+            if cached is not None:
+                cached_data, cached_model = cached
+                validated, val_err = _validate_schema(cached_data, effective_schema)
+                if val_err is None:
+                    return make_result(
+                        "ok",
+                        copy.deepcopy(validated),
+                        None,
+                        source="cache",
+                        model_id=cached_model,
+                        prompt_version=prompt_version,
+                        start=start,
+                    )
+
+            if _is_circuit_open(provider):
+                model_id = (
+                    os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
+                    or DEFAULT_OLLAMA_MODEL
+                    if provider == "ollama"
+                    else os.environ.get("API_MODEL", "").strip() or "unconfigured"
+                )
+                return _fallback_result(
+                    task,
+                    effective_schema,
+                    scenario=scenario,
+                    error="circuit_open",
+                    source=provider,
+                    model_id=model_id,
+                    prompt_version=prompt_version,
+                    start=start,
+                )
+
         return handler(
             task,
             prompt,
