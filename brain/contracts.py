@@ -93,10 +93,11 @@ class HoneytokenKind(str, Enum):
     DEPLOY_CREDENTIAL = "deploy_credential"
 
 
-class AttackerProfile(BaseModel):
+class AttackerProfileBase(BaseModel):
+    """Slim profile fields decided by the LLM (no deterministic headers)."""
+
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: str = SCHEMA_VERSION
     actor_type: ActorType
     goal: Goal
     target_keywords: list[Annotated[str, Field(max_length=40)]] = Field(max_length=10)
@@ -104,13 +105,18 @@ class AttackerProfile(BaseModel):
     domain: Domain
     environment: str = Field(max_length=40)
     confidence: float = Field(ge=0, le=1)
+
+
+class AttackerProfile(AttackerProfileBase):
+    schema_version: str = SCHEMA_VERSION
     events_seen: int = Field(ge=0)
 
 
-class ProposedAction(BaseModel):
+class ProposedActionBase(BaseModel):
+    """Slim action fields decided by the LLM (no deterministic headers)."""
+
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: str = SCHEMA_VERSION
     action: ActionType
     rationale: str = Field(max_length=300)
     # only for flag_for_soc: D's dashboard needs it to raise an alert
@@ -133,6 +139,10 @@ class ProposedAction(BaseModel):
         return self
 
 
+class ProposedAction(ProposedActionBase):
+    schema_version: str = SCHEMA_VERSION
+
+
 class ReferencedEntities(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -142,14 +152,13 @@ class ReferencedEntities(BaseModel):
     hosts: list[str] = Field(default_factory=list)
 
 
-class GeneratedArtifact(BaseModel):
+class GeneratedArtifactBase(BaseModel):
+    """Slim artifact fields decided by the LLM (with path, size, account, mode checks)."""
+
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: str = SCHEMA_VERSION
-    artifact_type: ArtifactType
     target_path: str = Field(min_length=2)
     content: str
-    honeytoken_kind: HoneytokenKind | None = None
     owner: str | None = None
     group: str | None = None
     mode: str | None = None
@@ -194,6 +203,12 @@ class GeneratedArtifact(BaseModel):
                 "mode must be a 4-digit octal string without setuid/setgid (e.g. '0600')"
             )
         return v
+
+
+class GeneratedArtifact(GeneratedArtifactBase):
+    schema_version: str = SCHEMA_VERSION
+    artifact_type: ArtifactType
+    honeytoken_kind: HoneytokenKind | None = None
 
     @model_validator(mode="after")
     def validate_honeytoken_placeholder(self):

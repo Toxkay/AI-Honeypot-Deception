@@ -1,0 +1,134 @@
+"""Emit `llm_call` events onto the Redis `events` stream (common/EVENTS.md v1.0).
+
+All LLM observability emission lives in this single module so payload keys can
+be updated in one place. Events are validated with `common.events.Event` and
+never include prompt text, model output, raw error messages, or attacker text.
+"""
+
+import logging
+import os
+from collections.abc import Callable
+from typing import Any
+
+from common.events import Door, Event, EventType
+
+log = logging.getLogger("brain.events")
+
+STREAM = "events"
+
+ERROR_KINDS = frozenset(
+    {
+        "timeout",
+        "schema_invalid",
+        "provider_error",
+        "circuit_open",
+        "unknown_task",
+    }
+)
+
+_sink: Callable[[str], None] | None = None
+_redis = None
+_redis_url: str | None = None
+
+
+def set_sink(sink: Callable[[str], None] | None) -> None:
+    """Replace the event publisher (used in tests). Pass None to restore Redis."""
+    global _sink
+    _sink = sink
+
+
+def reset_redis() -> None:
+    """Clear the cached Redis client (used in tests)."""
+    global _redis, _redis_url
+    _redis = None
+    _redis_url = None
+
+
+def classify_error_kind(error: str | None) -> str | None:
+    """Map an internal error string to an agreed error_kind enum value.
+
+    Never returns raw error text, prompt text, or attacker text.
+    """
+    if not error:
+        return None
+    lower = error.strip().lower()
+    if lower.startswith("timeout"):
+        return "timeout"
+    if (
+        lower.startswith("schema_invalid")
+        or "invalid json" in lower
+        or "validation error" in lower
+    ):
+        return "schema_invalid"
+    if lower.startswith("circuit_open"):
+        return "circuit_open"
+    if lower.startswith(("unknown task", "unknown_task")):
+        return "unknown_task"
+    return "provider_error"
+
+
+def build_llm_call_event(
+    task: str,
+    result: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    identity_id: str | None = None,
+) -> Event:
+    """Build a validated `common.events.Event` for one LLM access-layer call."""
+    # Strict allowlist of payload keys per common/EVENTS.md and brain/BRAIN.md.
+    payload: dict[str, Any] = {
+        "task": task,
+        "status": result["status"],
+        "source": result["source"],
+        "model_id": result["model_id"],
+        "prompt_version": result["prompt_version"],
+        "latency_ms": result["latency_ms"],
+    }
+    error_kind = classify_error_kind(result.get("error"))
+    if error_kind is not None:
+        payload["error_kind"] = error_kind
+
+    return Event(
+        door=Door.INTERNAL,
+        type=EventType.LLM_CALL,
+        session_id=session_id,
+        identity_id=identity_id,
+        payload=payload,
+    )
+
+
+def _publish_redis(data: str) -> None:
+    global _redis, _redis_url
+    url = os.getenv("REDIS_URL", "").strip()
+    if not url:
+        return
+    if _redis is None or _redis_url != url:
+        import redis  # lazy import: only needed when REDIS_URL is set
+
+        _redis = redis.Redis.from_url(
+            url, decode_responses=True, socket_timeout=2, socket_connect_timeout=2
+        )
+        _redis_url = url
+    _redis.xadd(STREAM, {"data": data})
+
+
+def emit_llm_call(
+    task: str,
+    result: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    identity_id: str | None = None,
+) -> Event:
+    """Validate and emit one `llm_call` event to the `events` stream. Never raises."""
+    event = build_llm_call_event(
+        task,
+        result,
+        session_id=session_id,
+        identity_id=identity_id,
+    )
+    serialized = event.model_dump_json()
+    try:
+        (_sink or _publish_redis)(serialized)
+    except Exception as exc:  # noqa: BLE001 - observability must never break LLM calls
+        log.warning("could not publish llm_call event: %s", exc)
+    return event

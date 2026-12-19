@@ -2,6 +2,7 @@ import json
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from brain import llm
 from brain.contracts import SCHEMA_VERSION, AttackerProfile
@@ -19,6 +20,14 @@ from brain.prompting import (
     load_prompt_template,
     wrap_untrusted_data,
 )
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    llm.reset_runtime_state()
+    yield
+    llm.reset_runtime_state()
 
 
 @pytest.mark.parametrize("task", TASKS)
@@ -208,3 +217,105 @@ def test_generate_sends_system_prompt_and_slim_schema(monkeypatch):
     assert messages[0]["content"] == built["system"]
     assert messages[1]["role"] == "user"
     assert messages[1]["content"] == built["user"]
+
+
+@pytest.mark.parametrize("task", list(LLM_OUTPUT_SCHEMAS.keys()))
+def test_slim_schemas_work_with_stub_and_ollama_fallback(monkeypatch, task):
+    slim_schema = LLM_OUTPUT_SCHEMAS[task]
+
+    # Stub provider must return valid slim data (not error on extra fixture headers).
+    monkeypatch.setenv("LLM_PROVIDER", "stub")
+    stub_res = llm.generate(task, "test", slim_schema)
+    assert stub_res["status"] == "ok"
+    slim_schema.model_validate(stub_res["data"])
+
+    # Real provider failure must fall back cleanly to valid slim data.
+    def fail_connect(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    transport = httpx.MockTransport(fail_connect)
+    orig_post = llm._http_post_json
+    monkeypatch.setattr(
+        llm,
+        "_http_post_json",
+        lambda url, payload, **kw: orig_post(
+            url, payload, **{**kw, "transport": transport}
+        ),
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    fb_res = llm.generate(task, "test", slim_schema)
+    assert fb_res["status"] == "fallback"
+    slim_schema.model_validate(fb_res["data"])
+
+
+def test_slim_artifact_schema_enforces_path_and_mode_validators_on_retry(monkeypatch):
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "target_path": "/etc/passwd",
+                                "content": "bad",
+                                "mode": "4755",
+                            }
+                        )
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "target_path": "/home/deploy/notes.txt",
+                            "content": "handover notes",
+                            "mode": "0644",
+                        }
+                    )
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    orig_post = llm._http_post_json
+    monkeypatch.setattr(
+        llm,
+        "_http_post_json",
+        lambda url, payload, **kw: orig_post(
+            url, payload, **{**kw, "transport": transport}
+        ),
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    res = llm.generate("generate_artifact", "prompt", LLMArtifactOutput)
+    assert calls == 2
+    assert res["status"] == "ok"
+    assert res["data"]["target_path"] == "/home/deploy/notes.txt"
+
+
+def test_deterministic_profile_fields_reject_invalid_llm_confidence():
+    bad_conf = {
+        "actor_type": "human",
+        "goal": "credential_hunting",
+        "target_keywords": ["aws"],
+        "skill_level": "medium",
+        "domain": "network",
+        "environment": "linux_server",
+        "confidence": 5.0,
+    }
+    with pytest.raises(ValidationError):
+        apply_deterministic_profile_fields(bad_conf, events_seen=4, rule_confidence=0.6)
+
+    missing_conf = {k: v for k, v in bad_conf.items() if k != "confidence"}
+    with pytest.raises(ValidationError):
+        apply_deterministic_profile_fields(
+            missing_conf, events_seen=4, rule_confidence=0.6
+        )

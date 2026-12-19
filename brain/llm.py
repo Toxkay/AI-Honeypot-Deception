@@ -3,10 +3,12 @@ import hashlib
 import json
 import os
 import time
+from collections import OrderedDict
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from brain.events import emit_llm_call
 from brain.llm_stub import MODELS, TASKS
 from brain.llm_stub import generate as stub_generate
 
@@ -29,12 +31,13 @@ TASK_TIMEOUTS_S: dict[str, float] = {
     "soc_summary": 60.0,
 }
 
-# Circuit breaker settings (placeholder values per BRAIN.md / Semester 1 plan).
+# Circuit breaker and cache settings (placeholder values per BRAIN.md / Semester 1 plan).
 CIRCUIT_FAILURE_THRESHOLD = 3
 CIRCUIT_COOLDOWN_S = 60.0
+MAX_CACHE_SIZE = 256
 
-# In-memory response cache and per-provider circuit breaker state.
-_CACHE: dict[tuple[str, str, str], tuple[dict, str]] = {}
+# In-memory bounded response cache and per-provider circuit breaker state.
+_CACHE: OrderedDict[tuple[str, str, str, str], tuple[dict, str]] = OrderedDict()
 _CIRCUIT_STATE: dict[str, dict[str, float | int]] = {}
 
 
@@ -59,10 +62,19 @@ def _cache_key(
     prompt: str,
     prompt_version: str,
     system_prompt: str | None = None,
-) -> tuple[str, str, str]:
+    schema: type[BaseModel] | None = None,
+) -> tuple[str, str, str, str]:
     combined = f"{system_prompt or ''}\x00{prompt}"
     prompt_hash = hashlib.sha256(combined.encode("utf-8")).hexdigest()
-    return (task, prompt_version, prompt_hash)
+    schema_name = schema.__qualname__ if schema is not None else ""
+    return (task, prompt_version, schema_name, prompt_hash)
+
+
+def _cache_set(key: tuple[str, str, str, str], value: tuple[dict, str]) -> None:
+    _CACHE[key] = value
+    _CACHE.move_to_end(key)
+    while len(_CACHE) > MAX_CACHE_SIZE:
+        _CACHE.popitem(last=False)
 
 
 def _get_timeout_s(task: str) -> float:
@@ -131,6 +143,22 @@ def _validate_schema(
         return None, str(e)
 
 
+def _validate_fixture(
+    task: str, data: dict | None, schema: type[BaseModel] | None
+) -> tuple[dict | None, str | None]:
+    """Validate fixture data against schema, projecting full fixtures for slim base schemas."""
+    if schema is None or data is None:
+        return data, None
+    full_model = MODELS.get(task)
+    if full_model is not None and issubclass(full_model, schema):
+        full_valid, full_err = _validate_schema(data, full_model)
+        if full_err is not None or full_valid is None:
+            return None, full_err
+        projected = {k: v for k, v in full_valid.items() if k in schema.model_fields}
+        return _validate_schema(projected, schema)
+    return _validate_schema(data, schema)
+
+
 def _fallback_result(
     task: str,
     schema: type[BaseModel] | None,
@@ -145,7 +173,7 @@ def _fallback_result(
     # Try to serve a validated fixture answer so the system keeps working.
     stub_res = stub_generate(task, prompt="", scenario=scenario)
     if stub_res["status"] in ("ok", "fallback") and stub_res["data"] is not None:
-        validated, val_err = _validate_schema(stub_res["data"], schema)
+        validated, val_err = _validate_fixture(task, stub_res["data"], schema)
         if val_err is None:
             return make_result(
                 "fallback",
@@ -184,7 +212,7 @@ def _call_stub(
 
     # Re-validate the stub data if the caller passed a schema.
     if result["status"] in ("ok", "fallback") and schema is not None:
-        validated, err = _validate_schema(result["data"], schema)
+        validated, err = _validate_fixture(task, result["data"], schema)
         if err is not None:
             return make_result(
                 "error",
@@ -302,9 +330,9 @@ def _call_with_retry(
         if err is None:
             _record_success(source)
             if validated is not None:
-                _CACHE[_cache_key(task, prompt, prompt_version, system_prompt)] = (
-                    copy.deepcopy(validated),
-                    model_id,
+                _cache_set(
+                    _cache_key(task, prompt, prompt_version, system_prompt, schema),
+                    (copy.deepcopy(validated), model_id),
                 )
             return make_result(
                 "ok",
@@ -478,6 +506,95 @@ _DISPATCH = {
 }
 
 
+def _run_generate(
+    task: str,
+    prompt: str,
+    schema: type[BaseModel] | None,
+    *,
+    provider: str,
+    scenario: str,
+    prompt_version: str,
+    system_prompt: str | None,
+    start: float,
+) -> dict:
+    # Reject unknown task names before calling any provider.
+    if task not in TASKS:
+        return make_result(
+            "error",
+            None,
+            f"unknown task: {task}",
+            source=provider,
+            model_id=provider if provider == "stub" else "unconfigured",
+            prompt_version=prompt_version,
+            start=start,
+        )
+
+    # Look up the provider handler; return an error if LLM_PROVIDER is invalid.
+    handler = _DISPATCH.get(provider)
+    if handler is None:
+        return make_result(
+            "error",
+            None,
+            f"unknown provider: {provider}",
+            source=provider,
+            model_id="unconfigured",
+            prompt_version=prompt_version,
+            start=start,
+        )
+
+    # Use the caller's schema, or fall back to the default contract for this task.
+    effective_schema = schema if schema is not None else MODELS.get(task)
+
+    # For real providers, check response cache and circuit breaker first.
+    if provider != "stub":
+        cache_key = _cache_key(
+            task, prompt, prompt_version, system_prompt, effective_schema
+        )
+        cached = _CACHE.get(cache_key)
+        if cached is not None:
+            _CACHE.move_to_end(cache_key)
+            cached_data, cached_model = cached
+            validated, val_err = _validate_schema(cached_data, effective_schema)
+            if val_err is None:
+                return make_result(
+                    "ok",
+                    copy.deepcopy(validated),
+                    None,
+                    source="cache",
+                    model_id=cached_model,
+                    prompt_version=prompt_version,
+                    start=start,
+                )
+
+        if _is_circuit_open(provider):
+            model_id = (
+                os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
+                or DEFAULT_OLLAMA_MODEL
+                if provider == "ollama"
+                else os.environ.get("API_MODEL", "").strip() or "unconfigured"
+            )
+            return _fallback_result(
+                task,
+                effective_schema,
+                scenario=scenario,
+                error="circuit_open",
+                source=provider,
+                model_id=model_id,
+                prompt_version=prompt_version,
+                start=start,
+            )
+
+    return handler(
+        task,
+        prompt,
+        effective_schema,
+        scenario=scenario,
+        prompt_version=prompt_version,
+        start=start,
+        system_prompt=system_prompt,
+    )
+
+
 def generate(
     task: str,
     prompt: str = "",
@@ -486,6 +603,8 @@ def generate(
     scenario: str = "default",
     prompt_version: str = DEFAULT_PROMPT_VERSION,
     system_prompt: str | None = None,
+    session_id: str | None = None,
+    identity_id: str | None = None,
 ) -> dict:
     """Run an LLM task through the configured provider. Never raises."""
     # Start the latency timer and read which provider to use (default: stub).
@@ -495,81 +614,19 @@ def generate(
         provider = DEFAULT_PROVIDER
 
     try:
-        # Reject unknown task names before calling any provider.
-        if task not in TASKS:
-            return make_result(
-                "error",
-                None,
-                f"unknown task: {task}",
-                source=provider,
-                model_id=provider if provider == "stub" else "unconfigured",
-                prompt_version=prompt_version,
-                start=start,
-            )
-
-        # Look up the provider handler; return an error if LLM_PROVIDER is invalid.
-        handler = _DISPATCH.get(provider)
-        if handler is None:
-            return make_result(
-                "error",
-                None,
-                f"unknown provider: {provider}",
-                source=provider,
-                model_id="unconfigured",
-                prompt_version=prompt_version,
-                start=start,
-            )
-
-        # Use the caller's schema, or fall back to the default contract for this task.
-        effective_schema = schema if schema is not None else MODELS.get(task)
-
-        # For real providers, check response cache and circuit breaker first.
-        if provider != "stub":
-            cached = _CACHE.get(_cache_key(task, prompt, prompt_version, system_prompt))
-            if cached is not None:
-                cached_data, cached_model = cached
-                validated, val_err = _validate_schema(cached_data, effective_schema)
-                if val_err is None:
-                    return make_result(
-                        "ok",
-                        copy.deepcopy(validated),
-                        None,
-                        source="cache",
-                        model_id=cached_model,
-                        prompt_version=prompt_version,
-                        start=start,
-                    )
-
-            if _is_circuit_open(provider):
-                model_id = (
-                    os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
-                    or DEFAULT_OLLAMA_MODEL
-                    if provider == "ollama"
-                    else os.environ.get("API_MODEL", "").strip() or "unconfigured"
-                )
-                return _fallback_result(
-                    task,
-                    effective_schema,
-                    scenario=scenario,
-                    error="circuit_open",
-                    source=provider,
-                    model_id=model_id,
-                    prompt_version=prompt_version,
-                    start=start,
-                )
-
-        return handler(
+        result = _run_generate(
             task,
             prompt,
-            effective_schema,
+            schema,
+            provider=provider,
             scenario=scenario,
             prompt_version=prompt_version,
-            start=start,
             system_prompt=system_prompt,
+            start=start,
         )
     except Exception as e:  # noqa: BLE001 (generate must never raise)
         # Catch any unexpected failure so callers always get a result dict.
-        return make_result(
+        result = make_result(
             "error",
             None,
             str(e),
@@ -578,3 +635,11 @@ def generate(
             prompt_version=prompt_version,
             start=start,
         )
+
+    emit_llm_call(
+        task,
+        result,
+        session_id=session_id,
+        identity_id=identity_id,
+    )
+    return result

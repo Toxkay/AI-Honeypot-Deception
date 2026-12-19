@@ -21,7 +21,8 @@ EXPECTED_KEYS = {
 
 
 @pytest.fixture(autouse=True)
-def _clean_llm_state():
+def _clean_llm_state(monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
     llm.reset_runtime_state()
     yield
     llm.reset_runtime_state()
@@ -272,6 +273,25 @@ def test_circuit_breaker_opens_after_three_failures(monkeypatch):
     assert calls == llm.CIRCUIT_FAILURE_THRESHOLD
     assert opened["status"] == "fallback"
     assert opened["error"] == "circuit_open"
+
+
+def test_cache_evicts_oldest_entries_beyond_max_size(monkeypatch):
+    monkeypatch.setattr(llm, "MAX_CACHE_SIZE", 2)
+    llm._cache_set(("profile_update", "0.1", "S", "k1"), ({"a": 1}, "m"))
+    llm._cache_set(("profile_update", "0.1", "S", "k2"), ({"a": 2}, "m"))
+    llm._cache_set(("profile_update", "0.1", "S", "k3"), ({"a": 3}, "m"))
+    assert len(llm._CACHE) == 2
+    assert ("profile_update", "0.1", "S", "k1") not in llm._CACHE
+    assert ("profile_update", "0.1", "S", "k2") in llm._CACHE
+    assert ("profile_update", "0.1", "S", "k3") in llm._CACHE
+
+
+def test_cache_key_separates_different_schemas(monkeypatch):
+    from brain.prompting import LLMProfileOutput
+
+    k_full = llm._cache_key("profile_update", "same", "1.0", "sys", AttackerProfile)
+    k_slim = llm._cache_key("profile_update", "same", "1.0", "sys", LLMProfileOutput)
+    assert k_full != k_slim
 
 
 def test_api_provider_success_strips_code_fences(monkeypatch):

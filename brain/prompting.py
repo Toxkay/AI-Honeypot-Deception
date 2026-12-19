@@ -1,81 +1,32 @@
 import json
 import secrets
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel
 
 from brain.confidence import merge_confidence
 from brain.contracts import (
     SCHEMA_VERSION,
-    ActionType,
-    ActorType,
     ArtifactType,
     AttackerProfile,
-    Domain,
+    AttackerProfileBase,
     GeneratedArtifact,
-    Goal,
+    GeneratedArtifactBase,
     HoneytokenKind,
     ProposedAction,
-    ReferencedEntities,
-    Severity,
-    SkillLevel,
+    ProposedActionBase,
 )
 
 PROMPTS_DIR = Path(__file__).parent / "prompts"
 DEFAULT_MAX_DATA_CHARS = 4000
 _HEADER_SEPARATOR = "\n---\n"
 
-
-# Slim LLM-only output schemas (passed as `format` to Ollama / structured output).
-# Deterministic fields (schema_version, events_seen, artifact_type, honeytoken_kind)
-# are omitted so the model cannot tamper with them and generates fewer tokens.
-class LLMProfileOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    actor_type: ActorType
-    goal: Goal
-    target_keywords: list[Annotated[str, Field(max_length=40)]] = Field(max_length=10)
-    skill_level: SkillLevel
-    domain: Domain
-    environment: str = Field(max_length=40)
-    confidence: float = Field(ge=0, le=1)
-
-
-class LLMActionOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    action: ActionType
-    rationale: str = Field(max_length=300)
-    severity: Severity | None = None
-    artifact_type: ArtifactType | None = None
-
-    @model_validator(mode="after")
-    def validate_action_fields(self):
-        if self.action == ActionType.FLAG_FOR_SOC:
-            if self.severity is None:
-                raise ValueError("flag_for_soc needs a severity")
-            if self.artifact_type is not None:
-                raise ValueError("artifact_type is not allowed on flag_for_soc")
-        else:
-            if self.severity is not None:
-                raise ValueError("severity is only allowed on flag_for_soc")
-            if self.artifact_type is None:
-                raise ValueError(f"{self.action.value} needs an artifact_type")
-        return self
-
-
-class LLMArtifactOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    target_path: str = Field(min_length=2)
-    content: str
-    owner: str | None = None
-    group: str | None = None
-    mode: str | None = None
-    mtime: AwareDatetime | None = None
-    referenced_entities: ReferencedEntities | None = None
-
+# Slim LLM-only output schemas (reused directly from contracts.py base models
+# so fields and validators have a single source of truth).
+LLMProfileOutput = AttackerProfileBase
+LLMActionOutput = ProposedActionBase
+LLMArtifactOutput = GeneratedArtifactBase
 
 LLM_OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "profile_update": LLMProfileOutput,
@@ -204,13 +155,18 @@ def apply_deterministic_profile_fields(
     rule_confidence: float,
     schema_version: str = SCHEMA_VERSION,
 ) -> dict[str, Any]:
-    """Attach hard-coded profile fields, merge confidence, and validate the full contract."""
-    llm_conf = float(profile["confidence"])
+    """Validate LLM profile fields, attach hard-coded headers, and merge confidence."""
+    # Validate the LLM-chosen fields first so an invalid confidence (e.g. > 1)
+    # is rejected instead of being masked by min(rule_confidence, llm_confidence).
+    llm_fields = {
+        k: v for k, v in profile.items() if k not in ("schema_version", "events_seen")
+    }
+    validated_llm = LLMProfileOutput.model_validate(llm_fields)
     data = {
-        **profile,
+        **validated_llm.model_dump(mode="json"),
         "schema_version": schema_version,
         "events_seen": events_seen,
-        "confidence": merge_confidence(rule_confidence, llm_conf),
+        "confidence": merge_confidence(rule_confidence, validated_llm.confidence),
     }
     return AttackerProfile.model_validate(data).model_dump(mode="json")
 
