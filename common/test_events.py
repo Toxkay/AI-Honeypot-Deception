@@ -28,6 +28,8 @@ NEW_TYPES = [
     "ip_blocked",
     "container_error",
     "container_resources",
+    "event_labelled",
+    "honeytoken_planted",
 ]
 
 

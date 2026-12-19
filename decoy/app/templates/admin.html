@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% block title %}Admin — Vessara Operations Portal{% endblock %}
+{% block content %}
+<section class="card">
+  <h1>Portal Administration</h1>
+  <p class="muted">Read-only mirror view of synced users, outbound integration credentials (masked), and ERP audit records.</p>
+</section>
+
+<section class="card">
+  <h2>Users ({{ users|length }})</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Username</th>
+        <th>Name</th>
+        <th>Title</th>
+        <th>Department</th>
+        <th>Site</th>
+        <th>Role</th>
+        <th>Created (UTC)</th>
+        <th>Last Login (UTC)</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for user in users %}
+      <tr>
+        <td class="mono">{{ user["id"] }}</td>
+        <td class="mono">{{ user["username"] }}</td>
+        <td>{{ user["full_name"] }}</td>
+        <td>{{ user["job_title"] }}</td>
+        <td>{{ user["department"] }}</td>
+        <td class="mono">{{ user["site_code"] }}</td>
+        <td>
+          {% if user["is_admin"] %}
+          <span class="badge badge-warn">admin</span>
+          {% else %}
+          <span class="badge">staff</span>
+          {% endif %}
+        </td>
+        <td class="mono">{{ user["created_at"] }}</td>
+        <td class="mono">{{ user["last_login_at"] or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2>Outbound API Keys ({{ api_keys|length }})</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Label</th>
+        <th>Service</th>
+        <th>Key</th>
+        <th>Scope</th>
+        <th>Owner</th>
+        <th>Created (UTC)</th>
+        <th>Last Used (UTC)</th>
+        <th>State</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for key in api_keys %}
+      <tr>
+        <td class="mono">{{ key["label"] }}</td>
+        <td>{{ key["service"] }}</td>
+        <td class="mono">{{ key["masked_key"] }}</td>
+        <td class="mono">{{ key["scope"] }}</td>
+        <td class="mono">{{ key["owner_username"] }}</td>
+        <td class="mono">{{ key["created_at"] }}</td>
+        <td class="mono">{{ key["last_used_at"] or "—" }}</td>
+        <td>
+          {% if key["is_revoked"] %}
+          <span class="badge badge-err">revoked</span>
+          {% else %}
+          <span class="badge badge-ok">active</span>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2>Synced Audit Log (newest {{ audit_rows|length }} of {{ audit_total }})</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Timestamp (UTC)</th>
+        <th>User</th>
+        <th>Action</th>
+        <th>Target</th>
+        <th>Source IP</th>
+        <th>Detail</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in audit_rows %}
+      <tr>
+        <td class="mono">{{ row["id"] }}</td>
+        <td class="mono">{{ row["ts"] }}</td>
+        <td class="mono">{{ row["username"] }}</td>
+        <td><span class="badge">{{ row["action"] }}</span></td>
+        <td class="mono">
+          {% if row["target_type"] or row["target_ref"] %}
+          {{ row["target_type"] or "" }}:{{ row["target_ref"] or "" }}
+          {% else %}
+          —
+          {% endif %}
+        </td>
+        <td class="mono">{{ row["source_ip"] }}</td>
+        <td>{{ row["detail"] or "" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

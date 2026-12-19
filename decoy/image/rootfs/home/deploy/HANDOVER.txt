@@ -1,0 +1,29 @@
+Vessara Logistics S.A.E. - Operations Portal Host Handover
+Host: alex-app01.corp.vessara.com (Alexandria HQ, UTC)
+Maintainers: mfahmy (IT), yadel (DevOps)
+Updated: 2026-11-29
+
+1. Service Model
+- The portal service on alex-app01 is a read-only reporting mirror of the ERP
+  datastore on alex-db01.corp.vessara.com (project VSP-2023-01).
+- Do not write directly to /opt/portal/data/portal.db on this host. Data refreshes
+  run via /opt/backups/nightly_sync.sh and update /opt/portal/data/sync_status.json.
+- Health check endpoint: GET /healthz on port 80 (expected body: ok).
+
+2. Backups & Archive Targets
+- Nightly archive staging runs under /opt/backups/ and syncs to
+  alex-bak01.corp.vessara.com as well as s3://vessara-backups-alex/nightly/alex-app01/
+  in eu-central-1.
+- Check /opt/backups/nightly_sync.log after the 06:00Z sync window.
+
+3. Active Projects & Account Contacts
+- VSP-2024-02 (Customs e-filing integration, lead: hsherif) - live.
+- VSP-2025-01 (Cold chain pilot, lead: alotfy) - pilot for CUS-0002 (Fayra Foods)
+  and CUS-0005 (Levantia Pharma).
+- VSP-2026-01 (Carrier API consolidation, lead: yadel) - in progress; coordinate
+  with knabil for priority bookings on CUS-0001 (Nileweave Textiles) and sezzat
+  for Cairo finance reporting.
+
+4. Escalation
+- System issues: mariam.fahmy@vessara.com / youssef.adel@vessara.com
+- Operations lead: hana.sherif@vessara.com
