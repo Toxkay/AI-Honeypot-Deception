@@ -54,8 +54,14 @@ def reset_runtime_state() -> None:
     reset_circuit_breaker()
 
 
-def _cache_key(task: str, prompt: str, prompt_version: str) -> tuple[str, str, str]:
-    prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+def _cache_key(
+    task: str,
+    prompt: str,
+    prompt_version: str,
+    system_prompt: str | None = None,
+) -> tuple[str, str, str]:
+    combined = f"{system_prompt or ''}\x00{prompt}"
+    prompt_hash = hashlib.sha256(combined.encode("utf-8")).hexdigest()
     return (task, prompt_version, prompt_hash)
 
 
@@ -169,6 +175,7 @@ def _call_stub(
     scenario: str,
     prompt_version: str,
     start: float,
+    system_prompt: str | None = None,
 ) -> dict:
     # Run the Phase 0 fixture stub and update version and timing fields.
     result = stub_generate(task, prompt=prompt, scenario=scenario)
@@ -254,9 +261,13 @@ def _call_with_retry(
     model_id: str,
     prompt_version: str,
     start: float,
+    system_prompt: str | None = None,
 ) -> dict:
     # Send initial prompt; on invalid JSON or schema error, retry once with feedback.
-    messages: list[dict[str, str]] = [{"role": "user", "content": prompt}]
+    messages: list[dict[str, str]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
     last_error = "provider_error: no response"
 
     for attempt in range(2):
@@ -291,7 +302,7 @@ def _call_with_retry(
         if err is None:
             _record_success(source)
             if validated is not None:
-                _CACHE[_cache_key(task, prompt, prompt_version)] = (
+                _CACHE[_cache_key(task, prompt, prompt_version, system_prompt)] = (
                     copy.deepcopy(validated),
                     model_id,
                 )
@@ -334,6 +345,7 @@ def _call_ollama(
     scenario: str,
     prompt_version: str,
     start: float,
+    system_prompt: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict:
     # Call a local Ollama server (Qwen3) using /api/chat with thinking disabled.
@@ -375,6 +387,7 @@ def _call_ollama(
         model_id=model_id,
         prompt_version=prompt_version,
         start=start,
+        system_prompt=system_prompt,
     )
 
 
@@ -386,6 +399,7 @@ def _call_api(
     scenario: str,
     prompt_version: str,
     start: float,
+    system_prompt: str | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict:
     # Call an OpenAI-compatible hosted chat completions endpoint.
@@ -452,6 +466,7 @@ def _call_api(
         model_id=model_id,
         prompt_version=prompt_version,
         start=start,
+        system_prompt=system_prompt,
     )
 
 
@@ -470,6 +485,7 @@ def generate(
     *,
     scenario: str = "default",
     prompt_version: str = DEFAULT_PROMPT_VERSION,
+    system_prompt: str | None = None,
 ) -> dict:
     """Run an LLM task through the configured provider. Never raises."""
     # Start the latency timer and read which provider to use (default: stub).
@@ -509,7 +525,7 @@ def generate(
 
         # For real providers, check response cache and circuit breaker first.
         if provider != "stub":
-            cached = _CACHE.get(_cache_key(task, prompt, prompt_version))
+            cached = _CACHE.get(_cache_key(task, prompt, prompt_version, system_prompt))
             if cached is not None:
                 cached_data, cached_model = cached
                 validated, val_err = _validate_schema(cached_data, effective_schema)
@@ -549,6 +565,7 @@ def generate(
             scenario=scenario,
             prompt_version=prompt_version,
             start=start,
+            system_prompt=system_prompt,
         )
     except Exception as e:  # noqa: BLE001 (generate must never raise)
         # Catch any unexpected failure so callers always get a result dict.
