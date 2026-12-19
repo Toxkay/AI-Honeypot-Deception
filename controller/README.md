@@ -243,6 +243,7 @@ To test it quickly, restart the controller with `MAX_SESSION_SECONDS=60` (the mi
 | `DECOY_NETWORK` | docker | unset | Docker network to attach decoys to |
 | `PROXY_PUBLIC_KEY` | incus | **required** | The proxy's OpenSSH public key, one line (`ssh-ed25519 ...`). Installed for `deploy`, `admin`, `backup` |
 | `MAX_SESSION_SECONDS` | incus | `7200` | Hard cap for the backstop. Minimum 60 |
+| `RESOURCES_INTERVAL_SECONDS` | incus | `30` | Interval between `container_resources` events for allocated containers. Minimum 5 |
 | `POOL_SIZE` | incus | `2` | Warm containers kept ready (0 or more) |
 | `GOLDEN_IMAGE` | incus | `golden-base` | Incus image to clone |
 | `DECOY_PROFILE` | incus | `decoy` | Incus profile for clones |
@@ -284,7 +285,9 @@ Events use D's envelope (`common/EVENTS.md`, `schema_version` `"1.0"`, `door` `"
 | --- | --- | --- |
 | `container_allocated` | yes | `container_id`, `reused` |
 | `container_destroyed` | yes | `container_id`, `diff_saved` |
-| injected, diff saved, error | **no, log only** (D has no types for them yet) | logged on the `backend.events` logger |
+| `container_error` | yes | `container_id`, `operation` (`destroy`, `save_diff`, `refill`, `inject`, `credentials`, `sync_status`), `message` (sanitized, max 200 chars) |
+| `container_resources` | yes | `container_id`, `cpu_pct`, `mem_bytes`, `disk_bytes`, `processes` |
+| injected, diff saved | **no, log only** (D has no types for them yet) | logged on the `backend.events` logger |
 
 Events go to the Redis stream `events` (one field, `data`, holding the JSON) when `REDIS_URL` is set. Without it they are only logged, so development needs no Redis. If Redis is down, the problem is logged and the container operation still succeeds.
 

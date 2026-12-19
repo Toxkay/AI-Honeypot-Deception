@@ -25,7 +25,7 @@ import urllib.request
 from datetime import UTC, datetime
 
 from ..errors import BackendError
-from ..events import emit
+from ..events import emit, emit_error
 from ..models import (
     AllocateResponse,
     ContainerSummary,
@@ -124,6 +124,25 @@ def _row(name: str) -> dict:
 
 def _cpu_ns(row: dict) -> int:
     return int(((row.get("state") or {}).get("cpu") or {}).get("usage", 0) or 0)
+
+
+def _sample_resources(container_id: str, row: dict) -> tuple[dict | None, Resources]:
+    """Sample CPU over 0.5 s plus current memory, disk and process counters."""
+    first = _cpu_ns(row)
+    time.sleep(0.5)  # cpu usage is a running total, so take two samples
+    latest = _row(container_id)
+    sample = latest or row
+    state = sample.get("state") or {}
+    cpu_pct = max(0.0, (_cpu_ns(sample) - first) / 0.5e9 * 100)
+    resources = Resources(
+        cpu_pct=round(cpu_pct, 1),
+        mem_bytes=int((state.get("memory") or {}).get("usage", 0) or 0),
+        disk_bytes=int(
+            ((state.get("disk") or {}).get("root") or {}).get("usage", 0) or 0
+        ),
+        processes=int(state.get("processes", 0) or 0),
+    )
+    return latest, resources
 
 
 def _state_of(row: dict) -> str:
@@ -289,6 +308,7 @@ class IncusBackend:
         self.pool_size = _int_env("POOL_SIZE", 2, 0)
         self.max_containers = _int_env("MAX_CONTAINERS", 2, 1)
         self.max_age_s = _int_env("MAX_SESSION_SECONDS", 7200, 60)
+        self.resources_interval_s = _int_env("RESOURCES_INTERVAL_SECONDS", 30, 5)
         self.evidence_dir = evidence_dir or os.getenv(
             "EVIDENCE_DIR", "/tmp/honey-evidence"
         )
@@ -308,6 +328,9 @@ class IncusBackend:
 
         threading.Thread(
             target=self._backstop_loop, name="backstop", daemon=True
+        ).start()
+        threading.Thread(
+            target=self._resources_loop, name="resources", daemon=True
         ).start()
         self._thread = threading.Thread(
             target=self._refill_loop, name="pool-refill", daemon=True
@@ -352,6 +375,41 @@ class IncusBackend:
             except BackendError as e:
                 log.warning("backstop destroy failed: %s", e)
 
+    def _resources_loop(self) -> None:
+        while not self._stop.wait(self.resources_interval_s):
+            try:
+                self._resources_once()
+            except Exception as e:  # noqa: BLE001 - the thread must survive anything
+                log.warning("resources loop failed: %s", e)
+
+    def _resources_once(self) -> None:
+        for r in _list_decoys():
+            if r["config"].get(POOL_KEY) != "allocated" or r["status"] != "Running":
+                continue
+            name = r["name"]
+            try:
+                latest, res = _sample_resources(name, r)
+            except IncusError as e:
+                log.warning("resources sample failed for %s: %s", name, e)
+                continue
+            if (
+                not latest
+                or latest.get("config", {}).get(POOL_KEY) != "allocated"
+                or latest.get("status") != "Running"
+            ):
+                continue
+            emit(
+                "container.resources",
+                latest["config"].get(IDENTITY_KEY),
+                {
+                    "container_id": name,
+                    "cpu_pct": res.cpu_pct,
+                    "mem_bytes": res.mem_bytes,
+                    "disk_bytes": res.disk_bytes,
+                    "processes": res.processes,
+                },
+            )
+
     def _refill_loop(self) -> None:
         while not self._stop.is_set():
             self._wake.wait(timeout=30)  # woken by allocate, or every 30 s
@@ -362,6 +420,12 @@ class IncusBackend:
                 self._refill_once()
             except Exception as e:  # noqa: BLE001 - the thread must survive anything
                 log.warning("pool refill failed: %s", e)
+                emit_error(
+                    "refill",
+                    f"pool refill failed ({type(e).__name__})",
+                    container_id=None,
+                    identity_id=None,
+                )
                 self._stop.wait(5)  # back off before the next try
 
     def _refill_once(self) -> None:
@@ -459,6 +523,12 @@ class IncusBackend:
             try:
                 return self._inject(container_id, row, path, req)
             except IncusError as e:
+                emit_error(
+                    "inject",
+                    f"file injection failed ({type(e).__name__})",
+                    container_id=container_id,
+                    identity_id=row["config"].get(IDENTITY_KEY),
+                )
                 raise BackendError("inject_failed", str(e)) from e
 
     def _inject(
@@ -570,13 +640,10 @@ class IncusBackend:
     def report(self, container_id: str) -> ReportResponse:
         row = self._get(container_id, allow_destroying=True)
         try:
-            first = _cpu_ns(row)
-            time.sleep(0.5)  # cpu usage is a running total, so take two samples
-            row = _row(container_id) or row
+            latest, resources = _sample_resources(container_id, row)
         except IncusError as e:
             raise BackendError("backend_unavailable", str(e)) from e
-        state = row.get("state") or {}
-        cpu_pct = max(0.0, (_cpu_ns(row) - first) / 0.5e9 * 100)
+        row = latest or row
         started = row.get("last_used_at") or ""
         uptime = 0
         if row["status"] == "Running" and not started.startswith("1970"):
@@ -594,14 +661,7 @@ class IncusBackend:
             state=_state_of(row),
             created_at=_iso(row["created_at"]),
             uptime_s=uptime,
-            resources=Resources(
-                cpu_pct=round(cpu_pct, 1),
-                mem_bytes=int((state.get("memory") or {}).get("usage", 0) or 0),
-                disk_bytes=int(
-                    ((state.get("disk") or {}).get("root") or {}).get("usage", 0) or 0
-                ),
-                processes=int(state.get("processes", 0) or 0),
-            ),
+            resources=resources,
         )
 
     def destroy(self, container_id: str, reason: str = "api") -> DestroyResponse:
@@ -643,6 +703,12 @@ class IncusBackend:
                     if attempt < 2:
                         time.sleep(1)
             if last_error is not None:
+                emit_error(
+                    "destroy",
+                    f"container delete failed after 3 attempts ({type(last_error).__name__})",
+                    container_id=container_id,
+                    identity_id=identity,
+                )
                 raise BackendError("destroy_failed", str(last_error))
             emit(
                 "container.destroyed",
@@ -728,10 +794,11 @@ class IncusBackend:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
-            emit(
-                "container.error",
-                identity,
-                {"container_id": name, "code": "diff_failed", "message": str(e)},
+            emit_error(
+                "save_diff",
+                f"diff save failed ({type(e).__name__})",
+                container_id=name,
+                identity_id=identity,
             )
             return False
 

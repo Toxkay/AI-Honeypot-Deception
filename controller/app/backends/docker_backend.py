@@ -20,7 +20,7 @@ import docker
 from docker.errors import DockerException, NotFound
 
 from ..errors import BackendError
-from ..events import emit
+from ..events import emit, emit_error
 from ..models import (
     AllocateResponse,
     ContainerSummary,
@@ -460,9 +460,10 @@ class DockerBackend:
             )
             return True
         except Exception as e:  # noqa: BLE001 - evidence must never block the delete
-            emit(
-                "container.error",
-                identity,
-                {"container_id": c.name, "code": "diff_failed", "message": str(e)},
+            emit_error(
+                "save_diff",
+                f"diff save failed ({type(e).__name__})",
+                container_id=c.name,
+                identity_id=identity,
             )
             return False

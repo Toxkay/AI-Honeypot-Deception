@@ -1,9 +1,10 @@
 """Lifecycle events in D's envelope (common/EVENTS.md, schema_version 1.0).
 
 Only the event types that D's contract allows are published. Today those are
-`container_allocated` and `container_destroyed`. Everything else the backend
-reports (injected, diff_saved, error) is written to the log only, until D adds
-those types through a reviewed PR.
+`container_allocated`, `container_destroyed`, `container_error` and
+`container_resources`. Everything else the backend reports (injected,
+diff_saved) is written to the log only, until D adds those types through a
+reviewed PR.
 
 Published events are validated with `common.events.Event`, so a bad envelope
 fails here instead of in D's ingest. They go to the Redis stream `events` (one
@@ -35,7 +36,14 @@ STREAM = "events"
 PUBLISHED = {
     "container.allocated": EventType.CONTAINER_ALLOCATED,
     "container.destroyed": EventType.CONTAINER_DESTROYED,
+    "container.error": EventType.CONTAINER_ERROR,
+    "container.resources": EventType.CONTAINER_RESOURCES,
 }
+
+ERROR_OPERATIONS = frozenset(
+    {"destroy", "save_diff", "refill", "inject", "credentials", "sync_status"}
+)
+MAX_ERROR_MESSAGE = 200
 
 _sink: Callable[[str], None] | None = None
 _redis = None
@@ -81,3 +89,30 @@ def emit(event_type: str, identity_id: str | None, payload: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 - events must never break a request
         log.warning("could not publish %s: %s", d_type.value, exc)
     return json.loads(data)
+
+
+def _sanitize_message(message: str) -> str:
+    cleaned = " ".join(str(message).split())
+    if len(cleaned) > MAX_ERROR_MESSAGE:
+        return cleaned[: MAX_ERROR_MESSAGE - 3] + "..."
+    return cleaned
+
+
+def emit_error(
+    operation: str,
+    message: str,
+    container_id: str | None = None,
+    identity_id: str | None = None,
+) -> dict:
+    """Emit a sanitized `container_error` event with a fixed operation name."""
+    if operation not in ERROR_OPERATIONS:
+        raise ValueError(f"unknown error operation: {operation!r}")
+    return emit(
+        "container.error",
+        identity_id,
+        {
+            "container_id": container_id,
+            "operation": operation,
+            "message": _sanitize_message(message),
+        },
+    )
