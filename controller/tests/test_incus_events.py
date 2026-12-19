@@ -296,3 +296,61 @@ def test_resources_loop_survives_exception(env, monkeypatch):
     b._resources_loop()
     assert calls == 2
     assert len(_parsed(sent, EventType.CONTAINER_RESOURCES)) == 1
+
+
+def test_karim_ingest_stores_container_error_and_resources(env, monkeypatch, tmp_path):
+    from observability import db as obs_db
+    from observability import ingest as obs_ingest
+
+    b, _, sent = env
+    b._resources_once()
+
+    secret_path = "/home/deploy/secret-pw-777"
+    orig_incus = ib._incus
+
+    def fail_push(*args, timeout=30):
+        if args and args[0] == "file" and args[1] == "push":
+            raise ib.IncusError(f"failed on {secret_path} with pw=SuperSecret777")
+        return orig_incus(*args, timeout=timeout)
+
+    monkeypatch.setattr(ib, "_incus", fail_push)
+    with pytest.raises(BackendError) as exc:
+        b.inject(
+            CID,
+            InjectRequest(
+                path=secret_path,
+                content_b64=base64.b64encode(b"pw=SuperSecret777").decode(),
+                owner="deploy",
+                group="deploy",
+                mode="0640",
+            ),
+        )
+    assert exc.value.code == "inject_failed"
+
+    conn = obs_db.connect(str(tmp_path / "sessions.db"))
+    try:
+        assert len(sent) == 2
+        for raw in sent:
+            assert obs_ingest.handle_message(conn, {"data": raw}) == "stored"
+        conn.commit()
+
+        dead_count = conn.execute("SELECT count(*) FROM dead_letters").fetchone()[0]
+        assert dead_count == 0
+
+        rows = conn.execute(
+            "SELECT type, door, session_id, payload FROM events"
+        ).fetchall()
+        by_type = {row[0]: row for row in rows}
+        assert set(by_type) == {"container_resources", "container_error"}
+        for _, door, session_id, _ in by_type.values():
+            assert door == "internal"
+            assert session_id is None
+
+        err_payload_raw = by_type["container_error"][3]
+        assert "secret-pw-777" not in err_payload_raw
+        assert "SuperSecret777" not in err_payload_raw
+        err_payload = json.loads(err_payload_raw)
+        assert err_payload["operation"] == "inject"
+        assert err_payload["container_id"] == CID
+    finally:
+        conn.close()
