@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Alerts{% endblock %}
+{% block content %}
+<h1>Alerts</h1>
+<p class="filters">
+  <a href="/alerts">all</a>
+  <a href="/alerts?severity=high">high</a>
+  <a href="/alerts?severity=medium">medium</a>
+  <a href="/alerts?severity=low">low</a>
+</p>
+<div hx-get="/partials/alerts{% if severity %}?severity={{ severity|urlencode }}{% endif %}" hx-trigger="every 5s" hx-swap="innerHTML">
+  {% include "_alerts_table.html" %}
+</div>
+{% endblock %}

@@ -1,54 +1,150 @@
 # Observability (owner: Karim)
 
-Reads every event from the Redis stream `events` and saves it in `sessions.db`.
+Observation records everything that happens, from outside the decoy, and turns it
+into labels, alerts and a dashboard. It has four small programs and one database.
 
-## What is in sessions.db
-
-| Table | Holds |
-|---|---|
-| `events` | Every valid event, exactly as sent (one row per `event_id`) |
-| `dead_letters` | Messages that were not valid events, kept with the error |
-| `seen_ledger` | What each attacker identity has been shown: pages (with status code and redirect) and files or folders listed or read over SSH |
-
-Only ingest writes this file. Everyone else reads it.
-
-## Run it
-
-```bash
-docker compose up -d redis ingest            # ingest saves to the sessions-data volume
-uv run python -m observability.gen_events    # send the demo "attack" story
-uv run python -m observability.gen_events --scenario scan
+```
+ proxies, registry, controller, Brain
+            │  events                       Brain: profiles, actions
+            ▼                                        │
+      Redis stream "events" ◄── labeller ──┐         │
+            │       ▲                      │         │
+            │       └── callback ◄─ internet         │
+            ▼                                        ▼
+         ingest ───────────────► sessions.db ◄──── (profiles, actions streams)
+                                      │
+                                      ▼
+                                  dashboard (read only)
 ```
 
-Without Docker for ingest: `uv run python -m observability.ingest`
-(settings: `REDIS_URL`, `SESSIONS_DB`).
+| Program | Run it with | What it does |
+|---|---|---|
+| **ingest** | `python -m observability.ingest` | Reads the streams `events`, `profiles` and `actions` and saves them in `sessions.db`. Builds the seen-ledger, the sessions table, the honeytoken registry and the alerts. It is the **only** program that writes the database. |
+| **labeller** (compose name: `rules`) | `python -m observability.labeller` | Labels attacker events with a MITRE technique, a goal and a confidence, and publishes an `event_labelled` event. |
+| **callback** | `uvicorn observability.callback:app` | The URL a planted honeytoken calls when it is used outside the decoy. Publishes `honeytoken_used`. |
+| **dashboard** | `uvicorn observability.dashboard:app` | A read-only web view of `sessions.db`. |
 
-Look inside the database (ask the running container, do not copy the file: SQLite
-keeps recent writes in `sessions.db-wal`, so a copy of `sessions.db` alone has no tables):
+## Run everything
+
+```bash
+docker compose up -d --build redis ingest rules callback dashboard
+uv run python -m observability.gen_events --scenario attack    # the demo story
+uv run python -m observability.gen_events --scenario scan      # internet noise
+```
+Open http://127.0.0.1:8200 for the dashboard. The callback listens on
+http://127.0.0.1:8201 . The dashboard has **no login**, so keep it on a private
+network. Compose binds both to 127.0.0.1.
+
+Look inside the database without the dashboard:
 
 ```bash
 docker compose exec ingest python -c "
 import sqlite3
 c = sqlite3.connect('/data/sessions.db')
-print(c.execute('select type, count(*) from events group by type').fetchall())
-print('dead letters:', c.execute('select count(*) from dead_letters').fetchone())
-for r in c.execute('select kind, path, status_code from seen_ledger'): print(r)
+for r in c.execute('select severity, kind, title from alerts order by id'): print(r)
 "
 ```
+(After `docker compose stop ingest`, a clean shutdown also leaves everything in the single
+file `sessions.db`, so `docker compose cp` of that one file works.)
+
+## What is in sessions.db
+
+| Table | Holds |
+|---|---|
+| `events` | Every valid event as sent, including labels (`event_labelled`). One row per `event_id`. |
+| `dead_letters` | Messages that were not valid, with the stream they came from and the error. |
+| `seen_ledger` | What each attacker identity has been shown: pages (with status code and redirect) and the files or folders its commands listed or read. |
+| `sessions` | One row per session: who, from where, container, start, end and why it ended. |
+| `profiles` | The Brain's profiles, newest last. |
+| `actions` | The Brain's proposed actions. |
+| `honeytokens` | Every planted token: its id, kind, where it was planted, and for which attacker. |
+| `alerts` | What the SOC should look at (below). |
+
+## Labels: the rules
+
+`rules.py` is a table of rules. Each says: when the attacker's text looks like this,
+it is technique T, it points to goal G, and I am this sure (weight w).
+
+- Rules for the same goal combine as independent evidence: `1 - (1-w1)(1-w2)...`.
+- The goal with the highest confidence wins. A tie goes to `credential_hunting`,
+  then `data_theft`, `reconnaissance`, `unknown`.
+- The Brain turns the per-event confidences into the profile confidence and merges
+  it with its LLM score. The rules do not.
+- Rules scan at most 4096 characters of text. URL encoding is undone first.
+
+Check the rules against the hand-labelled answer key:
+
+```bash
+uv run python -m observability.rules_report
+```
+It prints precision, recall and F1 per goal and a confusion matrix. To add a rule,
+add one `_rule(...)` line to `rules.py`, add the commands it should catch to
+`rules_key.py` (labelled by hand, as an analyst would), and run the report and the
+tests. A rule that creates a wrong label makes `test_rules.py` fail.
+
+## Alerts
+
+Alerts never end a session. Severity follows the plan.
+
+| Severity | When |
+|---|---|
+| low | A session started or ended. A brute-force IP was blocked. |
+| medium | A planted honeytoken file was read. A generated credential was used on the door that issued it. Container capacity was refused more than 3 times in an hour. |
+| high | A generated credential was used on the **other** door. A planted token called back. |
+| (any) | The Brain asked for it with `flag_for_soc` and a severity. |
+
+The same alert is saved once (it has a `dedupe_key`).
+
+## Honeytokens: how Mahmoud and Karen's side plug in
+
+- The generated `/.env` credential needs nothing: ingest registers it from
+  `credential_issued` as token `cred-<identity_id>`.
+- For a token planted in a file, the injector publishes a `honeytoken_planted` event
+  **before** the attacker can reach the file:
+
+  ```json
+  {"door": "internal", "type": "honeytoken_planted", "session_id": "...", "identity_id": "...",
+   "payload": {"token_id": "awskey-1a2b3c4d", "kind": "aws_key", "path": "/home/deploy/.aws/credentials"}}
+  ```
+  `token_id` is 6 to 64 characters from `A-Z a-z 0-9 _ -`. Reading that file raises a
+  medium alert.
+- To learn when a token is used **outside** the decoy, put the URL
+  `http://<callback host>/t/<token_id>` where the token's user will call it. A request
+  to that URL raises a high alert for the right attacker and session. An unknown token
+  raises nothing, so scanners cannot flood the SOC.
 
 ## Tests
 
-`uv run pytest observability`. One test talks to a real Redis and is skipped when
-none is reachable (start one with `docker compose up -d redis`).
+```bash
+uv run ruff check . && uv run ruff format --check .
+env -u REDIS_URL uv run pytest observability
+```
+Some tests talk to a real Redis and are skipped when none answers. Start one with
+`docker compose up -d redis` to run them.
 
-## Known limits (Phase 1)
+## Safety rules the code follows
 
-- An event without an `identity_id` is stored but never enters a ledger. A makes
-  `identity_id` present on every event in Phase 2.
-- The ledger records a path exactly as the attacker typed it. `abs_path` is filled
-  only when it can be worked out (an absolute path, or a relative one with `cwd`).
-  `~` paths and relative paths without `cwd` stay unresolved.
-- Only these SSH commands add ledger rows: ls, dir, vdir, tree, du, find, cat, tac,
-  nl, less, more, head, tail, strings, xxd, od, file, stat, bat, grep, egrep,
-  fgrep, rg (also behind sudo, pipes and `;`). Other commands, `cd` tracking and
-  command output are not covered yet.
+- Only ingest writes `sessions.db`. The dashboard opens it read-only.
+- Attacker text is data. Pages escape it, and the dashboard's Content-Security-Policy
+  forbids inline scripts. Passwords are never shown (the `password` field is dropped,
+  and password values in captured POST bodies are replaced with `***`).
+- The callback service answers nothing but an empty 204, limits requests per address,
+  and has no documentation page.
+- A message that cannot be read is kept as a dead letter. Nothing is dropped silently.
+
+## Known limits
+
+- An event without an `identity_id` is stored but never enters a ledger. The Edge
+  leaves it empty on pre-login probes on purpose.
+- The ledger records a path as the attacker typed it. A full path is kept only when it
+  can be worked out. `~` paths and relative paths without `cwd` stay unresolved, and
+  honeytoken matching then compares the ending of the path (a few extra medium alerts,
+  never a missed one).
+- Only the listed read and list commands add ledger rows. `cd` tracking and command
+  output are not covered, and a command can hide from the rules (see
+  `eval/REDTEAM_CASES.md`).
+- The rules scan the first 4096 characters, so padding a command beyond that hides it.
+- Three coverage gaps are listed on purpose in the answer key (`docker ps`, `ping`,
+  `nslookup`).
+- The dashboard has no login and no data retention. `sessions.db` grows until someone
+  clears it.
