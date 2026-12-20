@@ -32,5 +32,15 @@ services:
     volumes:
       - sessions-data:/data
 
+  rules:
+    build:
+      context: .
+      dockerfile: observability/Dockerfile
+    command: ["python", "-m", "observability.labeller"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - redis
+      
 volumes:
   sessions-data:
