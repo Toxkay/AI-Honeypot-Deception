@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 
 from brain.contracts import (
-    HONEYTOKEN_PLACEHOLDER,
     ArtifactType,
     GeneratedArtifact,
     HoneytokenKind,
@@ -18,18 +17,18 @@ ACTIVE_FILE_ARTIFACT_TYPES: tuple[ArtifactType, ...] = tuple(
 _ACTIVE_TYPE_VALUES = frozenset(t.value for t in ACTIVE_FILE_ARTIFACT_TYPES)
 ALLOWED_LOGIN_USERS = frozenset({"deploy", "admin", "backup"})
 
+# Credential-bearing fallback types and the exact honeytoken_kind each template supports.
+HONEYTOKEN_FALLBACK_KINDS: dict[ArtifactType, HoneytokenKind] = {
+    ArtifactType.AWS_CREDENTIALS: HoneytokenKind.AWS_KEY,
+    ArtifactType.ENV_BACKUP: HoneytokenKind.INTERNAL_API_KEY,
+    ArtifactType.SSH_CONFIG_OR_NOTE: HoneytokenKind.DEPLOY_CREDENTIAL,
+    ArtifactType.OPS_SCRIPT: HoneytokenKind.AWS_KEY,
+}
+
 
 def load_fallback_artifacts() -> dict[str, dict[str, dict]]:
     """Load the static runtime fallback artifact catalog from JSON."""
     return json.loads(FALLBACK_ARTIFACTS_FILE.read_text(encoding="utf-8"))
-
-
-def _format_honeytoken_line(artifact_type: ArtifactType, hk: HoneytokenKind) -> str:
-    if artifact_type == ArtifactType.CUSTOMER_INVOICE_EXPORT:
-        return f"# export-token: {HONEYTOKEN_PLACEHOLDER}\n"
-    if artifact_type == ArtifactType.BACKUP_MANIFEST_OR_LOG:
-        return f"# archive-token ({hk.value}): {HONEYTOKEN_PLACEHOLDER}\n"
-    return f"\n# {hk.value}: {HONEYTOKEN_PLACEHOLDER}\n"
 
 
 def get_fallback_artifact(
@@ -61,15 +60,18 @@ def get_fallback_artifact(
 
     catalog = load_fallback_artifacts()
     variants = catalog[at.value]
-    if hk is not None and "honeytoken" in variants:
+    if hk is not None:
+        if "honeytoken" not in variants:
+            raise ValueError(f"{at.value!r} has no honeytoken fallback variant")
+        expected_hk = variants["honeytoken"].get("honeytoken_kind")
+        if expected_hk != hk.value:
+            raise ValueError(
+                f"honeytoken_kind {hk.value!r} does not match {at.value!r} "
+                f"fallback (expected {expected_hk!r})"
+            )
         data = copy.deepcopy(variants["honeytoken"])
     else:
         data = copy.deepcopy(variants["default"])
-
-    if hk is not None:
-        data["honeytoken_kind"] = hk.value
-        if HONEYTOKEN_PLACEHOLDER not in data["content"]:
-            data["content"] = data["content"] + _format_honeytoken_line(at, hk)
 
     if login_user is not None and data["target_path"].startswith("/home/deploy/"):
         data["target_path"] = data["target_path"].replace(
