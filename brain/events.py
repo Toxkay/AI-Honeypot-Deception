@@ -7,6 +7,7 @@ never include prompt text, model output, raw error messages, or attacker text.
 
 import logging
 import os
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -29,6 +30,8 @@ ERROR_KINDS = frozenset(
 _sink: Callable[[str], None] | None = None
 _redis = None
 _redis_url: str | None = None
+REDIS_BACKOFF_S = 30.0
+_redis_backoff_until: float = 0.0
 
 
 def set_sink(sink: Callable[[str], None] | None) -> None:
@@ -38,10 +41,11 @@ def set_sink(sink: Callable[[str], None] | None) -> None:
 
 
 def reset_redis() -> None:
-    """Clear the cached Redis client (used in tests)."""
-    global _redis, _redis_url
+    """Clear the cached Redis client and backoff state (used in tests)."""
+    global _redis, _redis_url, _redis_backoff_until
     _redis = None
     _redis_url = None
+    _redis_backoff_until = 0.0
 
 
 def classify_error_kind(error: str | None) -> str | None:
@@ -98,18 +102,25 @@ def build_llm_call_event(
 
 
 def _publish_redis(data: str) -> None:
-    global _redis, _redis_url
+    global _redis, _redis_url, _redis_backoff_until
     url = os.getenv("REDIS_URL", "").strip()
     if not url:
         return
-    if _redis is None or _redis_url != url:
-        import redis  # lazy import: only needed when REDIS_URL is set
+    if time.monotonic() < _redis_backoff_until:
+        return
+    try:
+        if _redis is None or _redis_url != url:
+            import redis  # lazy import: only needed when REDIS_URL is set
 
-        _redis = redis.Redis.from_url(
-            url, decode_responses=True, socket_timeout=2, socket_connect_timeout=2
-        )
-        _redis_url = url
-    _redis.xadd(STREAM, {"data": data})
+            _redis = redis.Redis.from_url(
+                url, decode_responses=True, socket_timeout=2, socket_connect_timeout=2
+            )
+            _redis_url = url
+        _redis.xadd(STREAM, {"data": data})
+        _redis_backoff_until = 0.0
+    except Exception:
+        _redis_backoff_until = time.monotonic() + REDIS_BACKOFF_S
+        raise
 
 
 def emit_llm_call(
@@ -118,17 +129,18 @@ def emit_llm_call(
     *,
     session_id: str | None = None,
     identity_id: str | None = None,
-) -> Event:
+) -> Event | None:
     """Validate and emit one `llm_call` event to the `events` stream. Never raises."""
-    event = build_llm_call_event(
-        task,
-        result,
-        session_id=session_id,
-        identity_id=identity_id,
-    )
-    serialized = event.model_dump_json()
     try:
+        event = build_llm_call_event(
+            task,
+            result,
+            session_id=session_id,
+            identity_id=identity_id,
+        )
+        serialized = event.model_dump_json()
         (_sink or _publish_redis)(serialized)
+        return event
     except Exception as exc:  # noqa: BLE001 - observability must never break LLM calls
         log.warning("could not publish llm_call event: %s", exc)
-    return event
+        return None
