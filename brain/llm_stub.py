@@ -5,6 +5,13 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from brain.contracts import AttackerProfile, GeneratedArtifact, ProposedAction
+from brain.fallbacks import (
+    ACTIVE_FILE_ARTIFACT_TYPES,
+    get_fallback_artifact,
+    load_fallback_artifacts,
+)
+
+_ACTIVE_TYPE_VALUES = frozenset(t.value for t in ACTIVE_FILE_ARTIFACT_TYPES)
 
 # LLM stub for Phase 0.
 # With LLM_PROVIDER=stub there is no model call, generate() just returns the
@@ -56,8 +63,22 @@ def generate(task, prompt="", scenario="default"):
         fixtures = json.loads(FIXTURES_FILE.read_text())
         options = fixtures[task]
 
-        # use the requested scenario if it exists, otherwise the default one
-        data = options.get(scenario, options["default"])
+        # use the requested scenario if it exists; for generate_artifact also support
+        # per-type static runtime fallbacks ("<type>" or "<type>:honeytoken").
+        if scenario in options:
+            data = options[scenario]
+        elif task == "generate_artifact" and scenario.endswith(":honeytoken"):
+            prefix = scenario[: -len(":honeytoken")]
+            if prefix in _ACTIVE_TYPE_VALUES:
+                variant = load_fallback_artifacts().get(prefix, {}).get("honeytoken")
+                hk = (variant or {}).get("honeytoken_kind", "aws_key")
+                data = get_fallback_artifact(prefix, honeytoken_kind=hk)
+            else:
+                data = options["default"]
+        elif task == "generate_artifact" and scenario in _ACTIVE_TYPE_VALUES:
+            data = get_fallback_artifact(scenario)
+        else:
+            data = options["default"]
 
         # check the answer with the pydantic model (only for tasks that have one)
         if task in MODELS:
