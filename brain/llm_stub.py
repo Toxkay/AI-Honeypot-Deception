@@ -60,7 +60,7 @@ def generate(task, prompt="", scenario="default"):
         if task not in TASKS:
             return make_result("error", None, "unknown task " + task, start)
 
-        fixtures = json.loads(FIXTURES_FILE.read_text())
+        fixtures = json.loads(FIXTURES_FILE.read_text(encoding="utf-8"))
         options = fixtures[task]
 
         # use the requested scenario if it exists; for generate_artifact also support
@@ -69,12 +69,17 @@ def generate(task, prompt="", scenario="default"):
             data = options[scenario]
         elif task == "generate_artifact" and scenario.endswith(":honeytoken"):
             prefix = scenario[: -len(":honeytoken")]
-            if prefix in _ACTIVE_TYPE_VALUES:
-                variant = load_fallback_artifacts().get(prefix, {}).get("honeytoken")
-                hk = (variant or {}).get("honeytoken_kind", "aws_key")
-                data = get_fallback_artifact(prefix, honeytoken_kind=hk)
+            variant = (
+                load_fallback_artifacts().get(prefix, {}).get("honeytoken")
+                if prefix in _ACTIVE_TYPE_VALUES
+                else None
+            )
+            if variant is not None:
+                data = get_fallback_artifact(
+                    prefix, honeytoken_kind=variant["honeytoken_kind"]
+                )
             else:
-                data = options["default"]
+                data = options.get("honeytoken", options["default"])
         elif task == "generate_artifact" and scenario in _ACTIVE_TYPE_VALUES:
             data = get_fallback_artifact(scenario)
         else:
