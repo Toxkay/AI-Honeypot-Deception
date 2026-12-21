@@ -1,0 +1,34 @@
+{% from "_macros.html" import alert_table %}
+<section class="cards">
+  <div class="card"><span class="n">{{ counts.live }}</span>live sessions</div>
+  <div class="card"><span class="n">{{ counts.sessions }}</span>sessions</div>
+  <div class="card"><span class="n">{{ counts.events }}</span>events</div>
+  <div class="card sev-high"><span class="n">{{ severity_counts.high }}</span>high alerts</div>
+  <div class="card sev-medium"><span class="n">{{ severity_counts.medium }}</span>medium alerts</div>
+  <div class="card sev-low"><span class="n">{{ severity_counts.low }}</span>low alerts</div>
+  {% if counts.dead_letters %}<div class="card warn"><span class="n">{{ counts.dead_letters }}</span>dead letters</div>{% endif %}
+</section>
+
+<h2>Sessions</h2>
+<table>
+  <thead><tr><th>Started</th><th>Session</th><th>From</th><th>User</th><th>Door</th><th>Goal</th><th>Alerts</th><th>State</th></tr></thead>
+  <tbody>
+  {% for s in sessions %}
+    <tr>
+      <td>{{ s.started_at|short_ts }}</td>
+      <td><a href="/sessions/{{ s.session_id|pathseg }}">{{ s.session_id }}</a></td>
+      <td>{{ s.src_ip }}</td>
+      <td>{{ s.username }}</td>
+      <td>{{ s.door }}</td>
+      <td>{% if s.goal %}{{ s.goal }} ({{ "%.2f"|format(s.confidence) }}){% else %}-{% endif %}</td>
+      <td>{{ s.alert_count }}</td>
+      <td>{% if s.ended_at %}ended ({{ s.end_reason }}){% else %}live{% endif %}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="8" class="empty">No sessions yet.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<h2>Newest alerts</h2>
+{{ alert_table(alerts) }}

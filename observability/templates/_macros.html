@@ -1,0 +1,18 @@
+{% macro alert_table(alerts) %}
+<table>
+  <thead><tr><th>Time</th><th>Severity</th><th>What</th><th>Detail</th><th>Session</th></tr></thead>
+  <tbody>
+  {% for a in alerts %}
+    <tr>
+      <td>{{ a.ts|short_ts }}</td>
+      <td><span class="sev sev-{{ a.severity }}">{{ a.severity }}</span></td>
+      <td>{{ a.title }}</td>
+      <td class="detail">{{ a.detail }}</td>
+      <td>{% if a.session_id %}<a href="/sessions/{{ a.session_id|pathseg }}">{{ a.session_id }}</a>{% else %}-{% endif %}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5" class="empty">No alerts.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}

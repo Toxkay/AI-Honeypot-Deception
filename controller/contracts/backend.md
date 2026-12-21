@@ -163,16 +163,18 @@ Answers from D's contract:
 | `schema_version` | `"1.0"` (a string) |  |
 | `type` | one of D's allowed types only |  |
 
-D's allowed `type` list contains exactly two Backend events:
+D's allowed `type` list contains four Backend events:
 
 | `type` | When | Payload |
 | --- | --- | --- |
 | `container_allocated` | After `allocate` succeeds | `container_id`, `reused` |
 | `container_destroyed` | After delete | `container_id`, `diff_saved` |
+| `container_error` | When `destroy`, `save_diff`, `refill`, `inject`, `credentials` or `sync_status` fails | `container_id`, `operation`, `message` (sanitized, max 200 chars; never holds secrets or attacker paths) |
+| `container_resources` | Periodic snapshot for each allocated, running container (every `RESOURCES_INTERVAL_SECONDS`, default 30, min 5) | `container_id`, `cpu_pct`, `mem_bytes`, `disk_bytes`, `processes` |
 
 Without `REDIS_URL`, events are only logged. A Redis failure never fails the request.
 
-**OPEN, ask D:** v0.1 also wanted `container.injected`, `container.resources`, `container.diff_saved` and `container.error`. They are not in D's list. Option 1: D adds types (a reviewed PR that bumps `schema_version`). Option 2: those stay as log lines only. **Proposal:** option 2 for now, except ask D to add `container_error` and `container_injected` if the dashboard needs them.
+`container_error` and `container_resources` are now published to Redis (D added them to `common/EVENTS.md`). `container.injected` and `container.diff_saved` remain log lines only.
 
 **Q7 answered:** the seen-ledger is built from proxy events, so the Backend emits nothing for it.
 
@@ -182,7 +184,7 @@ Without `REDIS_URL`, events are only logged. A Redis failure never fails the req
 - Profile caps: 2 CPU, 1 GiB RAM, 512 processes, 5 GiB disk. The Docker stand-in applies CPU, memory and PIDs only.
 - Idle (15 min) and hard cap (2 h) are enforced by A's proxies, which call `destroy`. Fixed bait logins (`bait_fixed`) get a shorter cap of 30 min in the proxy. **Q6 answered: yes**, the controller also enforces the 2 h cap as a backstop, and it does not need to know the login kind.
 - Maximum number of containers: **2** (`limits.max_containers` in A's `gate.yaml`). The controller enforces the same number as a second check, read from the env var `MAX_CONTAINERS` (default 2). At the limit, `allocate` returns `pool_empty`. Warm pool containers do not count.
-- Incus settings: `POOL_SIZE` (warm containers, default 2) and `MAX_SESSION_SECONDS` (backstop, default 7200, minimum 60).
+- Incus settings: `POOL_SIZE` (warm containers, default 2), `MAX_SESSION_SECONDS` (backstop, default 7200, minimum 60), and `RESOURCES_INTERVAL_SECONDS` (periodic `container_resources` snapshot interval, default 30, minimum 5).
 - Base image: **Debian 12** (matches C's Universe: `alex-app01` runs Debian 12). Default `DECOY_IMAGE` in the code is `debian:12`.
 
 ## 8. Questions and status
