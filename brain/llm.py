@@ -22,13 +22,24 @@ DEFAULT_API_URL = "https://api.openai.com/v1/chat/completions"
 DEFAULT_TIMEOUT_S = 30.0
 PROVIDERS = ("stub", "ollama", "api")
 
-# Starting per-task timeouts (seconds). Replace after measuring final prompts on H1.
+# Per-task timeouts (seconds), tuned from warm H1 (qwen3:8b, think=false, v1 prompts + slim schemas)
+# measurements in brain/MODEL_TESTING.md (~2x headroom for live tasks, ~3x/15s floor for post-session summary).
 TASK_TIMEOUTS_S: dict[str, float] = {
-    "profile_update": 5.0,
-    "propose_action": 5.0,
-    "generate_artifact": 10.0,
-    "reason_unlabelled": 5.0,
-    "soc_summary": 60.0,
+    "profile_update": 4.0,
+    "propose_action": 4.0,
+    "generate_artifact": 26.0,
+    "reason_unlabelled": 4.0,
+    "soc_summary": 15.0,
+}
+
+DEFAULT_MAX_TOKENS = 512
+# Per-task output token caps (num_predict) to prevent runaway repetition loops on local models.
+TASK_MAX_TOKENS: dict[str, int] = {
+    "profile_update": 256,
+    "propose_action": 256,
+    "generate_artifact": 768,
+    "reason_unlabelled": 192,
+    "soc_summary": 512,
 }
 
 # Circuit breaker and cache settings (placeholder values per BRAIN.md / Semester 1 plan).
@@ -79,6 +90,10 @@ def _cache_set(key: tuple[str, str, str, str], value: tuple[dict, str]) -> None:
 
 def _get_timeout_s(task: str) -> float:
     return TASK_TIMEOUTS_S.get(task, DEFAULT_TIMEOUT_S)
+
+
+def _get_max_tokens(task: str) -> int:
+    return TASK_MAX_TOKENS.get(task, DEFAULT_MAX_TOKENS)
 
 
 def _is_circuit_open(provider: str) -> bool:
@@ -398,10 +413,13 @@ def _call_ollama(
             "stream": False,
             "think": False,
             "keep_alive": keep_alive,
-            "options": {"temperature": 0.1},
+            "options": {
+                "temperature": 0.1,
+                "num_predict": _get_max_tokens(task),
+                "repeat_penalty": 1.15,
+            },
         }
-        if schema is not None:
-            payload["format"] = schema.model_json_schema()
+        payload["format"] = schema.model_json_schema() if schema is not None else "json"
         body = _http_post_json(url, payload, timeout_s=timeout_s, transport=transport)
         return (body.get("message") or {}).get("content") or ""
 

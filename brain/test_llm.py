@@ -371,3 +371,45 @@ def test_unexpected_exception_is_caught_and_never_raises(monkeypatch):
     assert result["status"] == "error"
     assert result["data"] is None
     assert "boom" in result["error"]
+
+
+def test_task_timeouts_and_max_tokens_cover_all_tasks():
+    assert set(llm.TASK_TIMEOUTS_S.keys()) == set(llm.TASKS)
+    assert set(llm.TASK_MAX_TOKENS.keys()) == set(llm.TASKS)
+    assert all(v > 0 for v in llm.TASK_TIMEOUTS_S.values())
+    assert all(v > 0 for v in llm.TASK_MAX_TOKENS.values())
+
+
+def test_ollama_provider_sends_num_predict_repeat_penalty_and_json_format_without_schema(
+    monkeypatch,
+):
+    seen_request = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_request["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "technique_id": "T1083",
+                            "goal_hint": "reconnaissance",
+                            "confidence": 0.8,
+                        }
+                    )
+                }
+            },
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    result = generate("reason_unlabelled", "find /opt -name '*.bak'", None)
+    assert result["status"] == "ok"
+    assert seen_request["body"]["format"] == "json"
+    assert (
+        seen_request["body"]["options"]["num_predict"]
+        == llm.TASK_MAX_TOKENS["reason_unlabelled"]
+    )
+    assert seen_request["body"]["options"]["repeat_penalty"] == 1.15

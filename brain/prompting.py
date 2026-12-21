@@ -93,7 +93,9 @@ def build_prompt(
     system_prompt, prompt_version = load_prompt_template(task, version=version)
     parts: list[str] = []
     if context is not None:
-        context_json = json.dumps(context, ensure_ascii=True, indent=2, default=str)
+        context_json = json.dumps(
+            context, ensure_ascii=True, separators=(",", ":"), default=str
+        )
         parts.append(f"Context:\n{context_json}")
     if attacker_data is not None:
         data_block, _ = wrap_untrusted_data(attacker_data, max_chars=max_data_chars)

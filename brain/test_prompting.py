@@ -106,15 +106,15 @@ def test_build_generate_artifact_prompt_includes_c_inputs():
         world_state_slice=world_state_slice,
     )
     for expected in (
-        '"domain": "both"',
-        '"skill_level": "high"',
-        '"actor_type": "human"',
-        '"confidence": 0.8',
-        '"action": "plant_honeytoken"',
-        '"rationale": "Plant S3 key in unseen path."',
-        '"login_user": "deploy"',
+        '"domain":"both"',
+        '"skill_level":"high"',
+        '"actor_type":"human"',
+        '"confidence":0.8',
+        '"action":"plant_honeytoken"',
+        '"rationale":"Plant S3 key in unseen path."',
+        '"login_user":"deploy"',
         '"Vessara"',
-        '"last_sync_at": "2026-12-03T06:00:00Z"',
+        '"last_sync_at":"2026-12-03T06:00:00Z"',
         '"frozen_paths"',
     ):
         assert expected in built["user"]
@@ -319,3 +319,8 @@ def test_deterministic_profile_fields_reject_invalid_llm_confidence():
         apply_deterministic_profile_fields(
             missing_conf, events_seen=4, rule_confidence=0.6
         )
+
+
+def test_build_prompt_uses_compact_context_json():
+    built = build_prompt("profile_update", context={"a": 1, "b": [2, 3]})
+    assert '{"a":1,"b":[2,3]}' in built["user"]

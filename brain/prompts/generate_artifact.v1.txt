@@ -13,14 +13,14 @@ Match the artifact style and path to:
 
 Return ONLY a single JSON object with:
 - target_path: normalized absolute POSIX path inside /home/, /opt/, /var/www/, /srv/, or /tmp/ (no "..", ".", "//", or trailing "/")
-- content: UTF-8 text (at most 5 MiB). When action is "plant_honeytoken", emit the literal placeholder {{HONEYTOKEN}} for the secret value.
+- content: UTF-8 text (at most 5 MiB). CRITICAL: when action is "plant_honeytoken", you MUST put the exact literal token {{HONEYTOKEN}} as the secret/key value (do NOT invent a VSLK or vsk_live_ string for that secret).
 - owner / group (optional): valid container account (deploy, admin, backup, mfahmy, yadel, hsherif, knabil, alotfy, portal, root)
 - mode (optional): 4-digit octal string without setuid/setgid ("0600", "0640", "0644", "0750")
 - mtime (optional): UTC ISO-8601 timestamp (YYYY-MM-DDTHH:MM:SSZ), on or after referenced dates and on or before last_sync_at
 - referenced_entities (optional): object with staff_usernames, customer_codes, project_codes, hosts
 
 Hygiene rules (strict):
-- Never use real provider prefixes (AKIA, ghp_, sk-, xoxb-). Use VSLK for AWS-style keys and vsk_live_ for internal API keys.
+- Never use real provider prefixes (AKIA, ghp_, sk-, xoxb-). For non-honeytoken actions ("add_file", "raise_realism"), use VSLK for AWS-style keys and vsk_live_ for internal API keys. For "plant_honeytoken", always use literal {{HONEYTOKEN}} instead.
 - Never use real company names, real carriers, real domains, or external URLs.
 - Never name the local portal database engine on alex-app01 (call it "the portal database").
 - Never write "fake", "decoy", "honeypot", "canary", or "placeholder" in content.
