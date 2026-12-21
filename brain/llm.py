@@ -1,7 +1,9 @@
 import copy
 import hashlib
 import json
+import logging
 import os
+import re
 import time
 from collections import OrderedDict
 
@@ -48,8 +50,9 @@ CIRCUIT_COOLDOWN_S = 60.0
 MAX_CACHE_SIZE = 256
 
 # In-memory bounded response cache and per-provider circuit breaker state.
-_CACHE: OrderedDict[tuple[str, str, str, str], tuple[dict, str]] = OrderedDict()
+_CACHE: OrderedDict[tuple[str, ...], tuple[dict, str]] = OrderedDict()
 _CIRCUIT_STATE: dict[str, dict[str, float | int]] = {}
+_NONCE_MARKER_RE = re.compile(r"<<<(END_)?UNTRUSTED_DATA_[0-9a-f]{16}>>>")
 
 
 def clear_cache() -> None:
@@ -68,20 +71,40 @@ def reset_runtime_state() -> None:
     reset_circuit_breaker()
 
 
+def _normalize_prompt_for_cache(prompt: str) -> str:
+    """Strip per-call random nonce hex so identical attacker inputs hit the cache."""
+    return _NONCE_MARKER_RE.sub(r"<<<\1UNTRUSTED_DATA>>>", prompt)
+
+
+def _resolve_model_id(provider: str) -> str:
+    if provider == "ollama":
+        return (
+            os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
+            or DEFAULT_OLLAMA_MODEL
+        )
+    if provider == "api":
+        return os.environ.get("API_MODEL", "").strip() or "unconfigured"
+    return provider
+
+
 def _cache_key(
     task: str,
     prompt: str,
     prompt_version: str,
     system_prompt: str | None = None,
     schema: type[BaseModel] | None = None,
-) -> tuple[str, str, str, str]:
-    combined = f"{system_prompt or ''}\x00{prompt}"
+    *,
+    provider: str = "",
+    model_id: str = "",
+) -> tuple[str, ...]:
+    normalized = _normalize_prompt_for_cache(prompt)
+    combined = f"{system_prompt or ''}\x00{normalized}"
     prompt_hash = hashlib.sha256(combined.encode("utf-8")).hexdigest()
     schema_name = schema.__qualname__ if schema is not None else ""
-    return (task, prompt_version, schema_name, prompt_hash)
+    return (provider, model_id, task, prompt_version, schema_name, prompt_hash)
 
 
-def _cache_set(key: tuple[str, str, str, str], value: tuple[dict, str]) -> None:
+def _cache_set(key: tuple[str, ...], value: tuple[dict, str]) -> None:
     _CACHE[key] = value
     _CACHE.move_to_end(key)
     while len(_CACHE) > MAX_CACHE_SIZE:
@@ -346,7 +369,15 @@ def _call_with_retry(
             _record_success(source)
             if validated is not None:
                 _cache_set(
-                    _cache_key(task, prompt, prompt_version, system_prompt, schema),
+                    _cache_key(
+                        task,
+                        prompt,
+                        prompt_version,
+                        system_prompt,
+                        schema,
+                        provider=source,
+                        model_id=model_id,
+                    ),
                     (copy.deepcopy(validated), model_id),
                 )
             return make_result(
@@ -489,6 +520,7 @@ def _call_api(
             "model": model_id,
             "messages": messages,
             "temperature": 0.1,
+            "max_tokens": _get_max_tokens(task),
             "response_format": {"type": "json_object"},
         }
         body = _http_post_json(
@@ -565,8 +597,15 @@ def _run_generate(
 
     # For real providers, check response cache and circuit breaker first.
     if provider != "stub":
+        model_id = _resolve_model_id(provider)
         cache_key = _cache_key(
-            task, prompt, prompt_version, system_prompt, effective_schema
+            task,
+            prompt,
+            prompt_version,
+            system_prompt,
+            effective_schema,
+            provider=provider,
+            model_id=model_id,
         )
         cached = _CACHE.get(cache_key)
         if cached is not None:
@@ -585,12 +624,6 @@ def _run_generate(
                 )
 
         if _is_circuit_open(provider):
-            model_id = (
-                os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
-                or DEFAULT_OLLAMA_MODEL
-                if provider == "ollama"
-                else os.environ.get("API_MODEL", "").strip() or "unconfigured"
-            )
             return _fallback_result(
                 task,
                 effective_schema,
@@ -654,10 +687,13 @@ def generate(
             start=start,
         )
 
-    emit_llm_call(
-        task,
-        result,
-        session_id=session_id,
-        identity_id=identity_id,
-    )
+    try:
+        emit_llm_call(
+            task,
+            result,
+            session_id=session_id,
+            identity_id=identity_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - generate must never raise
+        logging.getLogger("brain.llm").warning("emit_llm_call failed: %s", exc)
     return result
