@@ -197,3 +197,39 @@ def test_redis_publish_uses_events_stream_and_data_field(monkeypatch):
     ev = Event.model_validate_json(fields["data"])
     assert ev.type == EventType.LLM_CALL
     assert ev.session_id == "s1"
+
+
+def test_generate_never_raises_on_invalid_session_id(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "stub")
+    result = llm.generate(
+        "profile_update",
+        "test",
+        AttackerProfile,
+        session_id=123,  # type: ignore[arg-type]
+    )
+    assert result["status"] == "ok"
+    assert result["data"] is not None
+
+
+def test_redis_publish_backs_off_after_failure(monkeypatch):
+    attempts = 0
+
+    class FailingRedis:
+        def xadd(self, stream: str, fields: dict[str, str]) -> str:
+            nonlocal attempts
+            attempts += 1
+            raise ConnectionError("redis unreachable")
+
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6379/0")
+    monkeypatch.setattr(events, "_redis", FailingRedis())
+    monkeypatch.setattr(events, "_redis_url", "redis://127.0.0.1:6379/0")
+    monkeypatch.setenv("LLM_PROVIDER", "stub")
+
+    llm.generate("profile_update", "test", AttackerProfile)
+    llm.generate("profile_update", "test", AttackerProfile)
+    assert attempts == 1
+
+    # Once backoff expires, the next call tries Redis again.
+    events._redis_backoff_until = 0.0
+    llm.generate("profile_update", "test", AttackerProfile)
+    assert attempts == 2

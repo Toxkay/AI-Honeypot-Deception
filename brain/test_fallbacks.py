@@ -10,6 +10,7 @@ from brain import llm
 from brain.contracts import ArtifactType, GeneratedArtifact, HoneytokenKind
 from brain.fallbacks import (
     ACTIVE_FILE_ARTIFACT_TYPES,
+    HONEYTOKEN_FALLBACK_KINDS,
     get_fallback_artifact,
     load_fallback_artifacts,
 )
@@ -142,13 +143,27 @@ def test_hygiene_key_formats_and_date_bounds():
             assert founded <= d <= last_sync, f"{label} out-of-range date {raw_d}"
 
 
-@pytest.mark.parametrize("artifact_type", ACTIVE_FILE_ARTIFACT_TYPES)
-def test_honeytoken_kind_embeds_placeholder_for_every_type(artifact_type):
-    hk = HoneytokenKind.INTERNAL_API_KEY
+@pytest.mark.parametrize(
+    ("artifact_type", "hk"), list(HONEYTOKEN_FALLBACK_KINDS.items())
+)
+def test_supported_honeytoken_fallbacks_embed_placeholder(artifact_type, hk):
     art = get_fallback_artifact(artifact_type, honeytoken_kind=hk)
     validated = GeneratedArtifact.model_validate(art)
     assert validated.honeytoken_kind == hk
     assert "{{HONEYTOKEN}}" in validated.content
+
+
+def test_mismatched_or_unsupported_honeytoken_kind_raises():
+    with pytest.raises(ValueError, match="does not match"):
+        get_fallback_artifact(
+            ArtifactType.AWS_CREDENTIALS,
+            honeytoken_kind=HoneytokenKind.INTERNAL_API_KEY,
+        )
+    with pytest.raises(ValueError, match="has no honeytoken fallback variant"):
+        get_fallback_artifact(
+            ArtifactType.INTERNAL_NOTE,
+            honeytoken_kind=HoneytokenKind.AWS_KEY,
+        )
 
 
 def test_login_user_rewrites_home_deploy_and_rejects_invalid_user():
@@ -182,8 +197,14 @@ def test_llm_generate_stub_and_ollama_fallback_support_per_type_scenarios(
         "generate_artifact", "", scenario=f"{artifact_type.value}:honeytoken"
     )
     assert ht_res["status"] == "ok"
-    assert ht_res["data"]["artifact_type"] == artifact_type.value
-    assert ht_res["data"]["honeytoken_kind"] is not None
+    if artifact_type in HONEYTOKEN_FALLBACK_KINDS:
+        assert ht_res["data"]["artifact_type"] == artifact_type.value
+        assert (
+            ht_res["data"]["honeytoken_kind"]
+            == HONEYTOKEN_FALLBACK_KINDS[artifact_type].value
+        )
+    else:
+        assert ht_res["data"]["honeytoken_kind"] is not None
     assert "{{HONEYTOKEN}}" in ht_res["data"]["content"]
 
     def fail_connect(request: httpx.Request) -> httpx.Response:

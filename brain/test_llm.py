@@ -413,3 +413,115 @@ def test_ollama_provider_sends_num_predict_repeat_penalty_and_json_format_withou
         == llm.TASK_MAX_TOKENS["reason_unlabelled"]
     )
     assert seen_request["body"]["options"]["repeat_penalty"] == 1.15
+
+
+def test_cache_hits_across_different_random_nonce_boundaries(monkeypatch):
+    from brain.prompting import LLM_OUTPUT_SCHEMAS, build_prompt
+
+    calls = 0
+    slim_profile = {
+        "actor_type": "human",
+        "goal": "credential_hunting",
+        "target_keywords": ["aws"],
+        "skill_level": "medium",
+        "domain": "network",
+        "environment": "linux_server",
+        "confidence": 0.8,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200, json={"message": {"content": json.dumps(slim_profile)}}
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    p1 = build_prompt("profile_update", attacker_data=[{"command": "cat ~/.aws/creds"}])
+    p2 = build_prompt("profile_update", attacker_data=[{"command": "cat ~/.aws/creds"}])
+    assert p1["user"] != p2["user"]
+
+    r1 = generate(
+        "profile_update",
+        p1["user"],
+        LLM_OUTPUT_SCHEMAS["profile_update"],
+        prompt_version=p1["prompt_version"],
+        system_prompt=p1["system"],
+    )
+    r2 = generate(
+        "profile_update",
+        p2["user"],
+        LLM_OUTPUT_SCHEMAS["profile_update"],
+        prompt_version=p2["prompt_version"],
+        system_prompt=p2["system"],
+    )
+    assert calls == 1
+    assert r1["source"] == "ollama"
+    assert r2["source"] == "cache"
+    assert r2["data"] == r1["data"]
+
+
+def test_cache_key_separates_provider_and_model(monkeypatch):
+    k1 = llm._cache_key("profile_update", "p", "1.0", provider="ollama", model_id="m1")
+    k2 = llm._cache_key("profile_update", "p", "1.0", provider="ollama", model_id="m2")
+    k3 = llm._cache_key("profile_update", "p", "1.0", provider="api", model_id="m1")
+    assert len({k1, k2, k3}) == 3
+
+    calls = 0
+    valid_profile = {
+        "schema_version": "0.2",
+        "actor_type": "human",
+        "goal": "credential_hunting",
+        "target_keywords": ["aws"],
+        "skill_level": "medium",
+        "domain": "network",
+        "environment": "linux_server",
+        "confidence": 0.8,
+        "events_seen": 3,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200, json={"message": {"content": json.dumps(valid_profile)}}
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3:8b")
+    r1 = generate("profile_update", "same prompt", AttackerProfile)
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3:4b")
+    r2 = generate("profile_update", "same prompt", AttackerProfile)
+    assert calls == 2
+    assert r1["source"] == "ollama"
+    assert r2["source"] == "ollama"
+    assert r2["model_id"] == "qwen3:4b"
+
+
+def test_api_provider_sends_max_tokens(monkeypatch):
+    seen_body = {}
+    valid_action = {
+        "schema_version": "0.2",
+        "action": "flag_for_soc",
+        "severity": "high",
+        "rationale": "Honeytoken used.",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_body.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(valid_action)}}]},
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "api")
+    monkeypatch.setenv("API_KEY", "test-key")
+    monkeypatch.setenv("API_MODEL", "gemini-3.5-flash-lite")
+
+    result = generate("propose_action", "profile here", ProposedAction)
+    assert result["status"] == "ok"
+    assert seen_body["max_tokens"] == llm.TASK_MAX_TOKENS["propose_action"]
