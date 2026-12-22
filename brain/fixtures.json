@@ -1,7 +1,7 @@
 {
   "profile_update": {
     "default": {
-      "schema_version": "0.1",
+      "schema_version": "0.2",
       "actor_type": "human",
       "goal": "credential_hunting",
       "target_keywords": ["aws", ".ssh", "database"],
@@ -12,7 +12,7 @@
       "events_seen": 4
     },
     "recon": {
-      "schema_version": "0.1",
+      "schema_version": "0.2",
       "actor_type": "bot",
       "goal": "reconnaissance",
       "target_keywords": ["whoami", "uname", "network"],
@@ -25,20 +25,57 @@
   },
   "propose_action": {
     "default": {
-      "schema_version": "0.1",
+      "schema_version": "0.2",
       "action": "add_file",
+      "artifact_type": "aws_credentials",
       "rationale": "Attacker is looking for cloud credentials and has not checked the home directory yet."
     },
+    "flag": {
+      "schema_version": "0.2",
+      "action": "flag_for_soc",
+      "severity": "high",
+      "rationale": "Honeytoken credential was used on the second door, so alert the SOC."
+    },
     "honeytoken": {
-      "schema_version": "0.1",
+      "schema_version": "0.2",
       "action": "plant_honeytoken",
+      "artifact_type": "aws_credentials",
       "rationale": "Credential hunter, so plant a registered key in a path he has not seen."
     }
   },
   "generate_artifact": {
     "default": {
-      "filename": ".env.backup",
-      "content": "APP_ENV=production\nDB_HOST=10.0.4.12\nDB_USER=reporting_ro\nDB_PASSWORD=Qx7mRt29LpVz4N\n"
+      "schema_version": "0.2",
+      "artifact_type": "aws_credentials",
+      "target_path": "/home/deploy/.aws/credentials",
+      "content": "[default]\n# nightly backup upload (alex-app01 -> vessara-backups-alex)\naws_access_key_id = VSLK7QXM2LDN4VPR8TJC\naws_secret_access_key = vjASde5KgyNdHocfCBeqfLCd5MhpRRNdMNAdpcL7\nregion = eu-central-1\nbackup_bucket = vessara-backups-alex\nbackup_prefix = nightly/alex-app01/\n",
+      "owner": "deploy",
+      "group": "deploy",
+      "mode": "0600",
+      "mtime": "2026-11-21T08:14:00Z",
+      "referenced_entities": {
+        "staff_usernames": ["yadel"],
+        "customer_codes": [],
+        "project_codes": ["VSP-2026-01"],
+        "hosts": ["alex-app01.corp.vessara.com"]
+      }
+    },
+    "honeytoken": {
+      "schema_version": "0.2",
+      "artifact_type": "aws_credentials",
+      "target_path": "/home/deploy/.aws/credentials",
+      "content": "[default]\n# nightly backup upload (alex-app01 -> vessara-backups-alex)\naws_access_key_id = {{HONEYTOKEN}}\naws_secret_access_key = vjASde5KgyNdHocfCBeqfLCd5MhpRRNdMNAdpcL7\nregion = eu-central-1\nbackup_bucket = vessara-backups-alex\nbackup_prefix = nightly/alex-app01/\n",
+      "honeytoken_kind": "aws_key",
+      "owner": "deploy",
+      "group": "deploy",
+      "mode": "0600",
+      "mtime": "2026-11-21T08:14:00Z",
+      "referenced_entities": {
+        "staff_usernames": ["yadel"],
+        "customer_codes": [],
+        "project_codes": ["VSP-2026-01"],
+        "hosts": ["alex-app01.corp.vessara.com"]
+      }
     }
   },
   "reason_unlabelled": {
