@@ -521,9 +521,7 @@ class IncusBackend:
                 "last_sync_at": datetime.now(UTC).strftime(SYNC_UTC_FORMAT),
             }
             portal_gid = _resolve_id(name, "g", "portal")
-            with tempfile.NamedTemporaryFile(
-                "w", encoding="utf-8", delete=False
-            ) as f:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
                 tmp_path = f.name
                 f.write(json.dumps(payload, indent=2) + "\n")
             _incus(
