@@ -7,6 +7,7 @@ no init system, no sshd, no real isolation. Never use it for cage tests.
 import base64
 import io
 import json
+import logging
 import os
 import posixpath
 import re
@@ -35,6 +36,7 @@ from ..paths import is_container_id, validate_path
 
 LABEL_MANAGED = "honey.managed"
 LABEL_IDENTITY = "honey.identity_id"
+log = logging.getLogger("backend.docker")
 
 
 def build_tar(
@@ -180,6 +182,7 @@ class DockerBackend:
             network=self.network,
         )
         c.reload()
+        log.info("skipping sync_status refresh on docker stand-in for %s", container_id)
         emit(
             "container.allocated",
             identity_id,

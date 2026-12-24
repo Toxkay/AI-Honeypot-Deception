@@ -60,7 +60,7 @@ The Universe describes a **read-only reporting mirror** of the ERP on `alex-db01
 | --- | --- | --- |
 | Portal app | `/opt/portal` | **PROPOSAL**, C owns the app |
 | Portal database | `/opt/portal/data/portal.db` | **PROPOSAL.** Say "the portal database" everywhere. **Never name the engine** in a file name, config or note (Universe rule 8), so the engine can change. A neutral `.db` name is fine; `.sqlite` is not. |
-| Sync-status file | `/opt/portal/data/sync_status.json` | **OPEN Q8.** The dashboard reads its "last sync" time from a static file. C names path and format. |
+| Sync-status file | `/opt/portal/data/sync_status.json` | **ANSWERED & BUILT (Q8/L9).** `0644 root:portal`; refreshed by B's controller on `allocate` with `reused == false`, updating `last_sync_at` to UTC `…Z` while preserving `source_host` and `status`. |
 | App owner | a dedicated `portal` user (no login shell) | **PROPOSAL**, C to decide |
 | Health check | `GET /healthz` returns plain `ok` | In C's routes. The controller uses it to decide that a container is ready. |
 
@@ -144,7 +144,7 @@ Rules (all enforced by the backend, from the Phase 0 spike):
 | L6 | Full list of web paths | C | **ANSWERED** (section 4) |
 | L7 | Timezone | B, C | **ANSWERED: UTC** |
 | L8 | Is there a `.env`-style file on the container disk? | C | **OPEN** (section 3) |
-| L9 | Sync-status file path, format and who refreshes it (Backend Q8) | C | **OPEN** |
+| L9 | Sync-status file path, format and who refreshes it (Backend Q8) | C | **ANSWERED & BUILT:** `/opt/portal/data/sync_status.json` (`0644 root:portal`), refreshed by B's controller on `allocate` with `reused == false` (UTC `…Z` `last_sync_at`). |
 
 ## Change log
 
