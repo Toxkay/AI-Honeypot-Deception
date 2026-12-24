@@ -244,11 +244,22 @@ def apply_deterministic_artifact_fields(
             )
         data["artifact_type"] = expected
     if honeytoken_kind is not None:
-        data["honeytoken_kind"] = (
+        expected_hk = (
             honeytoken_kind.value
             if isinstance(honeytoken_kind, HoneytokenKind)
             else honeytoken_kind
         )
+        if (
+            data.get("honeytoken_kind") is not None
+            and data["honeytoken_kind"] != expected_hk
+        ):
+            raise ValueError(
+                f"honeytoken_kind mismatch: expected {expected_hk!r}, "
+                f"got {data['honeytoken_kind']!r}"
+            )
+        data["honeytoken_kind"] = expected_hk
+    elif data.get("honeytoken_kind") is not None:
+        raise ValueError(f"unexpected honeytoken_kind: {data['honeytoken_kind']!r}")
     return GeneratedArtifact.model_validate(data).model_dump(mode="json")
 
 

@@ -220,6 +220,18 @@ def test_deterministic_action_and_artifact_fields_accept_slim_output():
             {**slim_artifact, "artifact_type": "internal_note"},
             artifact_type="aws_credentials",
         )
+    with pytest.raises(ValueError, match="honeytoken_kind mismatch"):
+        apply_deterministic_artifact_fields(
+            {**slim_artifact, "honeytoken_kind": "internal_api_key"},
+            artifact_type="aws_credentials",
+            honeytoken_kind="aws_key",
+        )
+    with pytest.raises(ValueError, match="unexpected honeytoken_kind"):
+        apply_deterministic_artifact_fields(
+            {**slim_artifact, "honeytoken_kind": "aws_key"},
+            artifact_type="aws_credentials",
+            honeytoken_kind=None,
+        )
 
 
 def test_generate_sends_system_prompt_and_slim_schema(monkeypatch):

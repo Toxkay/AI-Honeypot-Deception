@@ -24,13 +24,14 @@ from brain.fallbacks import (
 # return the same shape of result so the rest of the system does not change.
 
 FIXTURES_FILE = Path(__file__).parent / "fixtures.json"
-_FIXTURES_CACHE: tuple[tuple[Path, int], dict] | None = None
+_FIXTURES_CACHE: tuple[tuple[Path, int, int], dict] | None = None
 
 
 def _load_fixtures() -> dict:
     global _FIXTURES_CACHE
     path = FIXTURES_FILE.resolve()
-    key = (path, path.stat().st_mtime_ns)
+    st = path.stat()
+    key = (path, st.st_mtime_ns, st.st_size)
     if _FIXTURES_CACHE is None or _FIXTURES_CACHE[0] != key:
         _FIXTURES_CACHE = (key, json.loads(path.read_text(encoding="utf-8")))
     return _FIXTURES_CACHE[1]

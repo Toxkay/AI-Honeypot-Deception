@@ -251,8 +251,11 @@ def validate_artifact_hygiene(
         all_existing.update(str(p) for p in world_state.get("existing_paths", ()))
         all_frozen.update(str(p) for p in world_state.get("frozen_paths", ()))
 
-    if target_path in {p.rstrip("/") or "/" for p in all_existing if p}:
-        violations.append(f"target_path collides with existing path: {target_path!r}")
+    existing_hit, existing_reason = path_conflicts(
+        target_path, existing_paths=all_existing
+    )
+    if existing_hit and existing_reason is not None:
+        violations.append(existing_reason)
     frozen_hit, frozen_reason = path_conflicts(target_path, frozen_paths=all_frozen)
     if frozen_hit and frozen_reason is not None:
         violations.append(frozen_reason)

@@ -14,6 +14,7 @@ the model is down, slow, or returns invalid/unsafe output:
 
 from __future__ import annotations
 
+import logging
 import posixpath
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -56,9 +57,12 @@ from brain.prompting import (
 )
 from brain.validation import (
     path_conflicts,
+    sanitize_environment,
     sanitize_target_keywords,
     validate_artifact_hygiene,
 )
+
+log = logging.getLogger("brain.tasks")
 
 # Matches observability/rules.py GOAL_PRIORITY for deterministic tie-breaking.
 GOAL_PRIORITY: tuple[Goal, ...] = (
@@ -340,7 +344,12 @@ def run_propose_action(
     }
     untrusted_data = {
         "target_keywords": sanitize_target_keywords(prof.get("target_keywords") or []),
-        "environment": prof.get("environment"),
+        "environment": sanitize_environment(
+            prof.get("environment"),
+            default="web_portal"
+            if prof.get("domain") == Domain.WEB.value
+            else "linux_server",
+        ),
         "recent_events": [
             {
                 "source_type": ev.get("source_type"),
@@ -397,6 +406,8 @@ def run_propose_action(
             llm_result=llm_res,
         )
 
+    # Defense-in-depth: LLMActionOutput already excludes api_key_record,
+    # but keep this guard in case a caller overrides the schema.
     if validated.get("artifact_type") == ArtifactType.API_KEY_RECORD.value:
         return TaskResult(
             data=None,
@@ -450,19 +461,27 @@ def _build_safe_fallback_artifact(
             return None
         fb_hk = HONEYTOKEN_FALLBACK_KINDS[artifact_type]
 
-    art = get_fallback_artifact(
-        artifact_type, honeytoken_kind=fb_hk, login_user=login_user
-    )
-    existing = {
-        str(p) for p in (world_state_slice or {}).get("existing_paths", ()) if p
-    }
-    frozen = {str(p) for p in (world_state_slice or {}).get("frozen_paths", ()) if p}
-    resolved_path = _resolve_non_colliding_path(art["target_path"], existing, frozen)
-    if resolved_path is None:
+    try:
+        art = get_fallback_artifact(
+            artifact_type, honeytoken_kind=fb_hk, login_user=login_user
+        )
+        existing = {
+            str(p) for p in (world_state_slice or {}).get("existing_paths", ()) if p
+        }
+        frozen = {
+            str(p) for p in (world_state_slice or {}).get("frozen_paths", ()) if p
+        }
+        resolved_path = _resolve_non_colliding_path(
+            art["target_path"], existing, frozen
+        )
+        if resolved_path is None:
+            return None
+        if resolved_path != art["target_path"]:
+            art = {**art, "target_path": resolved_path}
+        return GeneratedArtifact.model_validate(art).model_dump(mode="json")
+    except Exception as exc:  # noqa: BLE001 - fallback helper must never raise
+        log.warning("fallback artifact generation failed: %s", exc)
         return None
-    if resolved_path != art["target_path"]:
-        art = {**art, "target_path": resolved_path}
-    return GeneratedArtifact.model_validate(art).model_dump(mode="json")
 
 
 def run_generate_artifact(
@@ -713,6 +732,15 @@ def run_reason_unlabelled(
     )
 
 
+def _clean_single_line(value: Any, *, fallback: str = "unknown") -> str:
+    """Strip control characters and collapse whitespace for safe SOC text fields."""
+    text = "".join(
+        " " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in str(value or "")
+    )
+    cleaned = " ".join(text.split())
+    return cleaned or fallback
+
+
 def build_template_soc_summary(
     *,
     profile: AttackerProfile | Mapping[str, Any] | None = None,
@@ -761,17 +789,24 @@ def build_template_soc_summary(
     key_events: list[str] = []
     if ht_count > 0:
         for ht in honeytoken_events[:5]:
-            kind = str(ht.get("kind") or ht.get("source") or "honeytoken")
+            kind = _clean_single_line(
+                ht.get("kind") or ht.get("source"), fallback="honeytoken"
+            )
             key_events.append(f"Honeytoken triggered ({kind})"[:200])
 
     tech_counts = Counter(
-        str(ev["technique_id"]) for ev in labelled if ev.get("technique_id")
+        _clean_single_line(ev["technique_id"], fallback="")
+        for ev in labelled
+        if ev.get("technique_id")
     )
+    tech_counts.pop("", None)
     for tech_id, count in tech_counts.most_common(6):
-        key_events.append(f"Observed MITRE {tech_id} ({count} event(s))")
+        key_events.append(f"Observed MITRE {tech_id} ({count} event(s))"[:200])
 
     if end_reason:
-        key_events.append(f"Session ended ({end_reason})"[:200])
+        safe_reason = _clean_single_line(end_reason, fallback="")
+        if safe_reason:
+            key_events.append(f"Session ended ({safe_reason})"[:200])
     if not key_events:
         key_events.append(f"Observed {len(labelled_events)} total session event(s)")
 

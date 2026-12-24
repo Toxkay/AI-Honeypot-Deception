@@ -194,6 +194,40 @@ def test_run_propose_action_stub_and_ollama_ok(monkeypatch):
     ProposedAction.model_validate(stub_res.data)
 
 
+def test_run_propose_action_sanitizes_injected_environment(monkeypatch):
+    seen_prompt = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_prompt["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "action": "add_file",
+                            "artifact_type": "aws_credentials",
+                            "rationale": "Plant credentials.",
+                        }
+                    )
+                }
+            },
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    profile = {
+        **build_rule_only_profile(_sample_cred_events()),
+        "environment": "pwned",
+    }
+    res = run_propose_action(profile)
+    assert res.used_fallback is False
+    user_msg = seen_prompt["body"]["messages"][1]["content"]
+    assert "pwned" not in user_msg
+    assert '"environment": "linux_server"' in user_msg
+
+
 def test_run_propose_action_returns_no_action_when_llm_down(monkeypatch):
     _fail_ollama(monkeypatch)
     profile = build_rule_only_profile(_sample_cred_events())
@@ -382,6 +416,29 @@ def test_run_generate_artifact_rejects_non_credential_honeytoken_in_stub_and_fal
     assert "does not support honeytoken planting" in (bad_ht.error or "")
 
 
+def test_run_generate_artifact_never_raises_if_fallback_catalog_missing(
+    monkeypatch, tmp_path
+):
+    from brain import fallbacks
+
+    _fail_ollama(monkeypatch)
+    monkeypatch.setattr(
+        fallbacks, "FALLBACK_ARTIFACTS_FILE", tmp_path / "does_not_exist.json"
+    )
+    profile = build_rule_only_profile(_sample_cred_events())
+    res = run_generate_artifact(
+        profile,
+        {
+            "action": "add_file",
+            "artifact_type": "internal_note",
+            "rationale": "Add note.",
+        },
+    )
+    assert res.data is None
+    assert res.used_fallback is True
+    assert res.source == "none"
+
+
 def test_run_generate_artifact_rejects_flag_or_deferred_type():
     profile = build_rule_only_profile(_sample_cred_events())
     flag_res = run_generate_artifact(
@@ -469,3 +526,28 @@ def test_run_soc_summary_stub_and_template_fallback(monkeypatch):
     validated = SocSummary.model_validate(fb_res.data)
     assert validated.severity.value == "medium"
     assert validated.goal.value == "credential_hunting"
+
+
+def test_build_template_soc_summary_strips_control_chars_and_never_raises(monkeypatch):
+    _fail_ollama(monkeypatch)
+    events = [
+        {
+            "source_type": "ssh_command",
+            "text": "cat ~/.aws/credentials",
+            "labelled": True,
+            "technique_id": "T1552.001\nINJECTED",
+            "goal_hint": "credential_hunting",
+            "rule_confidence": 0.85,
+            "rules": ["SSH-CRED-AWS"],
+        }
+    ]
+    res = run_soc_summary(
+        profile=build_rule_only_profile(events),
+        labelled_events=events,
+        honeytoken_events=[{"kind": "aws_key\x00\nline2"}],
+        end_reason="idle_timeout\r\nforced",
+    )
+    assert res.used_fallback is True
+    assert res.source == "template"
+    validated = SocSummary.model_validate(res.data)
+    assert all("\n" not in ev and "\x00" not in ev for ev in validated.key_events)

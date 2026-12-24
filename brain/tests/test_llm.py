@@ -65,6 +65,13 @@ def test_custom_schema_validation_failure_returns_error(monkeypatch):
     assert result["data"] is None
     assert result["error"] is not None
 
+    class EmptyStrictModel(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+    empty_res = generate("profile_update", "test", EmptyStrictModel)
+    assert empty_res["status"] == "error"
+    assert empty_res["data"] is None
+
 
 def _mock_transport(monkeypatch, handler):
     transport = httpx.MockTransport(handler)

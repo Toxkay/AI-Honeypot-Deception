@@ -24,7 +24,7 @@ Output of the `profile_update` task. Unknown fields are rejected.
 | `target_keywords` | list of strings (max 10, 40 characters each) | **yes** | Short words for what the attacker is looking for, for example `aws`, `.ssh`. Never raw attacker text. |
 | `skill_level` | one of `low`, `medium`, `high`, `unknown` | **yes** | How experienced the attacker seems. |
 | `domain` | one of `web`, `network`, `both` | **yes** | Which door the attacker used. |
-| `environment` | string (max 40 characters) | **yes** | What the attacker thinks the host is, for example `linux_server`. Not shown on D's dashboard. |
+| `environment` | string (1 to 40 characters, no control characters) | **yes** | What the attacker thinks the host is, for example `linux_server`. Not shown on D's dashboard. |
 | `confidence` | number from 0 to 1 | **yes** | Lower of the rule score and the LLM score. The decoy starts adapting at about 0.6. |
 | `events_seen` | integer, 0 or more | **yes** | Number of labelled events used to build this profile. Counted by the Brain. |
 
@@ -42,7 +42,7 @@ Output of the `propose_action` task. The LLM only picks one action from the list
 |---|---|---|---|
 | `schema_version` | string | no (defaults to `"0.2"`) | Which version of this contract the action follows. |
 | `action` | one of `add_file`, `plant_honeytoken`, `raise_realism`, `flag_for_soc` | **yes** | What to do next. |
-| `rationale` | string (max 300 characters) | **yes** | Short reason for the choice. Used for logs and the SOC summary. D's dashboard escapes it because the LLM writes it. |
+| `rationale` | string (1 to 300 characters, no control characters) | **yes** | Short reason for the choice. Used for logs and the SOC summary. D's dashboard escapes it because the LLM writes it. |
 | `severity` | one of `low`, `medium`, `high` | only for `flag_for_soc` | How serious the alert is. Rejected on any other action. |
 | `artifact_type` | `ArtifactType` enum (see below) | for `add_file`, `plant_honeytoken`, `raise_realism` | Which artifact template/format to produce. Rejected on `flag_for_soc`. `plant_honeytoken` only accepts credential-bearing types (`aws_credentials`, `env_backup`, `ssh_config_or_note`, `ops_script`, or deferred `api_key_record`). |
 
