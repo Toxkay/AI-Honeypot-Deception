@@ -23,7 +23,7 @@ from brain.validation import (
     validate_artifact_hygiene,
 )
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPANY_JSON = REPO_ROOT / "decoy" / "universe" / "company.json"
 MANIFEST_JSON = REPO_ROOT / "decoy" / "image" / "rootfs_manifest.json"
 

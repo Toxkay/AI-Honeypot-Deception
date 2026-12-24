@@ -79,7 +79,7 @@ def build_llm_call_event(
     identity_id: str | None = None,
 ) -> Event:
     """Build a validated `common.events.Event` for one LLM access-layer call."""
-    # Strict allowlist of payload keys per common/EVENTS.md and brain/BRAIN.md.
+    # Strict allowlist of payload keys per common/EVENTS.md and brain/docs/BRAIN.md.
     payload: dict[str, Any] = {
         "task": task,
         "status": result["status"],

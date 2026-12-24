@@ -186,7 +186,7 @@ def test_message_rejects_naive_timestamp():
         )
 
 
-COMPANY = Path(__file__).parents[1] / "decoy" / "universe" / "company.json"
+COMPANY = Path(__file__).resolve().parents[2] / "decoy" / "universe" / "company.json"
 
 
 def test_artifact_fixture_follows_the_universe():

@@ -5,7 +5,7 @@ from brain.contracts import GeneratedArtifact
 from brain.validation import sanitize_target_keywords, validate_artifact_hygiene
 
 COMPANY_JSON = (
-    Path(__file__).resolve().parent.parent / "decoy" / "universe" / "company.json"
+    Path(__file__).resolve().parents[2] / "decoy" / "universe" / "company.json"
 )
 
 

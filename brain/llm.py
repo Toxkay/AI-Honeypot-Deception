@@ -25,7 +25,7 @@ DEFAULT_TIMEOUT_S = 30.0
 PROVIDERS = ("stub", "ollama", "api")
 
 # Per-task timeouts (seconds), tuned from warm H1 (qwen3:8b, think=false, v1 prompts + slim schemas)
-# measurements in brain/MODEL_TESTING.md (~2x headroom for live tasks, ~3x/15s floor for post-session summary).
+# measurements in brain/docs/MODEL_TESTING.md (~2x headroom for live tasks, ~3x/15s floor for post-session summary).
 TASK_TIMEOUTS_S: dict[str, float] = {
     "profile_update": 4.0,
     "propose_action": 4.0,
@@ -44,7 +44,7 @@ TASK_MAX_TOKENS: dict[str, int] = {
     "soc_summary": 512,
 }
 
-# Circuit breaker and cache settings (placeholder values per BRAIN.md / Semester 1 plan).
+# Circuit breaker and cache settings (placeholder values per brain/docs/BRAIN.md / Semester 1 plan).
 CIRCUIT_FAILURE_THRESHOLD = 3
 CIRCUIT_COOLDOWN_S = 60.0
 MAX_CACHE_SIZE = 256
