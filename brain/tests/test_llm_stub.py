@@ -141,6 +141,27 @@ def test_flag_for_soc_rejects_artifact_type():
         )
 
 
+def test_plant_honeytoken_rejects_non_credential_artifact_types():
+    with pytest.raises(ValidationError):
+        ProposedAction(
+            action="plant_honeytoken",
+            artifact_type=ArtifactType.INTERNAL_NOTE,
+            rationale="cannot plant token in internal_note",
+        )
+    with pytest.raises(ValidationError):
+        ProposedAction(
+            action="add_file",
+            artifact_type=ArtifactType.INTERNAL_NOTE,
+            rationale="   ",
+        )
+    with pytest.raises(ValidationError):
+        ProposedAction(
+            action="add_file",
+            artifact_type=ArtifactType.INTERNAL_NOTE,
+            rationale="bad\nrationale",
+        )
+
+
 def test_generated_artifact_rejects_bad_paths_and_modes():
     base = generate("generate_artifact")["data"]
     with pytest.raises(ValidationError):
@@ -150,15 +171,45 @@ def test_generated_artifact_rejects_bad_paths_and_modes():
             {**base, "target_path": "/home/deploy/../etc/passwd"}
         )
     with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate(
+            {**base, "target_path": "/home/deploy/bad\npath.txt"}
+        )
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate(
+            {**base, "target_path": "/home/deploy/bad\x00path.txt"}
+        )
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate({**base, "content": ""})
+    with pytest.raises(ValidationError):
         GeneratedArtifact.model_validate({**base, "mode": "4755"})
     with pytest.raises(ValidationError):
         GeneratedArtifact.model_validate({**base, "owner": "nobody"})
 
 
-def test_generated_artifact_requires_honeytoken_placeholder():
+def test_generated_artifact_honeytoken_placeholder_rules():
     base = generate("generate_artifact")["data"]
+    # honeytoken_kind set without placeholder -> rejected
     with pytest.raises(ValidationError):
         GeneratedArtifact.model_validate({**base, "honeytoken_kind": "aws_key"})
+    # stray placeholder when honeytoken_kind is None -> rejected (prevents tell)
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate(
+            {**base, "content": "AWS_ACCESS_KEY_ID={{HONEYTOKEN}}\n"}
+        )
+
+
+def test_profile_and_summary_reject_empty_or_control_char_text():
+    profile = generate("profile_update")["data"]
+    with pytest.raises(ValidationError):
+        AttackerProfile.model_validate({**profile, "environment": ""})
+    with pytest.raises(ValidationError):
+        AttackerProfile.model_validate({**profile, "environment": "linux\nserver"})
+
+    summary = generate("soc_summary")["data"]
+    with pytest.raises(ValidationError):
+        SocSummary.model_validate({**summary, "headline": "bad\nheadline"})
+    with pytest.raises(ValidationError):
+        SocSummary.model_validate({**summary, "key_events": ["ok", "bad\x00event"]})
 
 
 def test_messages_carry_session_identity_and_time():

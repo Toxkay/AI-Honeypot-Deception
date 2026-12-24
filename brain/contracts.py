@@ -88,6 +88,22 @@ class ArtifactType(str, Enum):
     API_KEY_RECORD = "api_key_record"
 
 
+# Artifact types that carry credentials and support plant_honeytoken.
+HONEYTOKEN_ARTIFACT_TYPES = frozenset(
+    {
+        ArtifactType.AWS_CREDENTIALS,
+        ArtifactType.ENV_BACKUP,
+        ArtifactType.SSH_CONFIG_OR_NOTE,
+        ArtifactType.OPS_SCRIPT,
+        ArtifactType.API_KEY_RECORD,
+    }
+)
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 class HoneytokenKind(str, Enum):
     AWS_KEY = "aws_key"
     INTERNAL_API_KEY = "internal_api_key"
@@ -104,8 +120,15 @@ class AttackerProfileBase(BaseModel):
     target_keywords: list[Annotated[str, Field(max_length=40)]] = Field(max_length=10)
     skill_level: SkillLevel
     domain: Domain
-    environment: str = Field(max_length=40)
+    environment: str = Field(min_length=1, max_length=40)
     confidence: float = Field(ge=0, le=1)
+
+    @field_validator("environment")
+    @classmethod
+    def validate_environment(cls, v: str) -> str:
+        if not v.strip() or _has_control_chars(v):
+            raise ValueError("environment must be non-empty without control characters")
+        return v
 
 
 class AttackerProfile(AttackerProfileBase):
@@ -119,11 +142,18 @@ class ProposedActionBase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: ActionType
-    rationale: str = Field(max_length=300)
+    rationale: str = Field(min_length=1, max_length=300)
     # only for flag_for_soc: D's dashboard needs it to raise an alert
     severity: Severity | None = None
     # required for add_file, plant_honeytoken, raise_realism; rejected on flag_for_soc
     artifact_type: ArtifactType | None = None
+
+    @field_validator("rationale")
+    @classmethod
+    def validate_rationale(cls, v: str) -> str:
+        if not v.strip() or _has_control_chars(v):
+            raise ValueError("rationale must be non-empty without control characters")
+        return v
 
     @model_validator(mode="after")
     def validate_action_fields(self):
@@ -137,6 +167,13 @@ class ProposedActionBase(BaseModel):
                 raise ValueError("severity is only allowed on flag_for_soc")
             if self.artifact_type is None:
                 raise ValueError(f"{self.action.value} needs an artifact_type")
+            if (
+                self.action == ActionType.PLANT_HONEYTOKEN
+                and self.artifact_type not in HONEYTOKEN_ARTIFACT_TYPES
+            ):
+                raise ValueError(
+                    f"plant_honeytoken does not support artifact_type {self.artifact_type.value!r}"
+                )
         return self
 
 
@@ -159,7 +196,7 @@ class GeneratedArtifactBase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     target_path: str = Field(min_length=2)
-    content: str
+    content: str = Field(min_length=1)
     owner: str | None = None
     group: str | None = None
     mode: str | None = None
@@ -169,6 +206,8 @@ class GeneratedArtifactBase(BaseModel):
     @field_validator("target_path")
     @classmethod
     def validate_target_path(cls, v: str) -> str:
+        if _has_control_chars(v):
+            raise ValueError("target_path must not contain control characters")
         if not v.startswith("/") or v.endswith("/") or "//" in v:
             raise ValueError("target_path must be a normalized absolute POSIX path")
         parts = v.split("/")
@@ -213,12 +252,14 @@ class GeneratedArtifact(GeneratedArtifactBase):
 
     @model_validator(mode="after")
     def validate_honeytoken_placeholder(self):
-        if (
-            self.honeytoken_kind is not None
-            and HONEYTOKEN_PLACEHOLDER not in self.content
-        ):
+        has_placeholder = HONEYTOKEN_PLACEHOLDER in self.content
+        if self.honeytoken_kind is not None and not has_placeholder:
             raise ValueError(
                 f"content must contain {HONEYTOKEN_PLACEHOLDER} when honeytoken_kind is set"
+            )
+        if self.honeytoken_kind is None and has_placeholder:
+            raise ValueError(
+                f"content must not contain {HONEYTOKEN_PLACEHOLDER} when honeytoken_kind is None"
             )
         return self
 
@@ -257,6 +298,23 @@ class SocSummaryBase(BaseModel):
         max_length=15
     )
     severity: Severity
+
+    @field_validator("headline")
+    @classmethod
+    def validate_headline(cls, v: str) -> str:
+        if not v.strip() or _has_control_chars(v):
+            raise ValueError("headline must be non-empty without control characters")
+        return v
+
+    @field_validator("key_events")
+    @classmethod
+    def validate_key_events(cls, items: list[str]) -> list[str]:
+        for item in items:
+            if not item.strip() or _has_control_chars(item):
+                raise ValueError(
+                    "key_events items must be non-empty without control characters"
+                )
+        return items
 
 
 class SocSummary(SocSummaryBase):
