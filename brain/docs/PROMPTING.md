@@ -50,8 +50,8 @@ Because the boundary token is random per call and attacker text is JSON-escaped 
 
 | Task | Slim schema | Code injects (before full validation) | LLM only outputs |
 |---|---|---|---|
-| `profile_update` | `LLMProfileOutput` | `schema_version`, `events_seen`, sanitized `target_keywords`, merged `confidence` | `actor_type`, `goal`, `target_keywords`, `skill_level`, `domain`, `environment`, `confidence` |
-| `propose_action` | `LLMActionOutput` | `schema_version` | `action`, `rationale`, plus `severity` (only on `flag_for_soc`) or `artifact_type` (on the other 3) |
+| `profile_update` | `LLMProfileOutput` | `schema_version`, `events_seen`, sanitized `target_keywords` and `environment`, merged `confidence` | `actor_type`, `goal`, `target_keywords`, `skill_level`, `domain`, `environment`, `confidence` |
+| `propose_action` | `LLMActionOutput` | `schema_version` (schema restricts `artifact_type` to active file types) | `action`, `rationale`, plus `severity` (only on `flag_for_soc`) or `artifact_type` (on the other 3) |
 | `generate_artifact` | `LLMArtifactOutput` | `schema_version`, `artifact_type`, `honeytoken_kind` (when planting) | `target_path`, `content` (optional: `owner`, `group`, `mode`, `mtime`, `referenced_entities`) |
 | `reason_unlabelled` | `LLMUnlabelledOutput` | `schema_version` | `technique_id`, `goal_hint`, `confidence` |
 | `soc_summary` | `LLMSocSummaryOutput` | `schema_version` | `headline`, `goal`, `key_events`, `severity` |
@@ -60,7 +60,7 @@ Because the boundary token is random per call and attacker text is JSON-escaped 
 
 Call these helpers in `brain/prompting.py` (and `brain/validation.py`) after `llm.generate()` returns `status == "ok"`:
 - `apply_deterministic_profile_fields(data, events_seen=..., rule_confidence=...)`
-  Attaches `schema_version = "0.2"`, `events_seen`, sanitizes `target_keywords` (`sanitize_target_keywords()`), and replaces `confidence` with `merge_confidence(rule_confidence, llm_confidence)` (the lower of the two), then validates `AttackerProfile`.
+  Attaches `schema_version = "0.2"`, `events_seen`, sanitizes `target_keywords` (`sanitize_target_keywords()`) and `environment` (`sanitize_environment()`), and replaces `confidence` with `merge_confidence(rule_confidence, llm_confidence)` (the lower of the two), then validates `AttackerProfile`.
 - `apply_deterministic_action_fields(data)`
   Attaches `schema_version = "0.2"`, then validates `ProposedAction`.
 - `apply_deterministic_artifact_fields(data, artifact_type=..., honeytoken_kind=...)`

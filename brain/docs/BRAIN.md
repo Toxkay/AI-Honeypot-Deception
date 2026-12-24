@@ -3,15 +3,15 @@
 Approval: D (streams, profile, action fields, goal values, llm_call) - approved (2026-12-14). C (artifact side) - answers folded in, final review pending.
 
 ## Hardware
-The team runs `LLM_PROVIDER=stub` for now. E tests local LLMs first and picks a hardware profile (H0 to H3) from the results. Teammates download the chosen model only after that. Until then every timeout in the LLM layer is a placeholder.
+The team runs `LLM_PROVIDER=stub` during development. Local baseline **H1 (`qwen3:8b` via Ollama)** is confirmed from benchmarks in `brain/docs/MODEL_TESTING.md`, with **`gemini-3.5-flash-lite` (`api`)** as the demo backup. Per-task timeouts in `brain/llm.py` are tuned from measured H1 warm latencies.
 
 ## What the Brain gets from D
-D confirmed these. Raw text is in the event payload: `command` (SSH), `path` plus `query` (web), `body` (POST).
+D confirmed these (documented in `common/EVENTS.md`). Raw text is in the event payload: `command` (SSH), `path` plus `query` (web), `body` (POST).
 
 | Need | Status |
 |---|---|
 | Raw command or request text | Available now |
-| MITRE technique ID, goal hint, rule confidence (0 to 1) per event, and a marker for events no rule could label | Not built yet. D builds the rules in Phase 2 and agrees the exact payload keys with the Brain then. No new stream. |
+| MITRE technique ID, goal hint, rule confidence (0 to 1) per event, and a marker for events no rule could label | Available now via `event_labelled` events on the `events` stream (`observability/rules.py` and `observability/labeller.py`, PR #21). No new stream. |
 
 ## Profile
 Output of the `profile_update` task. Unknown fields are rejected.
@@ -33,7 +33,7 @@ Output of the `profile_update` task. Unknown fields are rejected.
 - Rule score: events whose goal hint matches the profile goal add up as independent evidence, `1 - (1-c1)(1-c2)...`, then the result is multiplied by (matching events / labelled events). Mixed behaviour therefore scores lower. Code: `brain/confidence.py`.
 - `confidence` = lower of the rule score and the LLM's own score. The Brain does this merge.
 - `events_seen` = labelled events used in this profile. The Brain counts it.
-- To be checked against real data once D's rules exist.
+- Verified against D's rules in `brain/tests/test_confidence.py`.
 
 ## Action
 Output of the `propose_action` task. The LLM only picks one action from the list, and code runs it.
@@ -44,7 +44,7 @@ Output of the `propose_action` task. The LLM only picks one action from the list
 | `action` | one of `add_file`, `plant_honeytoken`, `raise_realism`, `flag_for_soc` | **yes** | What to do next. |
 | `rationale` | string (max 300 characters) | **yes** | Short reason for the choice. Used for logs and the SOC summary. D's dashboard escapes it because the LLM writes it. |
 | `severity` | one of `low`, `medium`, `high` | only for `flag_for_soc` | How serious the alert is. Rejected on any other action. |
-| `artifact_type` | `ArtifactType` enum (see below) | for `add_file`, `plant_honeytoken`, `raise_realism` | Which artifact template/format to produce. Rejected on `flag_for_soc`. |
+| `artifact_type` | `ArtifactType` enum (see below) | for `add_file`, `plant_honeytoken`, `raise_realism` | Which artifact template/format to produce. Rejected on `flag_for_soc`. `plant_honeytoken` only accepts credential-bearing types (`aws_credentials`, `env_backup`, `ssh_config_or_note`, `ops_script`, or deferred `api_key_record`). |
 
 ### `ArtifactType` values
 - Active file types (Phase 1+): `aws_credentials`, `env_backup`, `ssh_config_or_note`, `ops_script`, `internal_note`, `customer_invoice_export`, `backup_manifest_or_log`.
@@ -57,8 +57,8 @@ Output of the `generate_artifact` task. Unknown fields are rejected. Use one `ta
 |---|---|---|---|
 | `schema_version` | string | no (defaults to `"0.2"`) | Which version of this contract the artifact follows. |
 | `artifact_type` | `ArtifactType` | **yes** | Must match the action's `artifact_type`. |
-| `target_path` | string | **yes** | Normalized absolute POSIX path inside `/home/`, `/opt/`, `/var/www/`, `/srv/`, or `/tmp/` (no `..`, `.`, `//`, or trailing `/`). |
-| `content` | string | **yes** | UTF-8 text (at most 5 MiB). When planting a honeytoken, emit the literal placeholder `{{HONEYTOKEN}}`. |
+| `target_path` | string | **yes** | Normalized absolute POSIX path inside `/home/`, `/opt/`, `/var/www/`, `/srv/`, or `/tmp/` (no `..`, `.`, `//`, trailing `/`, or control characters). |
+| `content` | string (non-empty) | **yes** | UTF-8 text (1 B to 5 MiB). When `honeytoken_kind` is set (`plant_honeytoken`), must contain literal `{{HONEYTOKEN}}`; when `honeytoken_kind` is omitted, must NOT contain `{{HONEYTOKEN}}`. |
 | `honeytoken_kind` | one of `aws_key`, `internal_api_key`, `deploy_credential` | when `action == "plant_honeytoken"` | Tells C's injector which token kind to register before substituting `{{HONEYTOKEN}}`. |
 | `owner` | string | no | Valid container account (`deploy`, `admin`, `backup`, `mfahmy`, `yadel`, `hsherif`, `knabil`, `alotfy`, `portal`, `root`). Injector fills defaults if omitted. |
 | `group` | string | no | Same allowed accounts as `owner`. Injector fills defaults if omitted. |
@@ -129,14 +129,14 @@ The Brain sends one `llm_call` event per call to the LLM layer on the `events` s
 ## Rules
 - Models are in brain/contracts.py. Unknown fields are rejected.
 - Every LLM call goes through `generate()` in brain/llm.py. It never raises, it returns a dict with `status` (`ok`, `fallback` or `error`).
-- With `LLM_PROVIDER=stub` the answers come from brain/fixtures.json.
+- With `LLM_PROVIDER=stub` the answers come from `brain/fixtures.json` and `brain/fallback_artifacts.json` (for per-type `generate_artifact` scenarios).
 - Attacker-controlled text is never copied into the profile or action fields. D's dashboard still escapes `rationale` and `target_keywords`.
 - Changing the format means bumping schema_version, via a reviewed PR.
 
 ## Redis Streams
 | Stream | Written by | Read by |
 |---|---|---|
-| events | Brain (`llm_call`) | ingest, rules, dashboard |
+| events | Brain (`llm_call`) | ingest, rules, Brain (reads `event_labelled`), dashboard |
 | profiles | Brain | dashboard, injector |
 | actions | Brain | dashboard, injector |
 

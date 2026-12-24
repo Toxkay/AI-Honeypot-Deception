@@ -190,7 +190,10 @@ def _validate_fixture(
     if schema is None or data is None:
         return data, None
     full_model = MODELS.get(task)
-    if full_model is not None and issubclass(full_model, schema):
+    if full_model is not None and (
+        issubclass(full_model, schema)
+        or set(schema.model_fields).issubset(full_model.model_fields)
+    ):
         full_valid, full_err = _validate_schema(data, full_model)
         if full_err is not None or full_valid is None:
             return None, full_err

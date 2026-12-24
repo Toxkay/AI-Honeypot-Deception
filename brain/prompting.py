@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from brain.confidence import merge_confidence
 from brain.contracts import (
     SCHEMA_VERSION,
+    ActiveFileArtifactType,
     ArtifactType,
     AttackerProfile,
     AttackerProfileBase,
@@ -28,10 +29,16 @@ PROMPTS_DIR = Path(__file__).parent / "prompts"
 DEFAULT_MAX_DATA_CHARS = 4000
 _HEADER_SEPARATOR = "\n---\n"
 
+
+class LLMActionOutput(ProposedActionBase):
+    """Slim action schema for LLM calls: restricts artifact_type to active file types."""
+
+    artifact_type: ActiveFileArtifactType | None = None  # type: ignore[assignment]
+
+
 # Slim LLM-only output schemas (reused directly from contracts.py base models
 # so fields and validators have a single source of truth).
 LLMProfileOutput = AttackerProfileBase
-LLMActionOutput = ProposedActionBase
 LLMArtifactOutput = GeneratedArtifactBase
 LLMUnlabelledOutput = UnlabelledReasoningBase
 LLMSocSummaryOutput = SocSummaryBase

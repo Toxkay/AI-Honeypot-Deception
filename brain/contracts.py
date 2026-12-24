@@ -88,6 +88,18 @@ class ArtifactType(str, Enum):
     API_KEY_RECORD = "api_key_record"
 
 
+class ActiveFileArtifactType(str, Enum):
+    """Active Phase 1/2 file-based artifact types."""
+
+    AWS_CREDENTIALS = "aws_credentials"
+    ENV_BACKUP = "env_backup"
+    SSH_CONFIG_OR_NOTE = "ssh_config_or_note"
+    OPS_SCRIPT = "ops_script"
+    INTERNAL_NOTE = "internal_note"
+    CUSTOMER_INVOICE_EXPORT = "customer_invoice_export"
+    BACKUP_MANIFEST_OR_LOG = "backup_manifest_or_log"
+
+
 # Artifact types that carry credentials and support plant_honeytoken.
 HONEYTOKEN_ARTIFACT_TYPES = frozenset(
     {

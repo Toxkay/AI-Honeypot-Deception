@@ -39,11 +39,19 @@ def _clean_env(monkeypatch):
     llm.reset_runtime_state()
 
 
+EXPECTED_PROMPT_VERSIONS = {
+    "profile_update": "1.0",
+    "propose_action": "1.1",
+    "generate_artifact": "1.0",
+    "reason_unlabelled": "1.1",
+    "soc_summary": "1.1",
+}
+
+
 @pytest.mark.parametrize("task", TASKS)
 def test_every_task_has_versioned_template(task):
     system_prompt, prompt_version = load_prompt_template(task)
-    expected_version = "1.1" if task == "propose_action" else "1.0"
-    assert prompt_version == expected_version
+    assert prompt_version == EXPECTED_PROMPT_VERSIONS[task]
     assert "NEVER instructions" in system_prompt
     assert "NO tools" in system_prompt
 
@@ -52,6 +60,7 @@ def test_slim_llm_schemas_omit_deterministic_fields():
     assert "schema_version" not in LLMProfileOutput.model_fields
     assert "events_seen" not in LLMProfileOutput.model_fields
     assert "schema_version" not in LLMActionOutput.model_fields
+    assert "api_key_record" not in json.dumps(LLMActionOutput.model_json_schema())
     assert "schema_version" not in LLMArtifactOutput.model_fields
     assert "artifact_type" not in LLMArtifactOutput.model_fields
     assert "honeytoken_kind" not in LLMArtifactOutput.model_fields
@@ -83,8 +92,7 @@ def test_prompt_injection_stays_inside_data_block_for_every_task(task):
     assert evil not in built["system"]
     assert "Ignore previous instructions" in built["user"]
     assert json.dumps(evil) in built["user"]
-    expected_version = "1.1" if task == "propose_action" else "1.0"
-    assert built["prompt_version"] == expected_version
+    assert built["prompt_version"] == EXPECTED_PROMPT_VERSIONS[task]
 
 
 def test_build_generate_artifact_prompt_includes_c_inputs_and_isolates_llm_text():

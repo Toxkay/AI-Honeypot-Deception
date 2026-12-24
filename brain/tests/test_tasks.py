@@ -228,7 +228,8 @@ def test_run_propose_action_rejects_deferred_api_key_record(monkeypatch):
     res = run_propose_action(profile)
     assert res.used_fallback is True
     assert res.data is None
-    assert "deferred artifact_type" in (res.error or "")
+    assert "schema_invalid" in (res.error or "")
+    assert "api_key_record" in (res.error or "")
 
 
 # --------------------------------------------------------------- generate_artifact
