@@ -33,6 +33,7 @@ ALLOWED_CONTAINER_ACCOUNTS = frozenset(
 MAX_ARTIFACT_BYTES = 5 * 1024 * 1024  # 5 MiB
 HONEYTOKEN_PLACEHOLDER = "{{HONEYTOKEN}}"
 _MODE_RE = re.compile(r"^0[0-7]{3}$")
+_TECHNIQUE_ID_RE = re.compile(r"^T\d{4}(?:\.\d{3})?$")
 
 
 class ActorType(str, Enum):
@@ -220,6 +221,46 @@ class GeneratedArtifact(GeneratedArtifactBase):
                 f"content must contain {HONEYTOKEN_PLACEHOLDER} when honeytoken_kind is set"
             )
         return self
+
+
+class UnlabelledReasoningBase(BaseModel):
+    """Slim output fields decided by the LLM for reason_unlabelled."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    technique_id: str | None = None
+    goal_hint: Goal
+    confidence: float = Field(ge=0, le=1)
+
+    @field_validator("technique_id")
+    @classmethod
+    def validate_technique_id(cls, v: str | None) -> str | None:
+        if v is not None and not _TECHNIQUE_ID_RE.match(v):
+            raise ValueError(
+                f"technique_id must match MITRE ATT&CK format (e.g. 'T1083' or 'T1552.001'): {v!r}"
+            )
+        return v
+
+
+class UnlabelledReasoning(UnlabelledReasoningBase):
+    schema_version: str = SCHEMA_VERSION
+
+
+class SocSummaryBase(BaseModel):
+    """Slim output fields decided by the LLM for soc_summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    headline: str = Field(min_length=1, max_length=200)
+    goal: Goal
+    key_events: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
+        max_length=15
+    )
+    severity: Severity
+
+
+class SocSummary(SocSummaryBase):
+    schema_version: str = SCHEMA_VERSION
 
 
 class _Message(BaseModel):

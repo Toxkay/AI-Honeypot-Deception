@@ -4,7 +4,13 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from brain.contracts import AttackerProfile, GeneratedArtifact, ProposedAction
+from brain.contracts import (
+    AttackerProfile,
+    GeneratedArtifact,
+    ProposedAction,
+    SocSummary,
+    UnlabelledReasoning,
+)
 from brain.fallbacks import (
     ACTIVE_FILE_ARTIFACT_TYPES,
     get_fallback_artifact,
@@ -34,6 +40,8 @@ MODELS = {
     "profile_update": AttackerProfile,
     "propose_action": ProposedAction,
     "generate_artifact": GeneratedArtifact,
+    "reason_unlabelled": UnlabelledReasoning,
+    "soc_summary": SocSummary,
 }
 
 

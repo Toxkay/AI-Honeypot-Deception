@@ -16,7 +16,12 @@ from brain.contracts import (
     HoneytokenKind,
     ProposedAction,
     ProposedActionBase,
+    SocSummary,
+    SocSummaryBase,
+    UnlabelledReasoning,
+    UnlabelledReasoningBase,
 )
+from brain.validation import sanitize_target_keywords
 
 PROMPTS_DIR = Path(__file__).parent / "prompts"
 DEFAULT_MAX_DATA_CHARS = 4000
@@ -27,11 +32,15 @@ _HEADER_SEPARATOR = "\n---\n"
 LLMProfileOutput = AttackerProfileBase
 LLMActionOutput = ProposedActionBase
 LLMArtifactOutput = GeneratedArtifactBase
+LLMUnlabelledOutput = UnlabelledReasoningBase
+LLMSocSummaryOutput = SocSummaryBase
 
 LLM_OUTPUT_SCHEMAS: dict[str, type[BaseModel]] = {
     "profile_update": LLMProfileOutput,
     "propose_action": LLMActionOutput,
     "generate_artifact": LLMArtifactOutput,
+    "reason_unlabelled": LLMUnlabelledOutput,
+    "soc_summary": LLMSocSummaryOutput,
 }
 
 
@@ -119,11 +128,15 @@ def build_generate_artifact_prompt(
     version: str = "v1",
     max_data_chars: int = DEFAULT_MAX_DATA_CHARS,
 ) -> dict[str, str]:
-    """Build the generate_artifact prompt using all fields required by C."""
+    """Build the generate_artifact prompt using all fields required by C.
+
+    Strictly typed enum/numeric fields stay in trusted Context JSON, while
+    LLM-written free-text fields (target_keywords, environment, rationale) are
+    isolated inside the UNTRUSTED_DATA nonce block to defend against
+    second-order prompt injection.
+    """
     profile_fields = {
         "goal": profile.get("goal"),
-        "target_keywords": profile.get("target_keywords", []),
-        "environment": profile.get("environment"),
         "domain": profile.get("domain"),
         "skill_level": profile.get("skill_level"),
         "actor_type": profile.get("actor_type"),
@@ -131,7 +144,6 @@ def build_generate_artifact_prompt(
     }
     action_fields = {
         "action": action.get("action"),
-        "rationale": action.get("rationale"),
         "artifact_type": action.get("artifact_type"),
     }
     context = {
@@ -141,9 +153,18 @@ def build_generate_artifact_prompt(
         "universe": universe_slice,
         "world_state": world_state_slice,
     }
+    untrusted_payload: dict[str, Any] = {
+        "target_keywords": sanitize_target_keywords(
+            profile.get("target_keywords") or []
+        ),
+        "environment": profile.get("environment"),
+        "rationale": action.get("rationale"),
+    }
+    if attacker_data is not None:
+        untrusted_payload["attacker_data"] = attacker_data
     return build_prompt(
         "generate_artifact",
-        attacker_data=attacker_data,
+        attacker_data=untrusted_payload,
         context=context,
         version=version,
         max_data_chars=max_data_chars,
@@ -157,7 +178,7 @@ def apply_deterministic_profile_fields(
     rule_confidence: float,
     schema_version: str = SCHEMA_VERSION,
 ) -> dict[str, Any]:
-    """Validate LLM profile fields, attach hard-coded headers, and merge confidence."""
+    """Validate LLM profile fields, sanitize keywords, attach headers, and merge confidence."""
     # Validate the LLM-chosen fields first so an invalid confidence (e.g. > 1)
     # is rejected instead of being masked by min(rule_confidence, llm_confidence).
     llm_fields = {
@@ -166,6 +187,7 @@ def apply_deterministic_profile_fields(
     validated_llm = LLMProfileOutput.model_validate(llm_fields)
     data = {
         **validated_llm.model_dump(mode="json"),
+        "target_keywords": sanitize_target_keywords(validated_llm.target_keywords),
         "schema_version": schema_version,
         "events_seen": events_seen,
         "confidence": merge_confidence(rule_confidence, validated_llm.confidence),
@@ -211,3 +233,27 @@ def apply_deterministic_artifact_fields(
             else honeytoken_kind
         )
     return GeneratedArtifact.model_validate(data).model_dump(mode="json")
+
+
+def apply_deterministic_unlabelled_fields(
+    reasoning: dict[str, Any],
+    *,
+    schema_version: str = SCHEMA_VERSION,
+) -> dict[str, Any]:
+    """Attach hard-coded headers and validate the full UnlabelledReasoning contract."""
+    llm_fields = {k: v for k, v in reasoning.items() if k != "schema_version"}
+    validated_llm = LLMUnlabelledOutput.model_validate(llm_fields)
+    data = {**validated_llm.model_dump(mode="json"), "schema_version": schema_version}
+    return UnlabelledReasoning.model_validate(data).model_dump(mode="json")
+
+
+def apply_deterministic_soc_summary_fields(
+    summary: dict[str, Any],
+    *,
+    schema_version: str = SCHEMA_VERSION,
+) -> dict[str, Any]:
+    """Attach hard-coded headers and validate the full SocSummary contract."""
+    llm_fields = {k: v for k, v in summary.items() if k != "schema_version"}
+    validated_llm = LLMSocSummaryOutput.model_validate(llm_fields)
+    data = {**validated_llm.model_dump(mode="json"), "schema_version": schema_version}
+    return SocSummary.model_validate(data).model_dump(mode="json")

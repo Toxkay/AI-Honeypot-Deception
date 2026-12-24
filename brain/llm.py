@@ -48,6 +48,8 @@ TASK_MAX_TOKENS: dict[str, int] = {
 CIRCUIT_FAILURE_THRESHOLD = 3
 CIRCUIT_COOLDOWN_S = 60.0
 MAX_CACHE_SIZE = 256
+# Minimum remaining seconds in the shared deadline budget required to attempt a schema retry.
+MIN_RETRY_BUDGET_S = 0.5
 
 # In-memory bounded response cache and per-provider circuit breaker state.
 _CACHE: OrderedDict[tuple[str, ...], tuple[dict, str]] = OrderedDict()
@@ -327,18 +329,24 @@ def _call_with_retry(
     model_id: str,
     prompt_version: str,
     start: float,
+    timeout_s: float,
     system_prompt: str | None = None,
 ) -> dict:
-    # Send initial prompt; on invalid JSON or schema error, retry once with feedback.
+    # Send initial prompt; on invalid JSON or schema error, retry once within one shared deadline.
     messages: list[dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
     last_error = "provider_error: no response"
+    deadline = start + timeout_s
 
     for attempt in range(2):
+        remaining = deadline - time.perf_counter()
+        if attempt == 1 and remaining < MIN_RETRY_BUDGET_S:
+            break
+        attempt_timeout_s = max(remaining, 0.1) if attempt == 0 else remaining
         try:
-            raw_content = send_messages(messages)
+            raw_content = send_messages(messages, attempt_timeout_s)
         except httpx.TimeoutException as e:
             _record_failure(source)
             return _fallback_result(
@@ -437,7 +445,7 @@ def _call_ollama(
     url = f"{base_url.rstrip('/')}/api/chat"
     timeout_s = _get_timeout_s(task)
 
-    def send_messages(messages: list[dict[str, str]]) -> str:
+    def send_messages(messages: list[dict[str, str]], attempt_timeout_s: float) -> str:
         payload: dict = {
             "model": model_id,
             "messages": messages,
@@ -451,7 +459,9 @@ def _call_ollama(
             },
         }
         payload["format"] = schema.model_json_schema() if schema is not None else "json"
-        body = _http_post_json(url, payload, timeout_s=timeout_s, transport=transport)
+        body = _http_post_json(
+            url, payload, timeout_s=attempt_timeout_s, transport=transport
+        )
         return (body.get("message") or {}).get("content") or ""
 
     return _call_with_retry(
@@ -464,6 +474,7 @@ def _call_ollama(
         model_id=model_id,
         prompt_version=prompt_version,
         start=start,
+        timeout_s=timeout_s,
         system_prompt=system_prompt,
     )
 
@@ -515,7 +526,7 @@ def _call_api(
         "Content-Type": "application/json",
     }
 
-    def send_messages(messages: list[dict[str, str]]) -> str:
+    def send_messages(messages: list[dict[str, str]], attempt_timeout_s: float) -> str:
         payload = {
             "model": model_id,
             "messages": messages,
@@ -527,7 +538,7 @@ def _call_api(
             api_url,
             payload,
             headers=headers,
-            timeout_s=timeout_s,
+            timeout_s=attempt_timeout_s,
             transport=transport,
         )
         choices = body.get("choices") or []
@@ -544,6 +555,7 @@ def _call_api(
         model_id=model_id,
         prompt_version=prompt_version,
         start=start,
+        timeout_s=timeout_s,
         system_prompt=system_prompt,
     )
 

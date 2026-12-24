@@ -75,6 +75,27 @@ Secret hygiene rules: never use real provider prefixes (`AKIA`, `ghp_`, `sk-`, `
   - Universe slice (`company.json`): `identity`, `sites`, `hosts`, `staff`, `service_accounts` (metadata only), `projects`, anchor `customers`, `services`, `cloud`, `timeline`, `patterns`, `vocabulary`, `forbidden`.
   - World State slice (per session): `last_sync_at`, `source_host`, `login_user`, `existing_paths`, `frozen_paths`, `frozen_db_scopes`, `reference_samples`.
 
+## Unlabelled Event Reasoning (`reason_unlabelled`)
+Output of the `reason_unlabelled` task when D's rules could not match an event (`labelled: false`). Unknown fields are rejected.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `schema_version` | string | no (defaults to `"0.2"`) | Which version of this contract the output follows. |
+| `technique_id` | string or `null` | no | Best-matching MITRE ATT&CK technique ID (`T####` or `T####.###`), or `null` if unknown. |
+| `goal_hint` | one of `credential_hunting`, `reconnaissance`, `data_theft`, `unknown` | **yes** | Guessed goal hint for the unlabelled event. |
+| `confidence` | number from 0 to 1 | **yes** | Model confidence in the guess. |
+
+## SOC Summary (`soc_summary`)
+Output of the `soc_summary` task. Unknown fields are rejected.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `schema_version` | string | no (defaults to `"0.2"`) | Which version of this contract the summary follows. |
+| `headline` | string (1 to 200 characters) | **yes** | One-sentence plain-English summary of the session. |
+| `goal` | one of `credential_hunting`, `reconnaissance`, `data_theft`, `unknown` | **yes** | Primary attacker goal observed in the session. |
+| `key_events` | list of strings (max 15, 1 to 200 characters each) | **yes** | Short plain-English timeline highlights. Never raw attacker injection strings. |
+| `severity` | one of `low`, `medium`, `high` | **yes** | Overall session alert severity. |
+
 ## Stream messages
 The profile and the action are wrapped before they go on a stream, so readers know whose they are. The LLM never writes these fields, the Brain code adds them.
 

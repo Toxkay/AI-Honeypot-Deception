@@ -14,6 +14,8 @@ from brain.contracts import (
     GeneratedArtifact,
     ProfileMessage,
     ProposedAction,
+    SocSummary,
+    UnlabelledReasoning,
 )
 from brain.llm_stub import TASKS, generate
 
@@ -59,6 +61,35 @@ def test_artifact_fixtures_match_the_contract():
     for scenario in ["default", "honeytoken"]:
         data = generate("generate_artifact", "test", scenario)["data"]
         GeneratedArtifact.model_validate(data)
+
+
+def test_unlabelled_and_soc_summary_fixtures_and_validators():
+    unlabelled = generate("reason_unlabelled", "test")["data"]
+    UnlabelledReasoning.model_validate(unlabelled)
+    UnlabelledReasoning(
+        technique_id="T1552.001", goal_hint="credential_hunting", confidence=0.8
+    )
+    UnlabelledReasoning(technique_id=None, goal_hint="unknown", confidence=0.0)
+    with pytest.raises(ValidationError):
+        UnlabelledReasoning(
+            technique_id="not-a-mitre-id", goal_hint="unknown", confidence=0.5
+        )
+    with pytest.raises(ValidationError):
+        UnlabelledReasoning(technique_id="T1083", goal_hint="unknown", confidence=1.5)
+
+    summary = generate("soc_summary", "test")["data"]
+    SocSummary.model_validate(summary)
+    with pytest.raises(ValidationError):
+        SocSummary(headline="", goal="unknown", key_events=[], severity="low")
+    with pytest.raises(ValidationError):
+        SocSummary(
+            headline="Too many events",
+            goal="unknown",
+            key_events=[f"e{i}" for i in range(16)],
+            severity="low",
+        )
+    with pytest.raises(ValidationError):
+        SocSummary.model_validate({**summary, "extra_field": "nope"})
 
 
 def test_profile_rejects_confidence_above_one():

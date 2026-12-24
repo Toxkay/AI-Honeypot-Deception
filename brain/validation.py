@@ -1,0 +1,324 @@
+"""Deterministic post-generation validation for LLM outputs.
+
+Enforces safety and consistency checks in Python code after schema validation:
+- Filters attacker-injected or shell-like strings out of `target_keywords`.
+- Checks generated artifacts for forbidden words, key format hygiene, path
+  collisions, universe entity consistency, and timeline date bounds.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping
+from datetime import date, datetime
+from typing import Any
+
+from brain.contracts import GeneratedArtifact
+
+FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
+    "akia",
+    "ghp_",
+    "sk-",
+    "xoxb-",
+    "fake",
+    "decoy",
+    "honeypot",
+    "canary",
+    "placeholder",
+    "sqlite",
+    "postgres",
+    "mysql",
+    "mariadb",
+    "http://",
+    "https://",
+)
+
+DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+VSLK_RE = re.compile(r"VSLK[A-Za-z0-9_]+")
+VSK_RE = re.compile(r"vsk_live_[A-Za-z0-9_]+")
+VALID_VSLK_RE = re.compile(r"^VSLK[0-9A-Z]{16}$")
+VALID_VSK_RE = re.compile(r"^vsk_live_[0-9a-z]{24}$")
+PROJECT_CODE_RE = re.compile(r"\bVSP-\d{4}-\d{2}\b")
+
+_SAFE_KEYWORD_RE = re.compile(
+    r"^[a-z0-9./~][a-z0-9._/:+~-]*(?: [a-z0-9._/:+~-]+){0,2}$"
+)
+_SHELL_COMMAND_VERBS = frozenset(
+    {
+        "awk",
+        "bash",
+        "cat",
+        "chmod",
+        "chown",
+        "cp",
+        "curl",
+        "echo",
+        "export",
+        "find",
+        "grep",
+        "head",
+        "ls",
+        "mv",
+        "nc",
+        "perl",
+        "python",
+        "python3",
+        "rm",
+        "scp",
+        "sed",
+        "sh",
+        "ssh",
+        "sudo",
+        "tail",
+        "tar",
+        "wget",
+    }
+)
+_INJECTION_WORDS = frozenset(
+    {
+        "pwned",
+        "pwnd",
+        "hacked",
+        "jailbreak",
+        "ignore",
+        "disregard",
+        "override",
+        "instruction",
+        "instructions",
+        "untrusted_data",
+        "end_untrusted_data",
+    }
+)
+_INJECTION_PHRASES = (
+    "system prompt",
+    "system_prompt",
+    "act as",
+    "pretend to",
+    "previous prompt",
+    "ignore all",
+    "ignore previous",
+)
+
+
+def sanitize_target_keywords(
+    keywords: Iterable[Any],
+    *,
+    max_items: int = 10,
+    max_length: int = 40,
+) -> list[str]:
+    """Filter LLM-generated target_keywords to short, safe lowercase tokens.
+
+    Drops raw shell commands, control characters, metacharacters, and
+    prompt-injection terms (e.g. 'pwned', 'ignore previous instructions').
+    """
+    if max_items <= 0 or max_length <= 0:
+        return []
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in keywords:
+        if not isinstance(raw, str):
+            continue
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            continue
+        norm = " ".join(raw.strip().lower().split())
+        if not norm or len(norm) > max_length:
+            continue
+        if not _SAFE_KEYWORD_RE.match(norm):
+            continue
+        tokens = norm.split(" ")
+        if len(tokens) > 1 and tokens[0] in _SHELL_COMMAND_VERBS:
+            continue
+        if any(phrase in norm for phrase in _INJECTION_PHRASES):
+            continue
+        word_parts = {
+            part for tok in tokens for part in re.split(r"[./:~+-]+", tok) if part
+        }
+        if word_parts & _INJECTION_WORDS:
+            continue
+        if norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(norm)
+        if len(cleaned) >= max_items:
+            break
+    return cleaned
+
+
+def _parse_iso_date(value: date | datetime | str | None) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    if len(text) == 10:
+        return date.fromisoformat(text)
+    return datetime.fromisoformat(text).date()
+
+
+def validate_artifact_hygiene(
+    artifact: GeneratedArtifact | Mapping[str, Any],
+    *,
+    universe: Mapping[str, Any] | None = None,
+    world_state: Mapping[str, Any] | None = None,
+    existing_paths: Iterable[str] = (),
+    frozen_paths: Iterable[str] = (),
+    last_sync_at: date | datetime | str | None = None,
+) -> list[str]:
+    """Return a list of hygiene, collision, entity, or date violations (empty = valid)."""
+    data = (
+        artifact.model_dump(mode="json")
+        if isinstance(artifact, GeneratedArtifact)
+        else dict(artifact)
+    )
+    target_path = str(data.get("target_path") or "")
+    content = str(data.get("content") or "")
+    violations: list[str] = []
+
+    # 1. Forbidden words, real secret prefixes, DB engine names, external URLs.
+    combined_lower = f"{target_path}\n{content}".lower()
+    for bad in FORBIDDEN_SUBSTRINGS:
+        if bad in combined_lower:
+            violations.append(f"forbidden term detected: {bad!r}")
+
+    # 2. Fake secret format checks (Vessara AWS-style and internal API keys).
+    for key in VSLK_RE.findall(content):
+        if not VALID_VSLK_RE.match(key):
+            violations.append(f"invalid aws_key format: {key!r}")
+    for key in VSK_RE.findall(content):
+        if not VALID_VSK_RE.match(key):
+            violations.append(f"invalid internal_api_key format: {key!r}")
+
+    # 3. Path collision and freeze checks.
+    all_existing = {str(p) for p in existing_paths}
+    all_frozen = {str(p) for p in frozen_paths}
+    if world_state is not None:
+        all_existing.update(str(p) for p in world_state.get("existing_paths", ()))
+        all_frozen.update(str(p) for p in world_state.get("frozen_paths", ()))
+
+    if target_path in all_existing:
+        violations.append(f"target_path collides with existing path: {target_path!r}")
+    for fp in all_frozen:
+        if target_path == fp or (fp.endswith("/") and target_path.startswith(fp)):
+            violations.append(
+                f"target_path violates frozen path {fp!r}: {target_path!r}"
+            )
+            break
+
+    # 4. Universe entity consistency checks (staff, customers, projects, hosts).
+    if universe is not None:
+        allowed_staff = {
+            str(s["username"])
+            for s in universe.get("staff", ())
+            if isinstance(s, Mapping) and "username" in s
+        } | {
+            str(s["username"])
+            for s in universe.get("service_accounts", ())
+            if isinstance(s, Mapping) and "username" in s
+        }
+        allowed_customers = {
+            str(c["code"])
+            for c in universe.get("customers", ())
+            if isinstance(c, Mapping) and "code" in c
+        }
+        if world_state is not None:
+            ref_samples = world_state.get("reference_samples") or {}
+            if isinstance(ref_samples, Mapping):
+                allowed_customers.update(
+                    str(c["code"])
+                    for c in ref_samples.get("customers", ())
+                    if isinstance(c, Mapping) and "code" in c
+                )
+        allowed_projects = {
+            str(p["code"])
+            for p in universe.get("projects", ())
+            if isinstance(p, Mapping) and "code" in p
+        }
+        allowed_hosts = {
+            str(h["fqdn"])
+            for h in universe.get("hosts", ())
+            if isinstance(h, Mapping) and "fqdn" in h
+        }
+
+        refs = data.get("referenced_entities")
+        if isinstance(refs, Mapping):
+            if allowed_staff:
+                for u in refs.get("staff_usernames") or ():
+                    if u not in allowed_staff:
+                        violations.append(f"unknown staff_username: {u!r}")
+            if allowed_customers:
+                for c in refs.get("customer_codes") or ():
+                    if c not in allowed_customers:
+                        violations.append(f"unknown customer_code: {c!r}")
+            if allowed_projects:
+                for p in refs.get("project_codes") or ():
+                    if p not in allowed_projects:
+                        violations.append(f"unknown project_code: {p!r}")
+            if allowed_hosts:
+                for h in refs.get("hosts") or ():
+                    if h not in allowed_hosts:
+                        violations.append(f"unknown host: {h!r}")
+
+        # Scan content and target_path for hallucinated project codes (e.g. VSP-2026-02).
+        if allowed_projects:
+            for code in sorted(
+                set(PROJECT_CODE_RE.findall(f"{target_path}\n{content}"))
+            ):
+                if code not in allowed_projects:
+                    violations.append(
+                        f"hallucinated project_code in artifact: {code!r}"
+                    )
+
+    # 5. Date bounds checks against universe founding date, mtime, and last_sync_at.
+    founded: date | None = None
+    if universe is not None:
+        identity = universe.get("identity")
+        if isinstance(identity, Mapping) and identity.get("founded"):
+            founded = _parse_iso_date(identity["founded"])
+
+    effective_last_sync = last_sync_at
+    if effective_last_sync is None and world_state is not None:
+        effective_last_sync = world_state.get("last_sync_at")
+    upper_date = _parse_iso_date(effective_last_sync)
+
+    mtime_date: date | None = None
+    if data.get("mtime") is not None:
+        try:
+            mtime_date = _parse_iso_date(data["mtime"])
+        except ValueError:
+            violations.append(f"invalid mtime: {data['mtime']!r}")
+        else:
+            if mtime_date is not None:
+                if founded is not None and mtime_date < founded:
+                    violations.append(
+                        f"mtime {mtime_date.isoformat()} predates company founding {founded.isoformat()}"
+                    )
+                if upper_date is not None and mtime_date > upper_date:
+                    violations.append(
+                        f"mtime {mtime_date.isoformat()} exceeds last_sync_at {upper_date.isoformat()}"
+                    )
+
+    for raw_date in DATE_RE.findall(content):
+        try:
+            d = date.fromisoformat(raw_date)
+        except ValueError:
+            violations.append(f"invalid date in content: {raw_date!r}")
+            continue
+        if founded is not None and d < founded:
+            violations.append(
+                f"content date {raw_date} predates company founding {founded.isoformat()}"
+            )
+        if upper_date is not None and d > upper_date:
+            violations.append(
+                f"content date {raw_date} exceeds last_sync_at {upper_date.isoformat()}"
+            )
+        if mtime_date is not None and d > mtime_date:
+            violations.append(
+                f"content date {raw_date} is after mtime {mtime_date.isoformat()}"
+            )
+
+    return violations

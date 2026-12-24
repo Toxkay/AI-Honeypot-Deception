@@ -1,5 +1,4 @@
 import json
-import re
 from datetime import date, datetime
 from pathlib import Path
 
@@ -14,33 +13,19 @@ from brain.fallbacks import (
     get_fallback_artifact,
     load_fallback_artifacts,
 )
+from brain.validation import (
+    DATE_RE,
+    FORBIDDEN_SUBSTRINGS,
+    VALID_VSK_RE,
+    VALID_VSLK_RE,
+    VSK_RE,
+    VSLK_RE,
+    validate_artifact_hygiene,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPANY_JSON = REPO_ROOT / "decoy" / "universe" / "company.json"
 MANIFEST_JSON = REPO_ROOT / "decoy" / "image" / "rootfs_manifest.json"
-
-FORBIDDEN_SUBSTRINGS = (
-    "akia",
-    "ghp_",
-    "sk-",
-    "xoxb-",
-    "fake",
-    "decoy",
-    "honeypot",
-    "canary",
-    "placeholder",
-    "sqlite",
-    "postgres",
-    "mysql",
-    "mariadb",
-    "http://",
-    "https://",
-)
-DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
-VSLK_RE = re.compile(r"VSLK[A-Za-z0-9_]+")
-VSK_RE = re.compile(r"vsk_live_[A-Za-z0-9_]+")
-VALID_VSLK_RE = re.compile(r"^VSLK[0-9A-Z]{16}$")
-VALID_VSK_RE = re.compile(r"^vsk_live_[0-9a-z]{24}$")
 
 
 def _load_base_paths() -> set[str]:
@@ -141,6 +126,14 @@ def test_hygiene_key_formats_and_date_bounds():
         for raw_d in DATE_RE.findall(entry["content"]):
             d = date.fromisoformat(raw_d)
             assert founded <= d <= last_sync, f"{label} out-of-range date {raw_d}"
+
+        violations = validate_artifact_hygiene(
+            entry,
+            universe=company,
+            existing_paths=_load_base_paths(),
+            last_sync_at=manifest["last_sync_at"],
+        )
+        assert violations == [], f"{label} failed runtime hygiene: {violations}"
 
 
 @pytest.mark.parametrize(

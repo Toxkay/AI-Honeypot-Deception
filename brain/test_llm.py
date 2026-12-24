@@ -380,7 +380,7 @@ def test_task_timeouts_and_max_tokens_cover_all_tasks():
     assert all(v > 0 for v in llm.TASK_MAX_TOKENS.values())
 
 
-def test_ollama_provider_sends_num_predict_repeat_penalty_and_json_format_without_schema(
+def test_ollama_provider_sends_num_predict_repeat_penalty_and_schema_format(
     monkeypatch,
 ):
     seen_request = {}
@@ -393,6 +393,7 @@ def test_ollama_provider_sends_num_predict_repeat_penalty_and_json_format_withou
                 "message": {
                     "content": json.dumps(
                         {
+                            "schema_version": "0.2",
                             "technique_id": "T1083",
                             "goal_hint": "reconnaissance",
                             "confidence": 0.8,
@@ -407,12 +408,92 @@ def test_ollama_provider_sends_num_predict_repeat_penalty_and_json_format_withou
 
     result = generate("reason_unlabelled", "find /opt -name '*.bak'", None)
     assert result["status"] == "ok"
-    assert seen_request["body"]["format"] == "json"
+    assert isinstance(seen_request["body"]["format"], dict)
+    assert "technique_id" in seen_request["body"]["format"]["properties"]
     assert (
         seen_request["body"]["options"]["num_predict"]
         == llm.TASK_MAX_TOKENS["reason_unlabelled"]
     )
     assert seen_request["body"]["options"]["repeat_penalty"] == 1.15
+
+
+def test_ollama_provider_falls_back_to_json_format_when_no_schema_exists(monkeypatch):
+    seen_request = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_request["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"message": {"content": json.dumps({"ok": True})}},
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.delitem(llm.MODELS, "reason_unlabelled")
+
+    result = generate("reason_unlabelled", "find /opt -name '*.bak'", None)
+    assert result["status"] == "ok"
+    assert seen_request["body"]["format"] == "json"
+
+
+def test_retry_shares_single_deadline_budget_and_skips_when_exhausted(monkeypatch):
+    seen_timeouts: list[float] = []
+    clock = [100.0]
+
+    def fake_perf_counter() -> float:
+        return clock[0]
+
+    def fake_post(url, payload, **kw):
+        seen_timeouts.append(kw["timeout_s"])
+        # Simulate attempt 0 taking 3.7s out of a 4.0s budget (leaving 0.3s < MIN_RETRY_BUDGET_S).
+        clock[0] += 3.7
+        return {"message": {"content": json.dumps({"actor_type": "human"})}}
+
+    monkeypatch.setattr(llm.time, "perf_counter", fake_perf_counter)
+    monkeypatch.setattr(llm, "_http_post_json", fake_post)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    res = generate("profile_update", "events", AttackerProfile)
+    assert res["status"] == "fallback"
+    assert "schema_invalid" in res["error"]
+    assert len(seen_timeouts) == 1
+    assert seen_timeouts[0] == pytest.approx(llm.TASK_TIMEOUTS_S["profile_update"])
+
+
+def test_retry_receives_remaining_deadline_budget(monkeypatch):
+    seen_timeouts: list[float] = []
+    clock = [200.0]
+    valid_profile = {
+        "schema_version": "0.2",
+        "actor_type": "human",
+        "goal": "credential_hunting",
+        "target_keywords": ["aws"],
+        "skill_level": "medium",
+        "domain": "both",
+        "environment": "linux_server",
+        "confidence": 0.72,
+        "events_seen": 4,
+    }
+
+    def fake_perf_counter() -> float:
+        return clock[0]
+
+    def fake_post(url, payload, **kw):
+        seen_timeouts.append(kw["timeout_s"])
+        if len(seen_timeouts) == 1:
+            clock[0] += 1.5
+            return {"message": {"content": json.dumps({"actor_type": "human"})}}
+        return {"message": {"content": json.dumps(valid_profile)}}
+
+    monkeypatch.setattr(llm.time, "perf_counter", fake_perf_counter)
+    monkeypatch.setattr(llm, "_http_post_json", fake_post)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    res = generate("profile_update", "events", AttackerProfile)
+    assert res["status"] == "ok"
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[0] == pytest.approx(4.0)
+    assert seen_timeouts[1] == pytest.approx(2.5)
 
 
 def test_cache_hits_across_different_random_nonce_boundaries(monkeypatch):

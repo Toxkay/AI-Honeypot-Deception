@@ -80,6 +80,7 @@
   },
   "reason_unlabelled": {
     "default": {
+      "schema_version": "0.2",
       "technique_id": "T1083",
       "goal_hint": "reconnaissance",
       "confidence": 0.55
@@ -87,6 +88,7 @@
   },
   "soc_summary": {
     "default": {
+      "schema_version": "0.2",
       "headline": "Credential hunter got in with a generated /.env credential.",
       "goal": "credential_hunting",
       "key_events": ["GET /.env", "SSH login with issued credential", "read ~/.aws/credentials"],
