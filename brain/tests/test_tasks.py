@@ -319,7 +319,7 @@ def test_run_generate_artifact_falls_back_cleanly_when_llm_down_and_frozen_dir(
     profile = build_rule_only_profile(_sample_cred_events())
     proposal = {
         "action": "plant_honeytoken",
-        "artifact_type": "internal_note",  # non-credential type with plant_honeytoken
+        "artifact_type": "aws_credentials",
         "rationale": "Plant tracked credential.",
     }
     res = run_generate_artifact(
@@ -328,7 +328,7 @@ def test_run_generate_artifact_falls_back_cleanly_when_llm_down_and_frozen_dir(
         login_user="deploy",
         world_state_slice={
             "existing_paths": [],
-            "frozen_paths": ["/home/deploy/"],
+            "frozen_paths": ["/home/deploy"],  # normalized without trailing slash
         },
     )
     assert res.used_fallback is True
@@ -338,6 +338,47 @@ def test_run_generate_artifact_falls_back_cleanly_when_llm_down_and_frozen_dir(
     assert art.honeytoken_kind is not None
     assert "{{HONEYTOKEN}}" in art.content
     assert art.target_path.startswith("/tmp/")
+
+
+def test_run_generate_artifact_never_violates_freeze_rule_when_all_dirs_frozen(
+    monkeypatch,
+):
+    _fail_ollama(monkeypatch)
+    profile = build_rule_only_profile(_sample_cred_events())
+    proposal = {
+        "action": "add_file",
+        "artifact_type": "internal_note",
+        "rationale": "Add ops note.",
+    }
+    res = run_generate_artifact(
+        profile,
+        proposal,
+        login_user="deploy",
+        world_state_slice={
+            "existing_paths": [],
+            "frozen_paths": ["/home/deploy", "/tmp", "/srv"],
+        },
+    )
+    assert res.used_fallback is True
+    assert res.source == "none"
+    assert res.data is None
+    assert "no non-colliding fallback path" in (res.error or "")
+
+
+def test_run_generate_artifact_rejects_non_credential_honeytoken_in_stub_and_fallback():
+    profile = build_rule_only_profile(_sample_cred_events())
+    bad_ht = run_generate_artifact(
+        profile,
+        {
+            "action": "plant_honeytoken",
+            "artifact_type": "internal_note",
+            "rationale": "Unsupported honeytoken type.",
+        },
+    )
+    assert bad_ht.data is None
+    assert bad_ht.used_fallback is True
+    assert bad_ht.source == "none"
+    assert "does not support honeytoken planting" in (bad_ht.error or "")
 
 
 def test_run_generate_artifact_rejects_flag_or_deferred_type():

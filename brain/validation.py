@@ -16,10 +16,6 @@ from typing import Any
 from brain.contracts import GeneratedArtifact
 
 FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
-    "akia",
-    "ghp_",
-    "sk-",
-    "xoxb-",
     "fake",
     "decoy",
     "honeypot",
@@ -33,9 +29,18 @@ FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
     "https://",
 )
 
+# Real provider key prefixes matched on token boundaries so normal ops words
+# like "disk-check.sh", "port-desk-01", or "task-12" do not false-positive.
+FORBIDDEN_SECRET_PREFIXES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("akia", re.compile(r"(?<![a-z0-9])akia[a-z0-9_-]*", re.IGNORECASE)),
+    ("ghp_", re.compile(r"(?<![a-z0-9])ghp_[a-z0-9_-]*", re.IGNORECASE)),
+    ("sk-", re.compile(r"(?<![a-z0-9])sk-[a-z0-9_-]+", re.IGNORECASE)),
+    ("xoxb-", re.compile(r"(?<![a-z0-9])xoxb-[a-z0-9_-]+", re.IGNORECASE)),
+)
+
 DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
-VSLK_RE = re.compile(r"VSLK[A-Za-z0-9_]+")
-VSK_RE = re.compile(r"vsk_live_[A-Za-z0-9_]+")
+VSLK_RE = re.compile(r"\bVSLK[A-Za-z0-9_-]*")
+VSK_RE = re.compile(r"\bvsk_live_[A-Za-z0-9_-]*")
 VALID_VSLK_RE = re.compile(r"^VSLK[0-9A-Z]{16}$")
 VALID_VSK_RE = re.compile(r"^vsk_live_[0-9a-z]{24}$")
 PROJECT_CODE_RE = re.compile(r"\bVSP-\d{4}-\d{2}\b")
@@ -145,6 +150,48 @@ def sanitize_target_keywords(
     return cleaned
 
 
+def sanitize_environment(
+    value: Any,
+    *,
+    default: str = "linux_server",
+    max_length: int = 40,
+) -> str:
+    """Return a clean, injection-free environment label, or fall back to `default`."""
+    cleaned = sanitize_target_keywords([value], max_items=1, max_length=max_length)
+    return cleaned[0] if cleaned else default
+
+
+def path_conflicts(
+    target_path: str,
+    *,
+    existing_paths: Iterable[str] = (),
+    frozen_paths: Iterable[str] = (),
+) -> tuple[bool, str | None]:
+    """Check whether `target_path` collides with an existing or frozen path/directory.
+
+    Handles frozen directory entries both with and without a trailing slash
+    (e.g. '/home/deploy' from `posixpath.normpath()` and '/home/deploy/').
+    """
+    existing_set = {str(p).rstrip("/") or "/" for p in existing_paths if p}
+    if target_path in existing_set:
+        return True, f"target_path collides with existing path: {target_path!r}"
+
+    for raw_fp in frozen_paths:
+        fp = str(raw_fp)
+        if not fp:
+            continue
+        fp_norm = fp.rstrip("/")
+        if fp_norm == "":
+            if target_path.startswith("/"):
+                return (
+                    True,
+                    f"target_path violates frozen path {fp!r}: {target_path!r}",
+                )
+        elif target_path == fp_norm or target_path.startswith(f"{fp_norm}/"):
+            return True, f"target_path violates frozen path {fp!r}: {target_path!r}"
+    return False, None
+
+
 def _parse_iso_date(value: date | datetime | str | None) -> date | None:
     if value is None:
         return None
@@ -180,10 +227,14 @@ def validate_artifact_hygiene(
     violations: list[str] = []
 
     # 1. Forbidden words, real secret prefixes, DB engine names, external URLs.
-    combined_lower = f"{target_path}\n{content}".lower()
+    combined = f"{target_path}\n{content}"
+    combined_lower = combined.lower()
     for bad in FORBIDDEN_SUBSTRINGS:
         if bad in combined_lower:
             violations.append(f"forbidden term detected: {bad!r}")
+    for prefix_label, pattern in FORBIDDEN_SECRET_PREFIXES:
+        if pattern.search(combined):
+            violations.append(f"forbidden term detected: {prefix_label!r}")
 
     # 2. Fake secret format checks (Vessara AWS-style and internal API keys).
     for key in VSLK_RE.findall(content):
@@ -200,14 +251,11 @@ def validate_artifact_hygiene(
         all_existing.update(str(p) for p in world_state.get("existing_paths", ()))
         all_frozen.update(str(p) for p in world_state.get("frozen_paths", ()))
 
-    if target_path in all_existing:
+    if target_path in {p.rstrip("/") or "/" for p in all_existing if p}:
         violations.append(f"target_path collides with existing path: {target_path!r}")
-    for fp in all_frozen:
-        if target_path == fp or (fp.endswith("/") and target_path.startswith(fp)):
-            violations.append(
-                f"target_path violates frozen path {fp!r}: {target_path!r}"
-            )
-            break
+    frozen_hit, frozen_reason = path_conflicts(target_path, frozen_paths=all_frozen)
+    if frozen_hit and frozen_reason is not None:
+        violations.append(frozen_reason)
 
     # 4. Universe entity consistency checks (staff, customers, projects, hosts).
     if universe is not None:
@@ -238,11 +286,13 @@ def validate_artifact_hygiene(
             for p in universe.get("projects", ())
             if isinstance(p, Mapping) and "code" in p
         }
-        allowed_hosts = {
-            str(h["fqdn"])
-            for h in universe.get("hosts", ())
-            if isinstance(h, Mapping) and "fqdn" in h
-        }
+        allowed_hosts: set[str] = set()
+        for h in universe.get("hosts", ()):
+            if isinstance(h, Mapping):
+                if h.get("fqdn"):
+                    allowed_hosts.add(str(h["fqdn"]))
+                if h.get("hostname"):
+                    allowed_hosts.add(str(h["hostname"]))
 
         refs = data.get("referenced_entities")
         if isinstance(refs, Mapping):

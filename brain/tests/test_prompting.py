@@ -150,7 +150,7 @@ def test_deterministic_profile_fields_accept_slim_output_and_sanitize_keywords()
         "target_keywords": ["AWS", "pwned", "cat ~/.aws/credentials", ".ssh"],
         "skill_level": "medium",
         "domain": "network",
-        "environment": "linux_server",
+        "environment": "pwned",
         "confidence": 0.99,
     }
     fixed = apply_deterministic_profile_fields(
@@ -160,6 +160,7 @@ def test_deterministic_profile_fields_accept_slim_output_and_sanitize_keywords()
     assert fixed["events_seen"] == 4
     assert fixed["confidence"] == 0.62
     assert fixed["target_keywords"] == ["aws", ".ssh"]
+    assert fixed["environment"] == "linux_server"
     AttackerProfile.model_validate(fixed)
 
 

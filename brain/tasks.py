@@ -54,7 +54,11 @@ from brain.prompting import (
     build_generate_artifact_prompt,
     build_prompt,
 )
-from brain.validation import sanitize_target_keywords, validate_artifact_hygiene
+from brain.validation import (
+    path_conflicts,
+    sanitize_target_keywords,
+    validate_artifact_hygiene,
+)
 
 # Matches observability/rules.py GOAL_PRIORITY for deterministic tie-breaking.
 GOAL_PRIORITY: tuple[Goal, ...] = (
@@ -413,38 +417,26 @@ def run_propose_action(
     )
 
 
-def _path_conflicts(
-    target_path: str, existing_paths: set[str], frozen_paths: set[str]
-) -> bool:
-    if target_path in existing_paths:
-        return True
-    for fp in frozen_paths:
-        if target_path == fp or (fp.endswith("/") and target_path.startswith(fp)):
-            return True
-    return False
-
-
 def _resolve_non_colliding_path(
     target_path: str,
     existing_paths: set[str],
     frozen_paths: set[str],
-) -> str:
-    if not _path_conflicts(target_path, existing_paths, frozen_paths):
+) -> str | None:
+    if not path_conflicts(
+        target_path, existing_paths=existing_paths, frozen_paths=frozen_paths
+    )[0]:
         return target_path
 
     directory, filename = posixpath.split(target_path)
     stem, ext = posixpath.splitext(filename)
-    for idx in range(1, 50):
-        candidate = f"{directory}/{stem}_{idx}{ext}"
-        if not _path_conflicts(candidate, existing_paths, frozen_paths):
-            return candidate
-
-    # Last resort if the original directory itself is frozen: stage in /tmp/.
-    for idx in range(1, 50):
-        candidate = f"/tmp/{stem}_{idx}{ext}"
-        if not _path_conflicts(candidate, existing_paths, frozen_paths):
-            return candidate
-    return target_path
+    for base_dir in (directory, "/tmp", "/srv"):
+        for idx in range(1, 50):
+            candidate = f"{base_dir}/{stem}_{idx}{ext}"
+            if not path_conflicts(
+                candidate, existing_paths=existing_paths, frozen_paths=frozen_paths
+            )[0]:
+                return candidate
+    return None
 
 
 def _build_safe_fallback_artifact(
@@ -453,22 +445,23 @@ def _build_safe_fallback_artifact(
     honeytoken_kind: HoneytokenKind | None,
     login_user: str,
     world_state_slice: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    fb_type = artifact_type
+) -> dict[str, Any] | None:
     fb_hk = honeytoken_kind
     if fb_hk is not None:
-        if fb_type not in HONEYTOKEN_FALLBACK_KINDS:
-            fb_type = ArtifactType.AWS_CREDENTIALS
-            fb_hk = HoneytokenKind.AWS_KEY
-        else:
-            fb_hk = HONEYTOKEN_FALLBACK_KINDS[fb_type]
+        if artifact_type not in HONEYTOKEN_FALLBACK_KINDS:
+            return None
+        fb_hk = HONEYTOKEN_FALLBACK_KINDS[artifact_type]
 
-    art = get_fallback_artifact(fb_type, honeytoken_kind=fb_hk, login_user=login_user)
+    art = get_fallback_artifact(
+        artifact_type, honeytoken_kind=fb_hk, login_user=login_user
+    )
     existing = {
         str(p) for p in (world_state_slice or {}).get("existing_paths", ()) if p
     }
     frozen = {str(p) for p in (world_state_slice or {}).get("frozen_paths", ()) if p}
     resolved_path = _resolve_non_colliding_path(art["target_path"], existing, frozen)
+    if resolved_path is None:
+        return None
     if resolved_path != art["target_path"]:
         art = {**art, "target_path": resolved_path}
     return GeneratedArtifact.model_validate(art).model_dump(mode="json")
@@ -536,6 +529,14 @@ def run_generate_artifact(
     safe_login_user = login_user if login_user in ALLOWED_LOGIN_USERS else "deploy"
     effective_hk: HoneytokenKind | None = None
     if raw_action == ActionType.PLANT_HONEYTOKEN.value:
+        if at not in HONEYTOKEN_FALLBACK_KINDS:
+            return TaskResult(
+                data=None,
+                used_fallback=True,
+                source="none",
+                error=f"artifact_type {at.value!r} does not support honeytoken planting",
+                llm_result=None,
+            )
         if honeytoken_kind is not None:
             try:
                 effective_hk = (
@@ -552,9 +553,7 @@ def run_generate_artifact(
                     llm_result=None,
                 )
         else:
-            effective_hk = HONEYTOKEN_FALLBACK_KINDS.get(
-                at, HoneytokenKind.INTERNAL_API_KEY
-            )
+            effective_hk = HONEYTOKEN_FALLBACK_KINDS[at]
 
     scenario = f"{at.value}:honeytoken" if effective_hk is not None else at.value
     uni = dict(universe_slice) if universe_slice is not None else {}
@@ -586,6 +585,14 @@ def run_generate_artifact(
             login_user=safe_login_user,
             world_state_slice=ws,
         )
+        if fb is None:
+            return TaskResult(
+                data=None,
+                used_fallback=True,
+                source="none",
+                error=f"{exc}; no non-colliding fallback path available",
+                llm_result=None,
+            )
         return TaskResult(
             data=fb,
             used_fallback=True,
@@ -626,6 +633,14 @@ def run_generate_artifact(
         login_user=safe_login_user,
         world_state_slice=ws,
     )
+    if fb is None:
+        return TaskResult(
+            data=None,
+            used_fallback=True,
+            source="none",
+            error=f"{err}; no non-colliding fallback path available",
+            llm_result=llm_res,
+        )
     return TaskResult(
         data=fb,
         used_fallback=True,

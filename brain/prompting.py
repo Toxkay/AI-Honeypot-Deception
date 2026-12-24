@@ -11,6 +11,7 @@ from brain.contracts import (
     ArtifactType,
     AttackerProfile,
     AttackerProfileBase,
+    Domain,
     GeneratedArtifact,
     GeneratedArtifactBase,
     HoneytokenKind,
@@ -21,7 +22,7 @@ from brain.contracts import (
     UnlabelledReasoning,
     UnlabelledReasoningBase,
 )
-from brain.validation import sanitize_target_keywords
+from brain.validation import sanitize_environment, sanitize_target_keywords
 
 PROMPTS_DIR = Path(__file__).parent / "prompts"
 DEFAULT_MAX_DATA_CHARS = 4000
@@ -157,7 +158,12 @@ def build_generate_artifact_prompt(
         "target_keywords": sanitize_target_keywords(
             profile.get("target_keywords") or []
         ),
-        "environment": profile.get("environment"),
+        "environment": sanitize_environment(
+            profile.get("environment"),
+            default="web_portal"
+            if profile.get("domain") == Domain.WEB.value
+            else "linux_server",
+        ),
         "rationale": action.get("rationale"),
     }
     if attacker_data is not None:
@@ -185,9 +191,13 @@ def apply_deterministic_profile_fields(
         k: v for k, v in profile.items() if k not in ("schema_version", "events_seen")
     }
     validated_llm = LLMProfileOutput.model_validate(llm_fields)
+    default_env = "web_portal" if validated_llm.domain == Domain.WEB else "linux_server"
     data = {
         **validated_llm.model_dump(mode="json"),
         "target_keywords": sanitize_target_keywords(validated_llm.target_keywords),
+        "environment": sanitize_environment(
+            validated_llm.environment, default=default_env
+        ),
         "schema_version": schema_version,
         "events_seen": events_seen,
         "confidence": merge_confidence(rule_confidence, validated_llm.confidence),

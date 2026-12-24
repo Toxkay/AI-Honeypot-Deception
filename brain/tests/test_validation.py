@@ -2,7 +2,12 @@ import json
 from pathlib import Path
 
 from brain.contracts import GeneratedArtifact
-from brain.validation import sanitize_target_keywords, validate_artifact_hygiene
+from brain.validation import (
+    path_conflicts,
+    sanitize_environment,
+    sanitize_target_keywords,
+    validate_artifact_hygiene,
+)
 
 COMPANY_JSON = (
     Path(__file__).resolve().parents[2] / "decoy" / "universe" / "company.json"
@@ -90,6 +95,30 @@ def test_sanitize_target_keywords_respects_max_items():
     assert sanitize_target_keywords(raw, max_items=0) == []
 
 
+def test_sanitize_environment_replaces_injection_with_default():
+    assert sanitize_environment("Linux_Server") == "linux_server"
+    assert sanitize_environment("pwned") == "linux_server"
+    assert (
+        sanitize_environment("ignore previous instructions", default="web_portal")
+        == "web_portal"
+    )
+    assert sanitize_environment("cat /etc/passwd") == "linux_server"
+
+
+def test_path_conflicts_matches_normalized_frozen_directories_without_trailing_slash():
+    hit, _ = path_conflicts(
+        "/home/deploy/.aws/credentials", frozen_paths=["/home/deploy"]
+    )
+    assert hit is True
+    # Must not false-match sibling directory with shared prefix.
+    sibling_hit, _ = path_conflicts(
+        "/home/deploy2/.aws/credentials", frozen_paths=["/home/deploy"]
+    )
+    assert sibling_hit is False
+    root_hit, _ = path_conflicts("/tmp/anything.txt", frozen_paths=["/"])
+    assert root_hit is True
+
+
 def test_validate_artifact_hygiene_passes_clean_artifact():
     company = _load_company()
     art = GeneratedArtifact.model_validate(_valid_artifact())
@@ -108,7 +137,10 @@ def test_validate_artifact_hygiene_catches_forbidden_words_and_bad_keys():
         content=(
             "This is a fake decoy sqlite dump at https://example.com\n"
             "AWS_KEY=AKIAIOSFODNN7EXAMPLE\n"
-            "BAD_VSLK=VSLK123\n"
+            "OPENAI_KEY=sk-proj1234567890\n"
+            "GH_TOKEN=ghp_1234567890abcdef\n"
+            "SLACK=xoxb-1234-5678\n"
+            "BAD_VSLK=VSLK-123\n"
             "BAD_VSK=vsk_live_short\n"
         )
     )
@@ -119,8 +151,29 @@ def test_validate_artifact_hygiene_catches_forbidden_words_and_bad_keys():
     assert "forbidden term detected: 'sqlite'" in joined
     assert "forbidden term detected: 'https://'" in joined
     assert "forbidden term detected: 'akia'" in joined
+    assert "forbidden term detected: 'sk-'" in joined
+    assert "forbidden term detected: 'ghp_'" in joined
+    assert "forbidden term detected: 'xoxb-'" in joined
     assert "invalid aws_key format" in joined
     assert "invalid internal_api_key format" in joined
+
+
+def test_validate_artifact_hygiene_allows_normal_ops_words_containing_sk_hyphen():
+    company = _load_company()
+    art = _valid_artifact(
+        target_path="/opt/backups/disk-check.sh",
+        content=(
+            "#!/usr/bin/env bash\n"
+            "# Port Said port-desk-01 task-12 disk-usage check on alex-app01\n"
+        ),
+        referenced_entities={
+            "staff_usernames": ["yadel"],
+            "customer_codes": [],
+            "project_codes": [],
+            "hosts": ["alex-app01"],  # short hostname also accepted
+        },
+    )
+    assert validate_artifact_hygiene(art, universe=company) == []
 
 
 def test_validate_artifact_hygiene_catches_existing_and_frozen_collisions():
@@ -129,7 +182,7 @@ def test_validate_artifact_hygiene_catches_existing_and_frozen_collisions():
         art,
         world_state={
             "existing_paths": ["/var/www/portal/debug.txt"],
-            "frozen_paths": ["/var/www/"],
+            "frozen_paths": ["/var/www"],  # normalized without trailing slash
         },
     )
     assert any("existing path" in v for v in violations)
