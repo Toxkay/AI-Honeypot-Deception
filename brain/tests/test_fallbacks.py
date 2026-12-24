@@ -1,5 +1,4 @@
 import json
-from datetime import date, datetime
 from pathlib import Path
 
 import httpx
@@ -13,15 +12,7 @@ from brain.fallbacks import (
     get_fallback_artifact,
     load_fallback_artifacts,
 )
-from brain.validation import (
-    DATE_RE,
-    FORBIDDEN_SUBSTRINGS,
-    VALID_VSK_RE,
-    VALID_VSLK_RE,
-    VSK_RE,
-    VSLK_RE,
-    validate_artifact_hygiene,
-)
+from brain.validation import validate_artifact_hygiene
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPANY_JSON = REPO_ROOT / "decoy" / "universe" / "company.json"
@@ -106,31 +97,14 @@ def test_referenced_entities_exist_in_company_json():
 def test_hygiene_key_formats_and_date_bounds():
     company = _load_company()
     manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
-    founded = date.fromisoformat(company["identity"]["founded"])
-    last_sync = datetime.fromisoformat(manifest["last_sync_at"]).date()
+    base_paths = _load_base_paths()
 
     for artifact_type, variant_name, entry in _iter_catalog_entries():
         label = f"{artifact_type}.{variant_name}"
-        combined = f"{entry['target_path']}\n{entry['content']}".lower()
-        for bad in FORBIDDEN_SUBSTRINGS:
-            assert bad not in combined, f"{label} contains forbidden term {bad!r}"
-
-        for key in VSLK_RE.findall(entry["content"]):
-            assert VALID_VSLK_RE.match(key), f"{label} invalid aws_key {key!r}"
-        for key in VSK_RE.findall(entry["content"]):
-            assert VALID_VSK_RE.match(key), f"{label} invalid api_key {key!r}"
-
-        mtime_date = datetime.fromisoformat(entry["mtime"]).date()
-        assert founded <= mtime_date <= last_sync, label
-
-        for raw_d in DATE_RE.findall(entry["content"]):
-            d = date.fromisoformat(raw_d)
-            assert founded <= d <= last_sync, f"{label} out-of-range date {raw_d}"
-
         violations = validate_artifact_hygiene(
             entry,
             universe=company,
-            existing_paths=_load_base_paths(),
+            existing_paths=base_paths,
             last_sync_at=manifest["last_sync_at"],
         )
         assert violations == [], f"{label} failed runtime hygiene: {violations}"

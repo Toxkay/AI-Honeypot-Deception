@@ -39,7 +39,7 @@ from brain.contracts import (
     UnlabelledReasoning,
 )
 from brain.fallbacks import (
-    ACTIVE_FILE_ARTIFACT_TYPES,
+    ACTIVE_FILE_ARTIFACT_TYPE_SET,
     ALLOWED_LOGIN_USERS,
     HONEYTOKEN_FALLBACK_KINDS,
     get_fallback_artifact,
@@ -67,8 +67,6 @@ GOAL_PRIORITY: tuple[Goal, ...] = (
     Goal.RECONNAISSANCE,
     Goal.UNKNOWN,
 )
-
-_ACTIVE_ARTIFACT_SET = frozenset(ACTIVE_FILE_ARTIFACT_TYPES)
 
 # Allowlisted keyword mapping from D's MITRE rule IDs (never raw attacker text).
 _RULE_KEYWORDS: dict[str, str] = {
@@ -517,7 +515,7 @@ def run_generate_artifact(
             llm_result=None,
         )
 
-    if at not in _ACTIVE_ARTIFACT_SET:
+    if at not in ACTIVE_FILE_ARTIFACT_TYPE_SET:
         return TaskResult(
             data=None,
             used_fallback=True,

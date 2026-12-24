@@ -14,8 +14,15 @@ FALLBACK_ARTIFACTS_FILE = Path(__file__).parent / "fallback_artifacts.json"
 ACTIVE_FILE_ARTIFACT_TYPES: tuple[ArtifactType, ...] = tuple(
     t for t in ArtifactType if t != ArtifactType.API_KEY_RECORD
 )
-_ACTIVE_TYPE_VALUES = frozenset(t.value for t in ACTIVE_FILE_ARTIFACT_TYPES)
+ACTIVE_FILE_ARTIFACT_TYPE_SET: frozenset[ArtifactType] = frozenset(
+    ACTIVE_FILE_ARTIFACT_TYPES
+)
+ACTIVE_FILE_ARTIFACT_TYPE_VALUES: frozenset[str] = frozenset(
+    t.value for t in ACTIVE_FILE_ARTIFACT_TYPES
+)
 ALLOWED_LOGIN_USERS = frozenset({"deploy", "admin", "backup"})
+
+_FALLBACK_CACHE: tuple[tuple[Path, int], dict[str, dict[str, dict]]] | None = None
 
 # Credential-bearing fallback types and the exact honeytoken_kind each template supports.
 HONEYTOKEN_FALLBACK_KINDS: dict[ArtifactType, HoneytokenKind] = {
@@ -27,8 +34,13 @@ HONEYTOKEN_FALLBACK_KINDS: dict[ArtifactType, HoneytokenKind] = {
 
 
 def load_fallback_artifacts() -> dict[str, dict[str, dict]]:
-    """Load the static runtime fallback artifact catalog from JSON."""
-    return json.loads(FALLBACK_ARTIFACTS_FILE.read_text(encoding="utf-8"))
+    """Load the static runtime fallback artifact catalog from JSON (cached by mtime)."""
+    global _FALLBACK_CACHE
+    path = FALLBACK_ARTIFACTS_FILE.resolve()
+    key = (path, path.stat().st_mtime_ns)
+    if _FALLBACK_CACHE is None or _FALLBACK_CACHE[0] != key:
+        _FALLBACK_CACHE = (key, json.loads(path.read_text(encoding="utf-8")))
+    return copy.deepcopy(_FALLBACK_CACHE[1])
 
 
 def get_fallback_artifact(
@@ -43,7 +55,7 @@ def get_fallback_artifact(
         if isinstance(artifact_type, ArtifactType)
         else str(artifact_type)
     )
-    if raw_type not in _ACTIVE_TYPE_VALUES:
+    if raw_type not in ACTIVE_FILE_ARTIFACT_TYPE_VALUES:
         raise ValueError(f"unsupported fallback artifact_type: {raw_type!r}")
     at = ArtifactType(raw_type)
 
