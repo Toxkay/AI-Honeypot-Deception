@@ -51,6 +51,9 @@ MAX_DIFF_ENTRIES = 20000
 FIND_FORMAT = "%y\\t%s\\t%u\\t%g\\t%m\\t%T@\\t%C@\\t%p\\0"
 DIFF_KEYS = ("type", "size", "owner", "group", "mode", "mtime", "ctime", "path")
 KEY_TYPES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")
+SYNC_STATUS_PATH = "/opt/portal/data/sync_status.json"
+DEFAULT_SYNC_SOURCE_HOST = "alex-db01.corp.vessara.com"
+SYNC_UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 class IncusError(Exception):
@@ -491,12 +494,64 @@ class IncusBackend:
         _incus("config", "set", name, f"{IDENTITY_KEY}={identity_id}")
         _incus("config", "set", name, f"{ALLOCATED_AT_KEY}={time.time():.6f}")
         _incus("config", "set", name, f"{POOL_KEY}=allocated")
+        self._refresh_sync_status(name, identity_id)
         emit(
             "container.allocated",
             identity_id,
             {"container_id": name, "reused": False},
         )
         return AllocateResponse(container_id=name, ip=ip, ssh_port=22, reused=False)
+
+    def _refresh_sync_status(self, name: str, identity_id: str) -> None:
+        """Best-effort refresh of /opt/portal/data/sync_status.json on new allocation."""
+        tmp_path = None
+        try:
+            existing: dict = {}
+            try:
+                raw = _exec(name, "cat", "--", SYNC_STATUS_PATH)
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    existing = parsed
+            except (IncusError, ValueError):
+                pass
+            payload = {
+                **existing,
+                "source_host": existing.get("source_host") or DEFAULT_SYNC_SOURCE_HOST,
+                "status": existing.get("status") or "ok",
+                "last_sync_at": datetime.now(UTC).strftime(SYNC_UTC_FORMAT),
+            }
+            portal_gid = _resolve_id(name, "g", "portal")
+            with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", delete=False
+            ) as f:
+                tmp_path = f.name
+                f.write(json.dumps(payload, indent=2) + "\n")
+            _incus(
+                "file",
+                "push",
+                tmp_path,
+                f"{name}{SYNC_STATUS_PATH}",
+                "--uid",
+                "0",
+                "--gid",
+                str(portal_gid),
+                "--mode",
+                "0644",
+            )
+        except Exception as e:  # noqa: BLE001 - must never fail allocation
+            log.warning("sync_status refresh failed for %s: %s", name, e)
+            emit_error(
+                "sync_status",
+                f"sync_status refresh failed ({type(e).__name__})",
+                container_id=name,
+                identity_id=identity_id,
+            )
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def _take_warm(self, rows: list[dict]) -> tuple[str, str] | None:
         """A warm container that still answers, or None."""
