@@ -17,6 +17,8 @@ log = logging.getLogger("brain.events")
 
 STREAM = "events"
 
+VALID_SOURCES = frozenset({"stub", "ollama", "api", "cache"})
+
 ERROR_KINDS = frozenset(
     {
         "timeout",
@@ -80,10 +82,12 @@ def build_llm_call_event(
 ) -> Event:
     """Build a validated `common.events.Event` for one LLM access-layer call."""
     # Strict allowlist of payload keys per common/EVENTS.md and brain/docs/BRAIN.md.
+    raw_source = str(result.get("source") or "")
+    source = raw_source if raw_source in VALID_SOURCES else "stub"
     payload: dict[str, Any] = {
         "task": task,
         "status": result["status"],
-        "source": result["source"],
+        "source": source,
         "model_id": result["model_id"],
         "prompt_version": result["prompt_version"],
         "latency_ms": result["latency_ms"],

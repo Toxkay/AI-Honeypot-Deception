@@ -233,3 +233,18 @@ def test_redis_publish_backs_off_after_failure(monkeypatch):
     events._redis_backoff_until = 0.0
     llm.generate("profile_update", "test", AttackerProfile)
     assert attempts == 2
+
+
+def test_emit_llm_call_clamps_unknown_provider_source_to_valid_enum(monkeypatch):
+    captured: list[str] = []
+    events.set_sink(captured.append)
+    monkeypatch.setenv("LLM_PROVIDER", "secret_bogus_provider")
+
+    result = llm.generate("profile_update", "test", AttackerProfile)
+    assert result["status"] == "error"
+    assert len(captured) == 1
+    assert "secret_bogus_provider" not in captured[0]
+
+    ev = Event.model_validate_json(captured[0])
+    assert ev.payload["source"] in events.VALID_SOURCES
+    assert ev.payload["error_kind"] == "provider_error"
