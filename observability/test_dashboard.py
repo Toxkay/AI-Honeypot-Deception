@@ -305,3 +305,168 @@ def test_htmx_is_told_not_to_run_scripts_or_eval(world):
     client, _, _ = world
     assert '"allowEval":false' in client.get("/").text
     assert '"allowScriptTags":false' in client.get("/").text
+
+
+# ================================================================ Phase 3
+def started(session="s-9", identity="id-9", ts=None) -> Event:
+    extra = {"ts": ts} if ts else {}
+    return Event(
+        door=Door.SSH, type=EventType.SESSION_STARTED, session_id=session, identity_id=identity,
+        payload={"src_ip": "203.0.113.5", "username": "deploy",
+                 "credential_kind": "generated", "container_id": "decoy-1"},
+        **extra,
+    )  # fmt: skip
+
+
+def ended(session="s-9", identity="id-9") -> Event:
+    return Event(
+        door=Door.SSH, type=EventType.SESSION_ENDED, session_id=session, identity_id=identity,
+        payload={"reason": "client_disconnect", "duration_s": 60},
+    )  # fmt: skip
+
+
+def summary_event(session="s-9", identity="id-9", **changes) -> Event:
+    payload = {
+        "headline": "Credential hunter read an AWS key",
+        "goal": "credential_hunting",
+        "severity": "high",
+        "key_events": [
+            "GET /.env",
+            "SSH login with the issued credential",
+            "read ~/.aws/credentials",
+        ],
+        **changes,
+    }
+    return Event(
+        door=Door.INTERNAL, type=EventType.SOC_SUMMARY, session_id=session, identity_id=identity,
+        payload=payload,
+    )  # fmt: skip
+
+
+def small_world(tmp_path, *events):
+    path = str(tmp_path / "sessions.db")
+    conn = db.connect(path)
+    for e in events:
+        feed(conn, e)
+    conn.commit()
+    return TestClient(create_app(path)), conn
+
+
+def test_the_session_page_shows_the_soc_summary(world):
+    client, _, session_id = world
+    body = text_of(client.get(f"/sessions/{session_id}").text)
+    assert "SOC summary" in body
+    assert (
+        "Credential hunter moved from the web door to SSH and read an AWS key" in body
+    )
+    assert (
+        "SSH login with the issued credential" in body
+        and "read ~/.aws/credentials" in body
+    )
+    # the techniques are the ones the rules found in the timeline, not something the Brain must send
+    assert "T1552.001" in body and "T1552.004" in body and "T1033" in body
+    assert "credential_hunting" in body
+
+
+def test_the_optional_summary_fields_are_shown_when_present(tmp_path):
+    client, _ = small_world(
+        tmp_path, started(),
+        summary_event(source="template", narrative="Listed folders, then read keys.",
+                      recommendations="Block the source address.", techniques=["T9999"]),
+    )  # fmt: skip
+    body = text_of(client.get("/sessions/s-9").text)
+    assert "template" in body and "Listed folders, then read keys." in body
+    assert "Next steps: Block the source address." in body and "T9999" in body
+
+
+def test_a_summary_without_the_optional_fields_has_no_source_tag_and_no_empty_paragraphs(
+    tmp_path,
+):
+    client, _ = small_world(tmp_path, started(), summary_event())
+    page = client.get("/sessions/s-9").text
+    assert '<span class="tag">template</span>' not in page and "Next steps" not in page
+    assert 'class="narrative"></p>' not in page
+
+
+def test_the_case_goes_live_then_ended_then_closed(tmp_path):
+    client, conn = small_world(tmp_path, started())
+    state = lambda: re.search(
+        r'class="case case-(\w+)"', client.get("/sessions/s-9").text
+    ).group(1)
+    assert state() == "live"
+    feed(conn, ended())
+    conn.commit()
+    assert state() == "ended"
+    assert "The session has ended. The summary has not arrived yet." in text_of(
+        client.get("/sessions/s-9").text
+    )
+    feed(conn, summary_event())
+    conn.commit()
+    assert state() == "closed"
+    overview = text_of(client.get("/").text)
+    assert "closed" in overview and "Credential hunter read an AWS key" in overview
+
+
+def test_a_summary_with_hostile_or_odd_values_is_shown_safely(tmp_path):
+    client, _ = small_world(
+        tmp_path,
+        started(),
+        summary_event(
+            headline=SCRIPT, narrative=SCRIPT, recommendations=SCRIPT,
+            severity='"><script>x</script>', goal="<b>goal</b>", source="<i>",
+            techniques=[SCRIPT, 5, None], key_events=[SCRIPT, 5, None, "ok line"],
+        ),
+    )  # fmt: skip
+    pages = (
+        client.get("/sessions/s-9").text
+        + client.get("/").text
+        + client.get("/partials/sessions/s-9").text
+    )
+    assert SCRIPT not in pages and ESCAPED in pages
+    assert (
+        "sev-<" not in pages and 'class="sev sev-"' not in pages
+    )  # a bad severity gets no badge
+    assert "<b>goal</b>" not in pages
+    assert "<i>" not in pages  # an unknown source is not shown at all
+    assert "ok line" in pages  # the good item survives, the odd ones are dropped
+
+
+def test_the_summary_text_is_cut(tmp_path):
+    client, _ = small_world(
+        tmp_path, started(), summary_event(narrative="n" * 10_000, headline="h" * 1000)
+    )
+    page = client.get("/sessions/s-9").text
+    assert "n" * 3001 not in page and "h" * 201 not in page
+
+
+def test_an_event_that_raised_an_alert_is_marked_on_the_timeline(world):
+    client, _, session_id = world
+    page = client.get(f"/sessions/{session_id}").text
+    assert (
+        page.count('class="has-alert"') >= 2
+    )  # the honeytoken file read, the cross-door use...
+    rows = [r for r in page.split("<tr") if "cat ~/.aws/credentials" in r]
+    assert rows and 'class="sev sev-medium"' in rows[0]
+
+
+def test_llm_calls_are_summarised_in_one_line_and_not_listed_in_the_timeline(tmp_path):
+    def call(status, ms):
+        return Event(
+            door=Door.INTERNAL, type=EventType.LLM_CALL, session_id="s-9", identity_id="id-9",
+            payload={"task": "profile_update", "status": status, "source": "stub",
+                     "model_id": "stub", "prompt_version": "v1", "latency_ms": ms},
+        )  # fmt: skip
+
+    client, _ = small_world(
+        tmp_path, started(), call("ok", 100), call("fallback", 300), call("error", 200)
+    )
+    page = client.get("/sessions/s-9").text
+    assert "3 (ok 1, fallback 1, error 1), median 200 ms" in text_of(page)
+    assert "llm_call" not in page
+
+
+def test_the_overview_has_a_case_and_summary_column(world):
+    client, _, _ = world
+    body = text_of(client.get("/").text)
+    assert "Case" in body and "Summary" in body
+    assert "Credential hunter moved from the web door to SSH" in body

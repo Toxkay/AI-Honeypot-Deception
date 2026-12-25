@@ -11,7 +11,7 @@
 
 <h2>Sessions</h2>
 <table>
-  <thead><tr><th>Started</th><th>Session</th><th>From</th><th>User</th><th>Door</th><th>Goal</th><th>Alerts</th><th>State</th></tr></thead>
+  <thead><tr><th>Started</th><th>Session</th><th>From</th><th>User</th><th>Door</th><th>Goal</th><th>Alerts</th><th>Case</th><th>Summary</th></tr></thead>
   <tbody>
   {% for s in sessions %}
     <tr>
@@ -22,10 +22,11 @@
       <td>{{ s.door }}</td>
       <td>{% if s.goal %}{{ s.goal }} ({{ "%.2f"|format(s.confidence) }}){% else %}-{% endif %}</td>
       <td>{{ s.alert_count }}</td>
-      <td>{% if s.ended_at %}ended ({{ s.end_reason }}){% else %}live{% endif %}</td>
+      <td><span class="case case-{{ s.case }}">{{ s.case }}</span></td>
+      <td class="detail">{{ s.headline or "-" }}</td>
     </tr>
   {% else %}
-    <tr><td colspan="8" class="empty">No sessions yet.</td></tr>
+    <tr><td colspan="9" class="empty">No sessions yet.</td></tr>
   {% endfor %}
   </tbody>
 </table>
