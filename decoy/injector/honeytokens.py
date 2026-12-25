@@ -464,13 +464,30 @@ def plant_file_honeytoken(
             error=issue.message,
         )
 
-    # 2. Generate token_id + synthetic secret, substitute {{HONEYTOKEN}}, and re-validate.
+    # 2. Generate token_id + synthetic secret, pre-check token_id collision, substitute, and re-validate.
     try:
         effective_tid = (
             _validate_token_id(token_id)
             if token_id is not None
             else generate_token_id(prefix=kind.replace("_", "")[:8] or "ht")
         )
+        if world_state.token_id_exists(effective_tid):
+            issue = ValidationIssue(
+                "token_id_exists",
+                "token_id",
+                f"honeytoken token_id already exists in World State: {effective_tid!r}",
+            )
+            return HoneytokenPlantResult(
+                ok=False,
+                token_id=effective_tid,
+                kind=kind,
+                target_path=proposal.target_path,
+                registered=False,
+                planted=False,
+                world_state_recorded=False,
+                validation_issues=(issue,),
+                error=issue.message,
+            )
         effective_secret = (
             secret
             if secret is not None
@@ -596,8 +613,8 @@ def plant_file_honeytoken(
             error="container file injection returned ok=False",
         )
 
-    # 5. Record injected file and outside-the-cage honeytoken in World State.
-    world_state.record_injected_file(
+    # 5. Atomically record injected file and outside-the-cage honeytoken in World State.
+    world_state.record_injected_file_with_honeytoken(
         identity_id,
         path=rendered_proposal.target_path,
         owner=rendered_proposal.owner,
@@ -605,12 +622,8 @@ def plant_file_honeytoken(
         mode=rendered_proposal.mode,
         mtime=rendered_proposal.mtime,
         content=rendered_proposal.content,
-    )
-    world_state.record_honeytoken(
-        identity_id,
         token_id=effective_tid,
         kind=kind,
-        target_path=rendered_proposal.target_path,
         planted_at=str(event["ts"]),
         metadata={
             "secret_last4": effective_secret[-4:],
@@ -664,6 +677,14 @@ def plant_db_honeytoken(
 
     try:
         valid_tid = _validate_token_id(token_id)
+        if world_state.token_id_exists(valid_tid):
+            issues.append(
+                ValidationIssue(
+                    "token_id_exists",
+                    "token_id",
+                    f"honeytoken token_id already exists in World State: {valid_tid!r}",
+                )
+            )
     except ValueError as exc:
         issues.append(ValidationIssue("invalid_token_id", "token_id", str(exc)))
         valid_tid = token_id
@@ -776,10 +797,19 @@ def plant_db_honeytoken(
             error="DB honeytoken inserter returned False",
         )
 
-    # Record api_keys row, paired audit_log row, and outside-the-cage honeytoken.
+    # Atomically record api_keys row, paired audit_log row, and honeytoken.
     label = str(proposal.row["label"])
     secret_str = str(proposal.row["key_value"])
-    world_state.record_injected_db_row(
+    audit_payload = (
+        {
+            "ts": proposal.audit_log.ts,
+            "username": proposal.audit_log.actor,
+            "action": proposal.audit_log.action,
+        }
+        if proposal.audit_log is not None
+        else None
+    )
+    world_state.record_injected_db_rows_with_honeytoken(
         identity_id,
         table_name="api_keys",
         pk_int=proposal.pk_int,
@@ -795,30 +825,9 @@ def plant_db_honeytoken(
             "created_at": str(proposal.row["created_at"]),
             "is_revoked": bool(proposal.row.get("is_revoked", 0)),
         },
-    )
-    if proposal.audit_log is not None:
-        next_audit_pk = world_state.get_max_pk(identity_id, "audit_log") + 1
-        world_state.record_injected_db_row(
-            identity_id,
-            table_name="audit_log",
-            pk_int=next_audit_pk,
-            unique_key=None,
-            fk_refs={},
-            record_ts=proposal.audit_log.ts,
-            summary={
-                "id": next_audit_pk,
-                "ts": proposal.audit_log.ts,
-                "username": proposal.audit_log.actor,
-                "action": proposal.audit_log.action,
-            },
-        )
-    world_state.record_honeytoken(
-        identity_id,
+        audit_entry=audit_payload,
         token_id=valid_tid,
         kind=valid_kind,
-        target_path=None,
-        db_table="api_keys",
-        db_pk=proposal.pk_int,
         planted_at=str(event["ts"]),
         metadata={
             "label": label,

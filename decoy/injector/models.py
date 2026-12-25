@@ -84,13 +84,14 @@ class FrozenDbScope:
 
 @dataclass(frozen=True)
 class FreezeState:
-    """Aggregated file and database freeze state for one attacker identity."""
+    """Aggregated file, web-URL, and database freeze state for one attacker identity."""
 
     frozen_paths: frozenset[str] = field(default_factory=frozenset)
     frozen_dirs: frozenset[str] = field(default_factory=frozenset)
     frozen_suffixes: frozenset[str] = field(default_factory=frozenset)
     frozen_db_scopes: tuple[FrozenDbScope, ...] = ()
     whole_datastore_frozen: bool = False
+    frozen_web_paths: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)

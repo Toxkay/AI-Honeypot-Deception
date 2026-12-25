@@ -64,12 +64,47 @@ def _clean_staff_sample(summary: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def serialize_frozen_paths_for_prompt(freeze_state: Any) -> list[str]:
+    """Project filesystem freeze rules into prompt-safe path patterns.
+
+    Includes exact filesystem ``frozen_paths``, listed directories as
+    ``<dir>/*``, and relative suffixes as ``*/<suffix>`` (or ``*/<dir>/*``).
+    Intentionally excludes ``frozen_web_paths`` so HTTP 404 routes never
+    pollute container filesystem paths.
+    """
+    if freeze_state is None:
+        return []
+    projected: set[str] = set()
+    for path in getattr(freeze_state, "frozen_paths", ()):
+        if path:
+            projected.add(str(path))
+    for listed_dir in getattr(freeze_state, "frozen_dirs", ()):
+        raw_dir = str(listed_dir)
+        if not raw_dir:
+            continue
+        projected.add("/*" if raw_dir == "/" else f"{raw_dir.rstrip('/')}/*")
+    for suffix in getattr(freeze_state, "frozen_suffixes", ()):
+        raw_suf = str(suffix)
+        if not raw_suf:
+            continue
+        if raw_suf.endswith("/"):
+            dir_tail = raw_suf.strip("/")
+            if dir_tail:
+                projected.add(f"*/{dir_tail}/*")
+        else:
+            file_tail = raw_suf.lstrip("/")
+            if file_tail:
+                projected.add(f"*/{file_tail}")
+    return sorted(projected)
+
+
 def build_world_state_slice(
     store: WorldStateStore,
     identity_id: str,
     *,
     frozen_paths: Sequence[str] = (),
     frozen_db_scopes: Sequence[Any] = (),
+    freeze_state: Any = None,
     max_samples: int = 5,
     include_internal_ids: bool = False,
 ) -> dict[str, Any]:
@@ -124,13 +159,24 @@ def build_world_state_slice(
         if not r["summary"].get("is_admin")
     ][:max_samples]
 
+    combined_frozen_paths = {str(p) for p in frozen_paths}
+    if freeze_state is not None:
+        combined_frozen_paths.update(serialize_frozen_paths_for_prompt(freeze_state))
+
+    serialized_db_scopes = [_serialize_db_scope(s) for s in frozen_db_scopes]
+    if freeze_state is not None:
+        for scope in getattr(freeze_state, "frozen_db_scopes", ()):
+            item = _serialize_db_scope(scope)
+            if item not in serialized_db_scopes:
+                serialized_db_scopes.append(item)
+
     result: dict[str, Any] = {
         "last_sync_at": world["last_sync_at"],
         "source_host": world["source_host"],
         "login_user": world["login_user"],
         "existing_paths": existing_paths,
-        "frozen_paths": sorted({str(p) for p in frozen_paths}),
-        "frozen_db_scopes": [_serialize_db_scope(s) for s in frozen_db_scopes],
+        "frozen_paths": sorted(combined_frozen_paths),
+        "frozen_db_scopes": serialized_db_scopes,
         "reference_samples": {
             "customers": customer_samples,
             "orders": order_samples,

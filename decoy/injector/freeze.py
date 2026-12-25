@@ -185,6 +185,7 @@ def evaluate_freeze_state(
     frozen_paths: set[str] = set()
     frozen_dirs: set[str] = set()
     frozen_suffixes: set[str] = set()
+    frozen_web_paths: set[str] = set()
     db_scopes: list[FrozenDbScope] = []
     seen_db_scope_keys: set[tuple[str, str, str | None, str | int | None]] = set()
     whole_datastore_frozen = False
@@ -236,7 +237,7 @@ def evaluate_freeze_state(
             if obs.is_not_found:
                 clean_web_path = entry.path.split("?", 1)[0]
                 if clean_web_path.startswith("/"):
-                    frozen_paths.add(posixpath.normpath(clean_web_path))
+                    frozen_web_paths.add(posixpath.normpath(clean_web_path))
 
             if obs.freeze_whole_datastore:
                 whole_datastore_frozen = True
@@ -274,7 +275,19 @@ def evaluate_freeze_state(
         frozen_suffixes=frozenset(frozen_suffixes),
         frozen_db_scopes=tuple(db_scopes),
         whole_datastore_frozen=whole_datastore_frozen,
+        frozen_web_paths=frozenset(frozen_web_paths),
     )
+
+
+def is_web_path_frozen(
+    freeze_state: FreezeState, web_path: str
+) -> tuple[bool, str | None]:
+    """Return ``(True, reason)`` if an HTTP URL path was previously observed as 404."""
+    clean = web_path.split("?", 1)[0]
+    norm = posixpath.normpath(clean) if clean.startswith("/") else clean
+    if norm in freeze_state.frozen_web_paths:
+        return True, f"web path already observed as 404: {norm}"
+    return False, None
 
 
 def is_file_path_frozen(

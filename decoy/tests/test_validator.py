@@ -98,7 +98,7 @@ def _valid_order_proposal(
         "container_count": 2,
         "cargo_description": "Dyed cotton fabric rolls",
         "status": "in_transit",
-        "booked_at": "2026-12-01T10:00:00Z",
+        "booked_at": "2026-12-03T06:00:00Z",
         "eta_at": "2026-12-12T10:00:00Z",
         "delivered_at": None,
     }
@@ -107,7 +107,7 @@ def _valid_order_proposal(
         action="order_view",
         target="order:VSL2612-9001",
         source_ip="10.20.4.15",
-        ts="2026-12-02T09:30:00Z",
+        ts="2026-12-03T06:00:00Z",
         details="Synced booking record",
     )
     base: dict[str, Any] = {
@@ -117,7 +117,7 @@ def _valid_order_proposal(
         "audit_log": audit,
         "unique_key": "VSL2612-9001",
         "fk_refs": {"customer_id": 1, "created_by": 3},
-        "record_ts": "2026-12-01T10:00:00Z",
+        "record_ts": "2026-12-03T06:00:00Z",
     }
     base.update(overrides)
     return DbRowInsertProposal(**base)
@@ -219,6 +219,33 @@ def test_file_validator_happy_paths_and_allowed_urls(
     )
     assert res.ok is True
 
+    # Neutral /opt/portal/data/portal.db filename is allowed ([C-1]),
+    # and real seeded inline invoice/order codes pass ([M-1]).
+    seeded_order_ref = world_store.list_db_rows(IDENTITY_ID, "orders", limit=1)[0][
+        "unique_key"
+    ]
+    seeded_inv_no = world_store.list_db_rows(IDENTITY_ID, "invoices", limit=1)[0][
+        "unique_key"
+    ]
+    portal_db_ref = _valid_file_proposal(
+        target_path="/opt/backups/portal.env.bak",
+        content=(
+            f"# Reviewed {seeded_order_ref} / {seeded_inv_no} on 2026-11-20\n"
+            "HOST=alex-app01.corp.vessara.com\n"
+            "PORTAL_DB_PATH=/opt/portal/data/portal.db\n"
+            "SYNC_STATUS_PATH=/opt/portal/data/sync_status.json\n"
+        ),
+    )
+    assert (
+        validate_file_proposal(
+            portal_db_ref,
+            world_state=world_store,
+            identity_id=IDENTITY_ID,
+            universe=universe,
+        ).ok
+        is True
+    )
+
     # Internal vessara.com URL and explicitly configured callback URL are allowed.
     cb_proposal = _valid_file_proposal(
         target_path="/opt/backups/notify.conf",
@@ -273,7 +300,7 @@ def test_file_validator_accounts_modes_size_mtime_collisions_and_freeze(
     world_store: WorldStateStore,
     universe: dict[str, Any],
 ) -> None:
-    # Invalid owner/group/setuid mode.
+    # Invalid owner/group + special-bit modes cleanly report unsafe_mode ([L-5]).
     res = validate_file_proposal(
         _valid_file_proposal(owner="attacker", group="wheel", mode="4755"),
         world_state=world_store,
@@ -281,7 +308,33 @@ def test_file_validator_accounts_modes_size_mtime_collisions_and_freeze(
         universe=universe,
     )
     codes = {i.code for i in res.issues}
-    assert {"invalid_owner", "invalid_group", "invalid_mode"} <= codes
+    assert {"invalid_owner", "invalid_group", "unsafe_mode"} <= codes
+
+    for special_mode in ("4755", "2755", "1777"):
+        r_mode = validate_file_proposal(
+            _valid_file_proposal(mode=special_mode),
+            world_state=world_store,
+            identity_id=IDENTITY_ID,
+            universe=universe,
+        )
+        assert any(i.code == "unsafe_mode" for i in r_mode.issues)
+
+    r_bad_mode = validate_file_proposal(
+        _valid_file_proposal(mode="notmode"),
+        world_state=world_store,
+        identity_id=IDENTITY_ID,
+        universe=universe,
+    )
+    assert any(i.code == "invalid_mode" for i in r_bad_mode.issues)
+
+    # Embedded NUL byte in content is rejected ([L-5]).
+    r_nul = validate_file_proposal(
+        _valid_file_proposal(content="line1\x00line2\n"),
+        world_state=world_store,
+        identity_id=IDENTITY_ID,
+        universe=universe,
+    )
+    assert any(i.code == "null_byte_in_content" for i in r_nul.issues)
 
     # > 5 MiB content rejected.
     huge = _valid_file_proposal(content="A" * (5 * 1024 * 1024 + 1))
@@ -390,17 +443,58 @@ def test_file_validator_hygiene_leaks_placeholders_and_entities(
             _valid_file_proposal(content="attacker=id-4a91f20c3b8e1104\n"),
             "host_id_leak",
         ),
-        # Local DB engine & portal.db / primary DB contradictions
+        # Local DB engine & primary DB contradictions ([C-1])
         (_valid_file_proposal(content="run sqlite3 on the mirror\n"), "db_engine_leak"),
         (
-            _valid_file_proposal(content="DB=/opt/portal/data/portal.db\n"),
-            "portal_db_path_leak",
+            _valid_file_proposal(content="path=/opt/portal/data/portal.sqlite\n"),
+            "db_engine_leak",
+        ),
+        (
+            _valid_file_proposal(
+                content="The portal database on alex-app01 runs PostgreSQL 15.\n"
+            ),
+            "local_db_engine_leak",
         ),
         (
             _valid_file_proposal(
                 content="alex-app01 is the primary ERP database host for Vessara.\n"
             ),
             "local_primary_db_contradiction",
+        ),
+        # Inline entity & date scanning ([M-1])
+        (
+            _valid_file_proposal(content="Review CUS-9999 export\n"),
+            "unknown_inline_entity",
+        ),
+        (
+            _valid_file_proposal(content="Project VSP-2026-99 kickoff\n"),
+            "unknown_inline_entity",
+        ),
+        (
+            _valid_file_proposal(content="Invoice INV-2026-9999 overdue\n"),
+            "unknown_inline_entity",
+        ),
+        (
+            _valid_file_proposal(content="Booking VSL2611-9999 delayed\n"),
+            "unknown_inline_entity",
+        ),
+        (
+            _valid_file_proposal(content="Host rogue-db99.corp.vessara.com down\n"),
+            "unknown_inline_entity",
+        ),
+        (
+            _valid_file_proposal(content="Legacy record from 2012-05-01\n"),
+            "inline_date_before_founded",
+        ),
+        (
+            _valid_file_proposal(content="Future report dated 2026-12-25\n"),
+            "inline_date_after_last_sync",
+        ),
+        (
+            _valid_file_proposal(
+                content="Updated on 2026-12-01\n", mtime="2026-11-21T08:14:00Z"
+            ),
+            "mtime_predates_inline_date",
         ),
         # External URL forbidden
         (
@@ -462,7 +556,7 @@ def test_db_row_validator_happy_paths(
             "amount_minor": 1845000,
             "currency": "USD",
             "status": "issued",
-            "issued_at": "2026-12-01T12:00:00Z",
+            "issued_at": "2026-12-03T06:00:00Z",
             "due_at": "2026-12-31T12:00:00Z",
             "paid_at": None,
         },
@@ -471,11 +565,11 @@ def test_db_row_validator_happy_paths(
             action="invoice_export",
             target="invoice:INV-2026-9001",
             source_ip="192.168.10.22",
-            ts="2026-12-02T08:00:00Z",
+            ts="2026-12-03T06:00:00Z",
         ),
         unique_key="INV-2026-9001",
         fk_refs={"order_id": 1},
-        record_ts="2026-12-01T12:00:00Z",
+        record_ts="2026-12-03T06:00:00Z",
     )
     inv_res = validate_db_row_proposal(
         inv_proposal,
@@ -497,7 +591,7 @@ def test_db_row_validator_happy_paths(
             "key_value": "{{HONEYTOKEN}}",
             "owner_user_id": 2,
             "scope": "read:customs",
-            "created_at": "2026-11-30T10:00:00Z",
+            "created_at": "2026-12-03T06:00:00Z",
             "last_used_at": None,
             "is_revoked": 0,
         },
@@ -506,11 +600,11 @@ def test_db_row_validator_happy_paths(
             action="api_key_created",
             target="api_key:customs_sync_ro",
             source_ip="172.16.4.10",
-            ts="2026-11-30T10:00:00Z",
+            ts="2026-12-03T06:00:00Z",
         ),
         unique_key="customs_sync_ro",
         fk_refs={"owner_user_id": 2},
-        record_ts="2026-11-30T10:00:00Z",
+        record_ts="2026-12-03T06:00:00Z",
     )
     key_res = validate_db_row_proposal(
         key_proposal,
@@ -675,3 +769,38 @@ def test_db_row_validator_rejections_and_freeze_enforcement(
         freeze_state=frozen_admin,
     )
     assert any(i.code == "audit_log_frozen" for i in res_frozen_audit.issues)
+
+    # 6. Non-monotonic DB timestamps and DB text-hygiene leaks rejected ([L-2]).
+    backdated_order = _valid_order_proposal(world_store)
+    backdated_row = dict(backdated_order.row)
+    backdated_row["booked_at"] = "2018-01-01T00:00:00Z"
+    backdated_row["cargo_description"] = "fake honeypot shipment decoy-a1b2c3d4 sqlite"
+    backdated_audit = AuditLogProposal(
+        actor="hsherif",
+        action="order_view",
+        target="order:VSL2612-9001",
+        source_ip="10.20.4.15",
+        ts="2018-01-01T00:00:00Z",
+        details="canary note",
+    )
+    res_l2 = validate_db_row_proposal(
+        DbRowInsertProposal(
+            table_name="orders",
+            pk_int=backdated_order.pk_int,
+            row=backdated_row,
+            audit_log=backdated_audit,
+            unique_key="VSL2612-9001",
+            fk_refs={"customer_id": 1, "created_by": 3},
+            record_ts="2018-01-01T00:00:00Z",
+        ),
+        world_state=world_store,
+        identity_id=IDENTITY_ID,
+        universe=universe,
+    )
+    l2_codes = {i.code for i in res_l2.issues}
+    assert {
+        "timestamp_not_monotonic",
+        "self_revealing_term",
+        "host_id_leak",
+        "db_engine_leak",
+    } <= l2_codes

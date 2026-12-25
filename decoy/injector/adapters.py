@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import sqlite3
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -88,7 +89,9 @@ class SeenLedgerReader(Protocol):
 
     def list_seen(self, identity_id: str) -> list[SeenLedgerEntry]: ...
 
-    def get_session_info(self, identity_id: str) -> dict[str, Any] | None: ...
+    def get_session_info(
+        self, identity_id: str, *, session_id: str | None = None
+    ) -> dict[str, Any] | None: ...
 
 
 class FileInjectorClient(Protocol):
@@ -117,12 +120,20 @@ class SqliteSeenLedgerReader:
     def __init__(self, db_path: str | Path) -> None:
         resolved = Path(db_path).resolve()
         encoded_path = quote(resolved.as_posix(), safe="/")
-        self._conn = sqlite3.connect(f"file:{encoded_path}?mode=ro", uri=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            f"file:{encoded_path}?mode=ro",
+            uri=True,
+            timeout=5.0,
+            check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA query_only = ON;")
+        with self._lock:
+            self._conn.execute("PRAGMA query_only = ON;")
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def __enter__(self) -> Self:
         return self
@@ -131,16 +142,17 @@ class SqliteSeenLedgerReader:
         self.close()
 
     def list_seen(self, identity_id: str) -> list[SeenLedgerEntry]:
-        rows = self._conn.execute(
-            """
-            SELECT id, event_id, identity_id, session_id, ts, kind,
-                   method, path, abs_path, query, status_code, redirect_location
-              FROM seen_ledger
-             WHERE identity_id = ?
-             ORDER BY id ASC;
-            """,
-            (identity_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, event_id, identity_id, session_id, ts, kind,
+                       method, path, abs_path, query, status_code, redirect_location
+                  FROM seen_ledger
+                 WHERE identity_id = ?
+                 ORDER BY id ASC;
+                """,
+                (identity_id,),
+            ).fetchall()
         return [
             SeenLedgerEntry(
                 id=int(r["id"]) if r["id"] is not None else None,
@@ -161,19 +173,35 @@ class SqliteSeenLedgerReader:
             for r in rows
         ]
 
-    def get_session_info(self, identity_id: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            """
-            SELECT session_id, identity_id, door, src_ip, username,
-                   credential_kind, container_id, started_at, ended_at,
-                   end_reason, duration_s
-              FROM sessions
-             WHERE identity_id = ?
-             ORDER BY started_at DESC, rowid DESC
-             LIMIT 1;
-            """,
-            (identity_id,),
-        ).fetchone()
+    def get_session_info(
+        self, identity_id: str, *, session_id: str | None = None
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            if session_id is not None:
+                row = self._conn.execute(
+                    """
+                    SELECT session_id, identity_id, door, src_ip, username,
+                           credential_kind, container_id, started_at, ended_at,
+                           end_reason, duration_s
+                      FROM sessions
+                     WHERE identity_id = ? AND session_id = ?
+                     LIMIT 1;
+                    """,
+                    (identity_id, session_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT session_id, identity_id, door, src_ip, username,
+                           credential_kind, container_id, started_at, ended_at,
+                           end_reason, duration_s
+                      FROM sessions
+                     WHERE identity_id = ?
+                     ORDER BY started_at DESC, rowid DESC
+                     LIMIT 1;
+                    """,
+                    (identity_id,),
+                ).fetchone()
         if row is None:
             return None
         info = dict(row)
@@ -195,6 +223,11 @@ class InMemorySeenLedgerReader:
         self._sessions: dict[str, dict[str, Any]] = {
             k: dict(v) for k, v in (sessions_by_identity or {}).items()
         }
+        self._sessions_by_id: dict[tuple[str, str], dict[str, Any]] = {}
+        for ident, info in self._sessions.items():
+            sid = info.get("session_id")
+            if isinstance(sid, str) and sid:
+                self._sessions_by_id[(ident, sid)] = dict(info)
 
     def add_entry(self, identity_id: str, entry: SeenLedgerEntry) -> None:
         self._entries.setdefault(identity_id, []).append(entry)
@@ -204,12 +237,20 @@ class InMemorySeenLedgerReader:
         if "login_user" not in data and "username" in data:
             data["login_user"] = data["username"]
         self._sessions[identity_id] = data
+        sid = data.get("session_id")
+        if isinstance(sid, str) and sid:
+            self._sessions_by_id[(identity_id, sid)] = dict(data)
 
     def list_seen(self, identity_id: str) -> list[SeenLedgerEntry]:
         return list(self._entries.get(identity_id, ()))
 
-    def get_session_info(self, identity_id: str) -> dict[str, Any] | None:
-        info = self._sessions.get(identity_id)
+    def get_session_info(
+        self, identity_id: str, *, session_id: str | None = None
+    ) -> dict[str, Any] | None:
+        if session_id is not None:
+            info = self._sessions_by_id.get((identity_id, session_id))
+        else:
+            info = self._sessions.get(identity_id)
         if info is None:
             return None
         result = dict(info)

@@ -660,3 +660,186 @@ def test_build_world_state_slice_bounded_freeze_passthrough_and_no_honeytoken_le
 
         with pytest.raises(KeyError):
             build_world_state_slice(store, "id-unknown")
+
+
+def test_world_state_slice_projects_dir_and_suffix_freezes_without_web_404s(
+    tmp_path: Path,
+    seed_manifest: dict,
+    rootfs_manifest: dict,
+) -> None:
+    from decoy.injector import SeenLedgerEntry, evaluate_freeze_state
+
+    with WorldStateStore(tmp_path / "world_state.db") as store:
+        store.init_world(
+            "id-freeze-ctx",
+            container_id="decoy-feedbeef",
+            login_user="deploy",
+            last_sync_at=seed_manifest["last_sync_at"],
+            source_host=seed_manifest["source_host"],
+            seed_manifest=seed_manifest,
+            rootfs_manifest=rootfs_manifest,
+        )
+
+        freeze = evaluate_freeze_state(
+            [
+                SeenLedgerEntry(
+                    kind="ssh_read",
+                    path="/home/deploy/HANDOVER.txt",
+                    abs_path="/home/deploy/HANDOVER.txt",
+                ),
+                SeenLedgerEntry(
+                    kind="ssh_listed",
+                    path="/opt/backups",
+                    abs_path="/opt/backups",
+                ),
+                SeenLedgerEntry(
+                    kind="ssh_read",
+                    path="credentials",
+                    abs_path=None,
+                ),
+                SeenLedgerEntry(
+                    kind="ssh_listed",
+                    path=".aws",
+                    abs_path=None,
+                ),
+                SeenLedgerEntry(
+                    kind="web_page",
+                    method="GET",
+                    path="/orders/VSL9999-0001",
+                    status_code=404,
+                ),
+                SeenLedgerEntry(
+                    kind="web_page",
+                    method="GET",
+                    path="/missing/probe",
+                    status_code=404,
+                ),
+            ],
+            login_user="deploy",
+        )
+
+        ws_slice = build_world_state_slice(
+            store,
+            "id-freeze-ctx",
+            freeze_state=freeze,
+        )
+        assert set(ws_slice.keys()) == {
+            "last_sync_at",
+            "source_host",
+            "login_user",
+            "existing_paths",
+            "frozen_paths",
+            "frozen_db_scopes",
+            "reference_samples",
+        }
+        assert "/home/deploy/HANDOVER.txt" in ws_slice["frozen_paths"]
+        assert "/opt/backups/*" in ws_slice["frozen_paths"]
+        assert "*/credentials" in ws_slice["frozen_paths"]
+        assert "*/.aws/*" in ws_slice["frozen_paths"]
+        # Web URL 404 paths must never pollute container filesystem frozen_paths.
+        assert "/orders/VSL9999-0001" not in ws_slice["frozen_paths"]
+        assert "/missing/probe" not in ws_slice["frozen_paths"]
+        # Detail 404 absent_row is preserved in frozen_db_scopes.
+        assert any(
+            s.get("scope") == "absent_row" and s.get("key") == "VSL9999-0001"
+            for s in ws_slice["frozen_db_scopes"]
+        )
+
+
+def test_replace_container_atomic_honeytokens_and_thread_safety(
+    tmp_path: Path,
+    seed_manifest: dict,
+    rootfs_manifest: dict,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    with WorldStateStore(tmp_path / "world_state.db") as store:
+        store.init_world(
+            "id-swap-01",
+            container_id="decoy-00001111",
+            login_user="deploy",
+            last_sync_at="2026-12-03T06:00:00Z",
+            source_host="alex-db01.corp.vessara.com",
+            seed_manifest=seed_manifest,
+            rootfs_manifest=rootfs_manifest,
+        )
+        store.record_injected_file_with_honeytoken(
+            "id-swap-01",
+            path="/home/deploy/.aws/credentials",
+            owner="deploy",
+            group_name="deploy",
+            mode="0600",
+            token_id="awskey-atomic01",
+            kind="aws_key",
+            content="secret",
+        )
+        assert store.token_id_exists("awskey-atomic01") is True
+        assert store.path_exists("id-swap-01", "/home/deploy/.aws/credentials") is True
+
+        # Atomic rollback: duplicate token_id must not leave partial world_files row.
+        with pytest.raises(WorldStateCollisionError):
+            store.record_injected_file_with_honeytoken(
+                "id-swap-01",
+                path="/home/deploy/orphan_test.txt",
+                owner="deploy",
+                group_name="deploy",
+                mode="0600",
+                token_id="awskey-atomic01",
+                kind="aws_key",
+                content="secret2",
+            )
+        assert not store.path_exists("id-swap-01", "/home/deploy/orphan_test.txt")
+
+        # Same container_id stays idempotent even with reset_on_container_swap=True.
+        assert (
+            store.init_world(
+                "id-swap-01",
+                container_id="decoy-00001111",
+                login_user="deploy",
+                last_sync_at="2026-12-03T06:00:00Z",
+                source_host="alex-db01.corp.vessara.com",
+                seed_manifest=seed_manifest,
+                rootfs_manifest=rootfs_manifest,
+                reset_on_container_swap=True,
+            )
+            is False
+        )
+        assert store.path_exists("id-swap-01", "/home/deploy/.aws/credentials") is True
+
+        # Different container_id swaps cleanly and resets lost runtime state.
+        assert (
+            store.init_world(
+                "id-swap-01",
+                container_id="decoy-22223333",
+                login_user="deploy",
+                last_sync_at="2026-12-05T06:00:00Z",
+                source_host="alex-db01.corp.vessara.com",
+                seed_manifest=seed_manifest,
+                rootfs_manifest=rootfs_manifest,
+                reset_on_container_swap=True,
+            )
+            is True
+        )
+        swapped = store.get_world("id-swap-01")
+        assert swapped is not None
+        assert swapped["container_id"] == "decoy-22223333"
+        assert swapped["last_sync_at"] == "2026-12-05T06:00:00Z"
+        assert not store.path_exists("id-swap-01", "/home/deploy/.aws/credentials")
+        assert store.token_id_exists("awskey-atomic01") is False
+
+        # Concurrent multi-thread reads and writes succeed safely.
+        def _worker(idx: int) -> bool:
+            path = f"/tmp/thread_probe_{idx}.txt"
+            store.record_injected_file(
+                "id-swap-01",
+                path=path,
+                owner="deploy",
+                group_name="deploy",
+                mode="0600",
+                content=f"worker-{idx}",
+            )
+            return store.path_exists("id-swap-01", path)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_worker, range(8)))
+        assert all(results)

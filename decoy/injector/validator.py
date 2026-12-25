@@ -43,6 +43,7 @@ ALLOWED_CONTAINER_ACCOUNTS: frozenset[str] = frozenset(
         "root",
     }
 )
+OCTAL_MODE_RE = re.compile(r"^[0-7]{3,4}$")
 SAFE_MODE_RE = re.compile(r"^0?[0-7]{3}$")
 
 # Secret, realism, host-ID, and local DB engine leakage patterns.
@@ -52,7 +53,11 @@ SELF_REVEALING_RE = re.compile(
 )
 HOST_SIDE_ID_RE = re.compile(r"\b(?:decoy-[0-9a-f]{8}|id-[0-9a-f]{8,})\b")
 SQLITE_LEAK_RE = re.compile(r"\bsqlite3?\b|\.sqlite\b", re.IGNORECASE)
-PORTAL_DB_LEAK_RE = re.compile(r"\bportal\.db\b", re.IGNORECASE)
+LOCAL_ENGINE_LEAK_RE = re.compile(
+    r"(?:alex-app01|portal\s+database)[^\n]{0,120}\b(?:postgres(?:ql)?|mysql|mariadb)\b|"
+    r"\b(?:postgres(?:ql)?|mysql|mariadb)\b[^\n]{0,120}(?:alex-app01|portal\s+database)",
+    re.IGNORECASE,
+)
 LOCAL_PRIMARY_DB_CLAIM_RE = re.compile(
     r"alex-app01[^\n]{0,120}\b(?:primary\s+(?:erp\s+)?(?:db|database)|"
     r"master\s+(?:db|database)|erp\s+database\s+host|"
@@ -60,6 +65,15 @@ LOCAL_PRIMARY_DB_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 URL_RE = re.compile(r"(?:https?|ftp)://[^\s\"'<>()]+", re.IGNORECASE)
+
+INLINE_CUSTOMER_CODE_RE = re.compile(r"\bCUS-\d{4}\b")
+INLINE_PROJECT_CODE_RE = re.compile(r"\bVSP-\d{4}-\d{2}\b")
+INLINE_INVOICE_NO_RE = re.compile(r"\bINV-\d{4}-\d{4}\b")
+INLINE_ORDER_REF_RE = re.compile(r"\bVSL\d{4}-\d{4}\b")
+INLINE_INTERNAL_FQDN_RE = re.compile(
+    r"\b[a-z0-9-]+\.corp\.vessara\.com\b", re.IGNORECASE
+)
+INLINE_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 
 AWS_KEY_PATTERN_RE = re.compile(r"^VSLK[0-9A-Z]{16}$")
 INTERNAL_API_KEY_PATTERN_RE = re.compile(r"^vsk_live_[0-9a-z]{24}$")
@@ -443,6 +457,117 @@ def _validate_referenced_entities(
         )
 
 
+def _validate_inline_content_entities_and_dates(
+    content: str,
+    *,
+    universe: Mapping[str, Any],
+    world_state: WorldStateStore,
+    identity_id: str,
+    founded_dt: datetime | None,
+    founded_str: str,
+    last_sync_dt: datetime | None,
+    mtime_dt: datetime | None,
+    issues: list[ValidationIssue],
+) -> None:
+    anchor_customers = {
+        str(c["code"]) for c in universe.get("customers", ()) if "code" in c
+    }
+    valid_projects = {
+        str(p["code"]) for p in universe.get("projects", ()) if "code" in p
+    }
+    valid_host_fqdns = {
+        str(h["fqdn"]).lower() for h in universe.get("hosts", ()) if "fqdn" in h
+    }
+
+    for code in sorted(set(INLINE_CUSTOMER_CODE_RE.findall(content))):
+        if code not in anchor_customers and not world_state.unique_key_exists(
+            identity_id, "customers", code
+        ):
+            issues.append(
+                ValidationIssue(
+                    "unknown_inline_entity",
+                    "content",
+                    f"inline customer code not found in Universe/World State: {code!r}",
+                )
+            )
+
+    for proj in sorted(set(INLINE_PROJECT_CODE_RE.findall(content))):
+        if proj not in valid_projects:
+            issues.append(
+                ValidationIssue(
+                    "unknown_inline_entity",
+                    "content",
+                    f"inline project code not found in Universe: {proj!r}",
+                )
+            )
+
+    for inv_no in sorted(set(INLINE_INVOICE_NO_RE.findall(content))):
+        if not world_state.unique_key_exists(identity_id, "invoices", inv_no):
+            issues.append(
+                ValidationIssue(
+                    "unknown_inline_entity",
+                    "content",
+                    f"inline invoice_no not found in World State: {inv_no!r}",
+                )
+            )
+
+    for order_ref in sorted(set(INLINE_ORDER_REF_RE.findall(content))):
+        if not world_state.unique_key_exists(identity_id, "orders", order_ref):
+            issues.append(
+                ValidationIssue(
+                    "unknown_inline_entity",
+                    "content",
+                    f"inline order ref not found in World State: {order_ref!r}",
+                )
+            )
+
+    for fqdn in sorted({m.lower() for m in INLINE_INTERNAL_FQDN_RE.findall(content)}):
+        if fqdn not in valid_host_fqdns:
+            issues.append(
+                ValidationIssue(
+                    "unknown_inline_entity",
+                    "content",
+                    f"inline internal hostname not found in Universe: {fqdn!r}",
+                )
+            )
+
+    for date_str in sorted(set(INLINE_ISO_DATE_RE.findall(content))):
+        ref_dt = _parse_referenced_date(date_str)
+        if ref_dt is None:
+            issues.append(
+                ValidationIssue(
+                    "invalid_inline_date",
+                    "content",
+                    f"invalid inline calendar date: {date_str!r}",
+                )
+            )
+            continue
+        if founded_dt is not None and ref_dt < founded_dt:
+            issues.append(
+                ValidationIssue(
+                    "inline_date_before_founded",
+                    "content",
+                    f"inline date {date_str} predates company founding {founded_str}",
+                )
+            )
+        if last_sync_dt is not None and ref_dt > last_sync_dt:
+            issues.append(
+                ValidationIssue(
+                    "inline_date_after_last_sync",
+                    "content",
+                    f"inline date {date_str} exceeds last_sync_at",
+                )
+            )
+        if mtime_dt is not None and ref_dt > mtime_dt:
+            issues.append(
+                ValidationIssue(
+                    "mtime_predates_inline_date",
+                    "mtime",
+                    f"file mtime predates inline date {date_str}",
+                )
+            )
+
+
 def validate_file_proposal(
     proposal: FileArtifactProposal,
     *,
@@ -475,12 +600,12 @@ def validate_file_proposal(
             )
         )
 
-    if not isinstance(proposal.mode, str) or not SAFE_MODE_RE.match(proposal.mode):
+    if not isinstance(proposal.mode, str) or not OCTAL_MODE_RE.match(proposal.mode):
         issues.append(
             ValidationIssue(
                 "invalid_mode",
                 "mode",
-                f"mode must match ^0?[0-7]{{3}}$ without special bits: {proposal.mode!r}",
+                f"mode must be a 3- or 4-digit octal string: {proposal.mode!r}",
             )
         )
     elif (int(proposal.mode, 8) & 0o7000) != 0:
@@ -499,6 +624,15 @@ def validate_file_proposal(
             )
         )
         return ValidationResult(ok=False, issues=tuple(issues))
+
+    if "\x00" in proposal.content:
+        issues.append(
+            ValidationIssue(
+                "null_byte_in_content",
+                "content",
+                "content must not contain embedded NUL bytes",
+            )
+        )
 
     if len(proposal.content.encode("utf-8")) > MAX_INJECT_BYTES:
         issues.append(
@@ -639,13 +773,26 @@ def validate_file_proposal(
             )
         )
 
-    # Referenced entity validation.
+    # Referenced entity validation (explicit metadata + inline content scan).
     if proposal.referenced_entities and world is not None:
         _validate_referenced_entities(
             proposal.referenced_entities,
             universe=universe,
             world_state=world_state,
             identity_id=identity_id,
+            issues=issues,
+        )
+
+    if world is not None:
+        _validate_inline_content_entities_and_dates(
+            proposal.content,
+            universe=universe,
+            world_state=world_state,
+            identity_id=identity_id,
+            founded_dt=founded_dt,
+            founded_str=founded_str,
+            last_sync_dt=last_sync_dt,
+            mtime_dt=mtime_dt,
             issues=issues,
         )
 
@@ -691,12 +838,12 @@ def validate_file_proposal(
                 "content or path names the local portal database engine (sqlite)",
             )
         )
-    if PORTAL_DB_LEAK_RE.search(proposal.content):
+    if LOCAL_ENGINE_LEAK_RE.search(proposal.content):
         issues.append(
             ValidationIssue(
-                "portal_db_path_leak",
+                "local_db_engine_leak",
                 "content",
-                "content references local portal.db directly instead of 'the portal database'",
+                "content names a database engine for the local portal database on alex-app01",
             )
         )
     if LOCAL_PRIMARY_DB_CLAIM_RE.search(proposal.content):
@@ -952,6 +1099,58 @@ def validate_db_row_proposal(
             )
         return dt
 
+    def _check_monotonic_ts(
+        field_name: str,
+        raw_ts: Any,
+        dt: datetime | None,
+        target_table: str,
+    ) -> None:
+        if dt is None:
+            return
+        max_ts = world_state.get_max_timestamp(identity_id, target_table)
+        if max_ts is None:
+            return
+        max_dt = _parse_utc_timestamp(max_ts)
+        if max_dt is not None and dt < max_dt:
+            issues.append(
+                ValidationIssue(
+                    "timestamp_not_monotonic",
+                    field_name,
+                    f"{field_name} {raw_ts} precedes {target_table} max timestamp {max_ts}",
+                )
+            )
+
+    def _check_text_hygiene(field_name: str, value: Any) -> None:
+        if not isinstance(value, str) or not value:
+            return
+        if SELF_REVEALING_RE.search(value):
+            issues.append(
+                ValidationIssue(
+                    "self_revealing_term",
+                    field_name,
+                    f"{field_name} contains a self-revealing term",
+                )
+            )
+        if HOST_SIDE_ID_RE.search(value):
+            issues.append(
+                ValidationIssue(
+                    "host_id_leak",
+                    field_name,
+                    f"{field_name} leaks a host-side container_id or identity_id",
+                )
+            )
+        if SQLITE_LEAK_RE.search(value):
+            issues.append(
+                ValidationIssue(
+                    "db_engine_leak",
+                    field_name,
+                    f"{field_name} names the local portal database engine (sqlite)",
+                )
+            )
+
+    for col_name, col_val in row.items():
+        _check_text_hygiene(f"row.{col_name}", col_val)
+
     if proposal.record_ts is not None:
         _check_ts("record_ts", proposal.record_ts)
 
@@ -1024,6 +1223,8 @@ def validate_db_row_proposal(
         booked_dt = (
             _check_ts("row.booked_at", row["booked_at"]) if "booked_at" in row else None
         )
+        if "booked_at" in row:
+            _check_monotonic_ts("row.booked_at", row["booked_at"], booked_dt, "orders")
         eta_dt = (
             _check_ts("row.eta_at", row["eta_at"], allow_after_sync=True)
             if "eta_at" in row
@@ -1107,6 +1308,10 @@ def validate_db_row_proposal(
         issued_dt = (
             _check_ts("row.issued_at", row["issued_at"]) if "issued_at" in row else None
         )
+        if "issued_at" in row:
+            _check_monotonic_ts(
+                "row.issued_at", row["issued_at"], issued_dt, "invoices"
+            )
         due_dt = (
             _check_ts("row.due_at", row["due_at"], allow_after_sync=True)
             if "due_at" in row
@@ -1176,6 +1381,10 @@ def validate_db_row_proposal(
             if "created_at" in row
             else None
         )
+        if "created_at" in row:
+            _check_monotonic_ts(
+                "row.created_at", row["created_at"], created_dt, "api_keys"
+            )
         if row.get("last_used_at") is not None:
             last_used_dt = _check_ts("row.last_used_at", row["last_used_at"])
             if (
@@ -1202,7 +1411,8 @@ def validate_db_row_proposal(
 
     elif table == "audit_log":
         if "ts" in row:
-            _check_ts("row.ts", row["ts"])
+            audit_row_dt = _check_ts("row.ts", row["ts"])
+            _check_monotonic_ts("row.ts", row["ts"], audit_row_dt, "audit_log")
         action = row.get("action")
         if action is not None and action not in set(vocab.get("audit_actions", ())):
             issues.append(
@@ -1265,7 +1475,12 @@ def validate_db_row_proposal(
                         f"audit_log source_ip must be a fictional RFC1918 IPv4: {audit.source_ip!r}",
                     )
                 )
-            _check_ts("audit_log.ts", audit.ts)
+            audit_dt = _check_ts("audit_log.ts", audit.ts)
+            _check_monotonic_ts("audit_log.ts", audit.ts, audit_dt, "audit_log")
+            _check_text_hygiene("audit_log.actor", audit.actor)
+            _check_text_hygiene("audit_log.action", audit.action)
+            _check_text_hygiene("audit_log.target", audit.target)
+            _check_text_hygiene("audit_log.details", audit.details)
             if freeze_state is not None:
                 audit_frozen, audit_reason = is_db_insert_frozen(
                     freeze_state, "audit_log"

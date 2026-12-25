@@ -11,6 +11,7 @@ import hashlib
 import json
 import posixpath
 import sqlite3
+import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -143,16 +144,23 @@ class WorldStateStore:
         self._db_path_str = str(db_path)
         if self._db_path_str != ":memory:":
             Path(self._db_path_str).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self._db_path_str, timeout=10.0)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            self._db_path_str,
+            timeout=5.0,
+            check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA foreign_keys = ON;")
-        self._conn.execute("PRAGMA journal_mode = WAL;")
-        self._conn.execute("PRAGMA synchronous = NORMAL;")
-        self._conn.executescript(_SCHEMA_SQL)
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.execute("PRAGMA synchronous = NORMAL;")
+            self._conn.executescript(_SCHEMA_SQL)
+            self._conn.commit()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def __enter__(self) -> Self:
         return self
@@ -161,10 +169,11 @@ class WorldStateStore:
         self.close()
 
     def _require_world(self, identity_id: str) -> None:
-        row = self._conn.execute(
-            "SELECT 1 FROM worlds WHERE identity_id = ?;",
-            (identity_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM worlds WHERE identity_id = ?;",
+                (identity_id,),
+            ).fetchone()
         if row is None:
             raise KeyError(f"unknown world for identity_id: {identity_id!r}")
 
@@ -179,11 +188,14 @@ class WorldStateStore:
         seed_manifest: Mapping[str, Any] | str | Path,
         rootfs_manifest: Mapping[str, Any] | str | Path = DEFAULT_ROOTFS_MANIFEST_PATH,
         repo_root: Path | None = None,
+        reset_on_container_swap: bool = False,
     ) -> bool:
         """Seed baseline files and DB rows for ``identity_id`` idempotently.
 
-        Returns ``True`` if a new world was created, or ``False`` if ``identity_id``
-        was already initialized (leaving existing state untouched).
+        Returns ``True`` if a new world was created (or replaced when
+        ``reset_on_container_swap=True`` and ``container_id`` changed), or
+        ``False`` if ``identity_id`` was already initialized with the same
+        container (or ``reset_on_container_swap=False``).
         """
         if not identity_id:
             raise ValueError("identity_id must be non-empty")
@@ -192,12 +204,110 @@ class WorldStateStore:
         if not login_user:
             raise ValueError("login_user must be non-empty")
 
-        existing = self._conn.execute(
-            "SELECT 1 FROM worlds WHERE identity_id = ?;",
-            (identity_id,),
-        ).fetchone()
-        if existing is not None:
-            return False
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT container_id FROM worlds WHERE identity_id = ?;",
+                (identity_id,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    reset_on_container_swap
+                    and str(existing["container_id"]) != container_id
+                ):
+                    self.replace_container(
+                        identity_id,
+                        container_id=container_id,
+                        login_user=login_user,
+                        last_sync_at=last_sync_at,
+                        source_host=source_host,
+                        seed_manifest=seed_manifest,
+                        rootfs_manifest=rootfs_manifest,
+                        repo_root=repo_root,
+                    )
+                    return True
+                return False
+
+            seed_data = _load_manifest_arg(seed_manifest)
+            rootfs_data = _load_manifest_arg(rootfs_manifest)
+            resolved_root = repo_root or REPO_ROOT
+
+            effective_sync_at = last_sync_at or str(seed_data["last_sync_at"])
+            effective_source_host = source_host or str(seed_data["source_host"])
+            now_iso = _utc_now_iso()
+
+            baseline_files = _extract_baseline_files(
+                identity_id=identity_id,
+                rootfs_data=rootfs_data,
+                default_mtime=effective_sync_at,
+                created_at=now_iso,
+                repo_root=resolved_root,
+            )
+            baseline_db_rows = _extract_baseline_db_rows(
+                identity_id=identity_id,
+                seed_data=seed_data,
+                created_at=now_iso,
+            )
+
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO worlds (
+                        identity_id, container_id, login_user,
+                        last_sync_at, source_host, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        identity_id,
+                        container_id,
+                        login_user,
+                        effective_sync_at,
+                        effective_source_host,
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                if cur.rowcount == 0:
+                    return False
+
+                self._conn.executemany(
+                    """
+                    INSERT INTO world_files (
+                        identity_id, path, owner, group_name, mode,
+                        mtime, sha256, source, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    baseline_files,
+                )
+                self._conn.executemany(
+                    """
+                    INSERT INTO world_db_rows (
+                        identity_id, table_name, pk_int, unique_key,
+                        fk_refs_json, record_ts, summary_json, source, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    baseline_db_rows,
+                )
+            return True
+
+    def replace_container(
+        self,
+        identity_id: str,
+        *,
+        container_id: str,
+        login_user: str,
+        last_sync_at: str | None = None,
+        source_host: str | None = None,
+        seed_manifest: Mapping[str, Any] | str | Path,
+        rootfs_manifest: Mapping[str, Any] | str | Path = DEFAULT_ROOTFS_MANIFEST_PATH,
+        repo_root: Path | None = None,
+    ) -> None:
+        """Atomically replace a stale/dead container's world state with fresh baseline."""
+        if not identity_id:
+            raise ValueError("identity_id must be non-empty")
+        if not container_id:
+            raise ValueError("container_id must be non-empty")
+        if not login_user:
+            raise ValueError("login_user must be non-empty")
 
         seed_data = _load_manifest_arg(seed_manifest)
         rootfs_data = _load_manifest_arg(rootfs_manifest)
@@ -220,10 +330,14 @@ class WorldStateStore:
             created_at=now_iso,
         )
 
-        with self._conn:
-            cur = self._conn.execute(
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM worlds WHERE identity_id = ?;",
+                (identity_id,),
+            )
+            self._conn.execute(
                 """
-                INSERT OR IGNORE INTO worlds (
+                INSERT INTO worlds (
                     identity_id, container_id, login_user,
                     last_sync_at, source_host, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?);
@@ -238,9 +352,6 @@ class WorldStateStore:
                     now_iso,
                 ),
             )
-            if cur.rowcount == 0:
-                return False
-
             self._conn.executemany(
                 """
                 INSERT INTO world_files (
@@ -259,7 +370,6 @@ class WorldStateStore:
                 """,
                 baseline_db_rows,
             )
-        return True
 
     def record_injected_file(
         self,
@@ -284,7 +394,7 @@ class WorldStateStore:
 
         ts = created_at or _utc_now_iso()
         try:
-            with self._conn:
+            with self._lock, self._conn:
                 self._conn.execute(
                     """
                     INSERT INTO world_files (
@@ -312,6 +422,82 @@ class WorldStateStore:
                 f"file path already exists for {identity_id!r}: {norm_path}"
             ) from exc
 
+    def record_injected_file_with_honeytoken(
+        self,
+        identity_id: str,
+        *,
+        path: str,
+        owner: str,
+        group_name: str,
+        mode: str,
+        token_id: str,
+        kind: str,
+        mtime: str | None = None,
+        sha256: str | None = None,
+        content: bytes | str | None = None,
+        created_at: str | None = None,
+        planted_at: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Atomically record an injected file and its honeytoken in one transaction."""
+        norm_path = _validate_path(path)
+        if not token_id:
+            raise ValueError("token_id must be non-empty")
+        if not kind:
+            raise ValueError("kind must be non-empty")
+        self._require_world(identity_id)
+
+        if sha256 is None and content is not None:
+            raw = content.encode("utf-8") if isinstance(content, str) else content
+            sha256 = hashlib.sha256(raw).hexdigest()
+
+        ts = created_at or _utc_now_iso()
+        ht_ts = planted_at or ts
+        try:
+            with self._lock, self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO world_files (
+                        identity_id, path, owner, group_name, mode,
+                        mtime, sha256, source, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'injected', ?);
+                    """,
+                    (
+                        identity_id,
+                        norm_path,
+                        owner,
+                        group_name,
+                        mode,
+                        mtime,
+                        sha256,
+                        ts,
+                    ),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO world_honeytokens (
+                        token_id, identity_id, kind, target_path,
+                        db_table, db_pk, planted_at, metadata_json
+                    ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?);
+                    """,
+                    (
+                        token_id,
+                        identity_id,
+                        kind,
+                        norm_path,
+                        ht_ts,
+                        _json_dumps(metadata),
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE worlds SET updated_at = ? WHERE identity_id = ?;",
+                    (ht_ts, identity_id),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise WorldStateCollisionError(
+                f"atomic file/honeytoken collision for {identity_id!r}: {norm_path} / {token_id!r}"
+            ) from exc
+
     def record_injected_db_row(
         self,
         identity_id: str,
@@ -330,16 +516,15 @@ class WorldStateStore:
             raise ValueError(f"pk_int must be a positive integer: {pk_int!r}")
         self._require_world(identity_id)
 
-        if unique_key is not None and self.unique_key_exists(
-            identity_id, table, unique_key
-        ):
-            raise WorldStateCollisionError(
-                f"unique_key {unique_key!r} already exists in {table} for {identity_id!r}"
-            )
-
         ts = created_at or _utc_now_iso()
         try:
-            with self._conn:
+            with self._lock, self._conn:
+                if unique_key is not None and self.unique_key_exists(
+                    identity_id, table, unique_key
+                ):
+                    raise WorldStateCollisionError(
+                        f"unique_key {unique_key!r} already exists in {table} for {identity_id!r}"
+                    )
                 self._conn.execute(
                     """
                     INSERT INTO world_db_rows (
@@ -367,6 +552,111 @@ class WorldStateStore:
                 f"primary key {pk_int} already exists in {table} for {identity_id!r}"
             ) from exc
 
+    def record_injected_db_rows_with_honeytoken(
+        self,
+        identity_id: str,
+        *,
+        table_name: str,
+        pk_int: int,
+        token_id: str,
+        kind: str,
+        unique_key: str | None = None,
+        fk_refs: Mapping[str, Any] | None = None,
+        record_ts: str | None = None,
+        summary: Mapping[str, Any] | None = None,
+        audit_entry: Mapping[str, Any] | None = None,
+        created_at: str | None = None,
+        planted_at: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Atomically record DB row, optional paired audit_log row, and honeytoken."""
+        table = _validate_table_name(table_name)
+        if not isinstance(pk_int, int) or isinstance(pk_int, bool) or pk_int <= 0:
+            raise ValueError(f"pk_int must be a positive integer: {pk_int!r}")
+        if not token_id:
+            raise ValueError("token_id must be non-empty")
+        if not kind:
+            raise ValueError("kind must be non-empty")
+        self._require_world(identity_id)
+
+        ts = created_at or _utc_now_iso()
+        ht_ts = planted_at or ts
+        try:
+            with self._lock, self._conn:
+                if unique_key is not None and self.unique_key_exists(
+                    identity_id, table, unique_key
+                ):
+                    raise WorldStateCollisionError(
+                        f"unique_key {unique_key!r} already exists in {table} for {identity_id!r}"
+                    )
+                self._conn.execute(
+                    """
+                    INSERT INTO world_db_rows (
+                        identity_id, table_name, pk_int, unique_key,
+                        fk_refs_json, record_ts, summary_json, source, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'injected', ?);
+                    """,
+                    (
+                        identity_id,
+                        table,
+                        pk_int,
+                        unique_key,
+                        _json_dumps(fk_refs),
+                        record_ts,
+                        _json_dumps(summary),
+                        ts,
+                    ),
+                )
+                if audit_entry is not None:
+                    next_audit_pk = self.get_max_pk(identity_id, "audit_log") + 1
+                    audit_ts = str(audit_entry["ts"])
+                    audit_summary = {
+                        "id": next_audit_pk,
+                        "ts": audit_ts,
+                        "username": str(audit_entry["username"]),
+                        "action": str(audit_entry["action"]),
+                    }
+                    self._conn.execute(
+                        """
+                        INSERT INTO world_db_rows (
+                            identity_id, table_name, pk_int, unique_key,
+                            fk_refs_json, record_ts, summary_json, source, created_at
+                        ) VALUES (?, 'audit_log', ?, NULL, '{}', ?, ?, 'injected', ?);
+                        """,
+                        (
+                            identity_id,
+                            next_audit_pk,
+                            audit_ts,
+                            _json_dumps(audit_summary),
+                            ts,
+                        ),
+                    )
+                self._conn.execute(
+                    """
+                    INSERT INTO world_honeytokens (
+                        token_id, identity_id, kind, target_path,
+                        db_table, db_pk, planted_at, metadata_json
+                    ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?);
+                    """,
+                    (
+                        token_id,
+                        identity_id,
+                        kind,
+                        table,
+                        pk_int,
+                        ht_ts,
+                        _json_dumps(metadata),
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE worlds SET updated_at = ? WHERE identity_id = ?;",
+                    (ht_ts, identity_id),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise WorldStateCollisionError(
+                f"atomic DB/honeytoken collision for {identity_id!r}: {table}#{pk_int} / {token_id!r}"
+            ) from exc
+
     def record_honeytoken(
         self,
         identity_id: str,
@@ -392,7 +682,7 @@ class WorldStateStore:
 
         ts = planted_at or _utc_now_iso()
         try:
-            with self._conn:
+            with self._lock, self._conn:
                 self._conn.execute(
                     """
                     INSERT INTO world_honeytokens (
@@ -420,6 +710,15 @@ class WorldStateStore:
                 f"honeytoken token_id already recorded: {token_id!r}"
             ) from exc
 
+    def token_id_exists(self, token_id: str) -> bool:
+        """Return True if ``token_id`` is already recorded in ``world_honeytokens``."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM world_honeytokens WHERE token_id = ?;",
+                (token_id,),
+            ).fetchone()
+        return row is not None
+
     def update_sync_status(
         self,
         identity_id: str,
@@ -430,7 +729,7 @@ class WorldStateStore:
         """Update the recorded sync timestamp (and optional source host) for a world."""
         self._require_world(identity_id)
         now_iso = _utc_now_iso()
-        with self._conn:
+        with self._lock, self._conn:
             if source_host is not None:
                 self._conn.execute(
                     """
@@ -452,102 +751,110 @@ class WorldStateStore:
 
     def path_exists(self, identity_id: str, path: str) -> bool:
         norm_path = posixpath.normpath(path) if path.startswith("/") else path
-        row = self._conn.execute(
-            "SELECT 1 FROM world_files WHERE identity_id = ? AND path = ?;",
-            (identity_id, norm_path),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM world_files WHERE identity_id = ? AND path = ?;",
+                (identity_id, norm_path),
+            ).fetchone()
         return row is not None
 
     def list_paths(self, identity_id: str, *, source: str | None = None) -> list[str]:
-        if source is not None:
-            if source not in ("baseline", "injected"):
-                raise ValueError(f"invalid file source: {source!r}")
-            rows = self._conn.execute(
-                """
-                SELECT path FROM world_files
-                 WHERE identity_id = ? AND source = ?
-                 ORDER BY path ASC;
-                """,
-                (identity_id, source),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                """
-                SELECT path FROM world_files
-                 WHERE identity_id = ?
-                 ORDER BY path ASC;
-                """,
-                (identity_id,),
-            ).fetchall()
+        with self._lock:
+            if source is not None:
+                if source not in ("baseline", "injected"):
+                    raise ValueError(f"invalid file source: {source!r}")
+                rows = self._conn.execute(
+                    """
+                    SELECT path FROM world_files
+                     WHERE identity_id = ? AND source = ?
+                     ORDER BY path ASC;
+                    """,
+                    (identity_id, source),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT path FROM world_files
+                     WHERE identity_id = ?
+                     ORDER BY path ASC;
+                    """,
+                    (identity_id,),
+                ).fetchall()
         return [str(r["path"]) for r in rows]
 
     def get_file(self, identity_id: str, path: str) -> dict[str, Any] | None:
         norm_path = posixpath.normpath(path) if path.startswith("/") else path
-        row = self._conn.execute(
-            "SELECT * FROM world_files WHERE identity_id = ? AND path = ?;",
-            (identity_id, norm_path),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM world_files WHERE identity_id = ? AND path = ?;",
+                (identity_id, norm_path),
+            ).fetchone()
         return dict(row) if row is not None else None
 
     def get_max_pk(self, identity_id: str, table_name: str) -> int:
         table = _validate_table_name(table_name)
-        row = self._conn.execute(
-            """
-            SELECT MAX(pk_int) AS max_pk FROM world_db_rows
-             WHERE identity_id = ? AND table_name = ?;
-            """,
-            (identity_id, table),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT MAX(pk_int) AS max_pk FROM world_db_rows
+                 WHERE identity_id = ? AND table_name = ?;
+                """,
+                (identity_id, table),
+            ).fetchone()
         return (
             int(row["max_pk"]) if row is not None and row["max_pk"] is not None else 0
         )
 
     def get_table_max_pks(self, identity_id: str) -> dict[str, int]:
-        rows = self._conn.execute(
-            """
-            SELECT table_name, MAX(pk_int) AS max_pk
-              FROM world_db_rows
-             WHERE identity_id = ?
-             GROUP BY table_name;
-            """,
-            (identity_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT table_name, MAX(pk_int) AS max_pk
+                  FROM world_db_rows
+                 WHERE identity_id = ?
+                 GROUP BY table_name;
+                """,
+                (identity_id,),
+            ).fetchall()
         max_by_table = {str(r["table_name"]): int(r["max_pk"]) for r in rows}
         return {table: max_by_table.get(table, 0) for table in PORTAL_TABLES}
 
     def pk_exists(self, identity_id: str, table_name: str, pk_int: int) -> bool:
         table = _validate_table_name(table_name)
-        row = self._conn.execute(
-            """
-            SELECT 1 FROM world_db_rows
-             WHERE identity_id = ? AND table_name = ? AND pk_int = ?;
-            """,
-            (identity_id, table, pk_int),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM world_db_rows
+                 WHERE identity_id = ? AND table_name = ? AND pk_int = ?;
+                """,
+                (identity_id, table, pk_int),
+            ).fetchone()
         return row is not None
 
     def unique_key_exists(
         self, identity_id: str, table_name: str, unique_key: str
     ) -> bool:
         table = _validate_table_name(table_name)
-        row = self._conn.execute(
-            """
-            SELECT 1 FROM world_db_rows
-             WHERE identity_id = ? AND table_name = ? AND unique_key = ?;
-            """,
-            (identity_id, table, unique_key),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM world_db_rows
+                 WHERE identity_id = ? AND table_name = ? AND unique_key = ?;
+                """,
+                (identity_id, table, unique_key),
+            ).fetchone()
         return row is not None
 
     def get_max_timestamp(self, identity_id: str, table_name: str) -> str | None:
         table = _validate_table_name(table_name)
-        row = self._conn.execute(
-            """
-            SELECT MAX(record_ts) AS max_ts FROM world_db_rows
-             WHERE identity_id = ? AND table_name = ? AND record_ts IS NOT NULL;
-            """,
-            (identity_id, table),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT MAX(record_ts) AS max_ts FROM world_db_rows
+                 WHERE identity_id = ? AND table_name = ? AND record_ts IS NOT NULL;
+                """,
+                (identity_id, table),
+            ).fetchone()
         if row is None or row["max_ts"] is None:
             return None
         return str(row["max_ts"])
@@ -572,7 +879,8 @@ class WorldStateStore:
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
-        rows = self._conn.execute(sql, tuple(params)).fetchall()
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [
             {
                 "table_name": str(r["table_name"]),
@@ -588,23 +896,25 @@ class WorldStateStore:
         ]
 
     def get_world(self, identity_id: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT * FROM worlds WHERE identity_id = ?;",
-            (identity_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM worlds WHERE identity_id = ?;",
+                (identity_id,),
+            ).fetchone()
         return dict(row) if row is not None else None
 
     def list_honeytokens(self, identity_id: str) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            """
-            SELECT token_id, identity_id, kind, target_path, db_table, db_pk,
-                   planted_at, metadata_json
-              FROM world_honeytokens
-             WHERE identity_id = ?
-             ORDER BY planted_at ASC, token_id ASC;
-            """,
-            (identity_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT token_id, identity_id, kind, target_path, db_table, db_pk,
+                       planted_at, metadata_json
+                  FROM world_honeytokens
+                 WHERE identity_id = ?
+                 ORDER BY planted_at ASC, token_id ASC;
+                """,
+                (identity_id,),
+            ).fetchall()
         return [
             {
                 "token_id": str(r["token_id"]),

@@ -15,6 +15,7 @@ from decoy.injector.freeze import (
     evaluate_freeze_state,
     is_db_insert_frozen,
     is_file_path_frozen,
+    is_web_path_frozen,
 )
 from decoy.injector.honeytokens import (
     ALLOWED_HONEYTOKEN_KINDS,
@@ -87,6 +88,7 @@ __all__ = [
     "generate_token_id",
     "is_db_insert_frozen",
     "is_file_path_frozen",
+    "is_web_path_frozen",
     "parse_brain_v02_artifact",
     "plant_db_honeytoken",
     "plant_file_honeytoken",

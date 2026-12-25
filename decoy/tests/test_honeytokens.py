@@ -476,6 +476,31 @@ def test_plant_file_honeytoken_aborts_on_validation_publish_and_inject_failures(
     assert res_dep.registered is False
     assert call_log_4 == []
 
+    # 5. Pre-existing token_id collides before publish_event ([M-4]).
+    world_store.record_honeytoken(
+        IDENTITY_ID,
+        token_id="awskey-dup00001",
+        kind="aws_key",
+        target_path="/tmp/other_token.txt",
+    )
+    call_log_5: list[str] = []
+    res_dup = plant_file_honeytoken(
+        _honeytoken_file_proposal(),
+        identity_id=IDENTITY_ID,
+        session_id=SESSION_ID,
+        world_state=world_store,
+        universe=universe,
+        freeze_state=evaluate_freeze_state([]),
+        event_publisher=_RecordingPublisher(call_log_5),
+        file_injector=_RecordingFileInjector(call_log_5),
+        token_id="awskey-dup00001",
+    )
+    assert res_dup.ok is False
+    assert res_dup.registered is False
+    assert res_dup.planted is False
+    assert any(i.code == "token_id_exists" for i in res_dup.validation_issues)
+    assert call_log_5 == []
+
 
 def test_db_api_key_honeytoken_prepare_register_and_plant(
     world_store: WorldStateStore,
@@ -492,7 +517,7 @@ def test_db_api_key_honeytoken_prepare_register_and_plant(
         secret=secret,
         label="customs_bridge_ro",
         owner_actor="yadel",
-        created_at="2026-11-30T10:00:00Z",
+        created_at="2026-12-03T06:00:00Z",
         source_ip="10.20.4.12",
         universe=universe,
         expires_at="2027-06-01",
@@ -557,7 +582,7 @@ def test_db_api_key_honeytoken_prepare_register_and_plant(
         secret=secret_2,
         label="s3_archive_ro",
         owner_actor="yadel",
-        created_at="2026-12-01T11:00:00Z",
+        created_at="2026-12-03T06:00:00Z",
         source_ip="172.16.8.4",
         universe=universe,
     )
@@ -593,7 +618,7 @@ def test_db_api_key_honeytoken_prepare_register_and_plant(
         ),
         label="frozen_key_test",
         owner_actor="yadel",
-        created_at="2026-12-01T12:00:00Z",
+        created_at="2026-12-03T06:00:00Z",
         source_ip="192.168.1.9",
         universe=universe,
     )
@@ -618,3 +643,22 @@ def test_db_api_key_honeytoken_prepare_register_and_plant(
     assert res_3.planted is False
     assert call_log_3 == []
     assert not world_store.pk_exists(IDENTITY_ID, "api_keys", 8)
+
+    # Duplicate token_id on DB honeytoken aborts before publish_event ([M-4]).
+    call_log_4: list[str] = []
+    res_dup_db = plant_db_honeytoken(
+        proposal_3,
+        identity_id=IDENTITY_ID,
+        session_id=SESSION_ID,
+        token_id=token_id,
+        kind="api_key",
+        world_state=world_store,
+        universe=universe,
+        freeze_state=evaluate_freeze_state([]),
+        event_publisher=_RecordingPublisher(call_log_4),
+        db_inserter=_RecordingDbInserter(call_log_4),
+    )
+    assert res_dup_db.ok is False
+    assert res_dup_db.registered is False
+    assert any(i.code == "token_id_exists" for i in res_dup_db.validation_issues)
+    assert call_log_4 == []

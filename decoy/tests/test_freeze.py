@@ -14,6 +14,7 @@ from decoy.injector import (
     evaluate_freeze_state,
     is_db_insert_frozen,
     is_file_path_frozen,
+    is_web_path_frozen,
 )
 
 # Mirrors Security D's observability/db.py schema for seen_ledger and sessions.
@@ -76,6 +77,24 @@ def test_sqlite_seen_ledger_reader_readonly_and_session_lookup(
         )
         conn.execute(
             """
+            INSERT INTO sessions (
+                session_id, identity_id, door, src_ip, username,
+                credential_kind, container_id, started_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                "sess-001-web",
+                "id-4a91f20c3b8e1104",
+                "web",
+                "203.0.113.10",
+                "admin",
+                "bait_fixed",
+                "decoy-a1b2c3d4",
+                "2026-12-04T09:05:00Z",
+            ),
+        )
+        conn.execute(
+            """
             INSERT INTO seen_ledger (
                 event_id, identity_id, session_id, ts, kind,
                 method, path, abs_path, query, status_code, redirect_location
@@ -121,12 +140,33 @@ def test_sqlite_seen_ledger_reader_readonly_and_session_lookup(
         conn.close()
 
     with SqliteSeenLedgerReader(db_path) as reader:
-        info = reader.get_session_info("id-4a91f20c3b8e1104")
+        # Latest session defaults to most recently started (web/admin).
+        latest_info = reader.get_session_info("id-4a91f20c3b8e1104")
+        assert latest_info is not None
+        assert latest_info["username"] == "admin"
+        assert latest_info["session_id"] == "sess-001-web"
+
+        # Passing session_id fetches the exact SSH session's login_user.
+        info = reader.get_session_info("id-4a91f20c3b8e1104", session_id="sess-001")
         assert info is not None
         assert info["username"] == "deploy"
         assert info["login_user"] == "deploy"
         assert info["container_id"] == "decoy-a1b2c3d4"
         assert reader.get_session_info("id-missing") is None
+        assert (
+            reader.get_session_info("id-4a91f20c3b8e1104", session_id="missing") is None
+        )
+
+        # Multi-thread read safety.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            threaded = list(
+                pool.map(
+                    lambda _: len(reader.list_seen("id-4a91f20c3b8e1104")), range(6)
+                )
+            )
+        assert threaded == [1] * 6
 
         entries = reader.list_seen("id-4a91f20c3b8e1104")
         assert len(entries) == 1
@@ -292,7 +332,11 @@ def test_web_list_detail_404_absent_row_slice_and_sqli_whole_datastore() -> None
             ),
         ]
     )
-    assert is_file_path_frozen(not_found_freeze, "/missing/probe")[0] is True
+    # Web URL 404s stay in frozen_web_paths and never pollute filesystem frozen_paths.
+    assert is_web_path_frozen(not_found_freeze, "/missing/probe")[0] is True
+    assert is_web_path_frozen(not_found_freeze, "/orders/VSL9999-0001")[0] is True
+    assert "/missing/probe" not in not_found_freeze.frozen_paths
+    assert is_file_path_frozen(not_found_freeze, "/missing/probe") == (False, None)
     assert (
         is_db_insert_frozen(
             not_found_freeze, "orders", pk_int=601, unique_key="VSL9999-0001"
