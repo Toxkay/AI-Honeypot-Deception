@@ -54,6 +54,7 @@ KEY_TYPES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")
 SYNC_STATUS_PATH = "/opt/portal/data/sync_status.json"
 DEFAULT_SYNC_SOURCE_HOST = "alex-db01.corp.vessara.com"
 SYNC_UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+MIN_SYNC_DT = datetime(2026, 12, 3, 6, 0, 0, tzinfo=UTC)
 
 
 class IncusError(Exception):
@@ -514,11 +515,12 @@ class IncusBackend:
                     existing = parsed
             except (IncusError, ValueError):
                 pass
+            sync_dt = max(datetime.now(UTC), MIN_SYNC_DT)
             payload = {
                 **existing,
                 "source_host": existing.get("source_host") or DEFAULT_SYNC_SOURCE_HOST,
                 "status": existing.get("status") or "ok",
-                "last_sync_at": datetime.now(UTC).strftime(SYNC_UTC_FORMAT),
+                "last_sync_at": sync_dt.strftime(SYNC_UTC_FORMAT),
             }
             portal_gid = _resolve_id(name, "g", "portal")
             with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as f:
