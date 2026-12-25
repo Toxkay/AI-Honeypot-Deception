@@ -150,7 +150,14 @@ def test_portal_deploy_allowlist_and_debian_backup_prereq(manifest: dict) -> Non
     assert actual_runtime_files == included
 
     prereq_text = "\n".join(manifest.get("prerequisites", []))
-    assert "usermod -d /home/backup -m -s /bin/bash backup" in prereq_text
+    expected_backup_cmd = (
+        "install -d -m 0750 -o backup -g backup /home/backup "
+        "&& cp -a /etc/skel/. /home/backup/ "
+        "&& chown -R backup:backup /home/backup "
+        "&& usermod -d /home/backup -s /bin/bash backup"
+    )
+    assert expected_backup_cmd in prereq_text
+    assert "usermod -d /home/backup -m" not in prereq_text
     assert "authorized_keys" in prereq_text
 
 
