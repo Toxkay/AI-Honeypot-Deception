@@ -71,8 +71,14 @@ def build_world_state_slice(
     frozen_paths: Sequence[str] = (),
     frozen_db_scopes: Sequence[Any] = (),
     max_samples: int = 5,
+    include_internal_ids: bool = False,
 ) -> dict[str, Any]:
     """Return a read-only per-session World State context slice.
+
+    By default (``include_internal_ids=False``), returns only the 7 prompt-safe
+    keys expected by ``brain/BRAIN.md`` v0.2 so host-side identifiers
+    (``identity_id``, ``container_id``) and ``table_max_pks`` never leak into
+    LLM prompts. Pass ``include_internal_ids=True`` for injector-internal use.
 
     Never exposes ``world_honeytokens`` or internal bookkeeping metadata such as
     ``source``, ``is_anchor``, ``token_id``, or ``metadata_json``.
@@ -85,7 +91,6 @@ def build_world_state_slice(
         raise KeyError(f"unknown world for identity_id: {identity_id!r}")
 
     existing_paths = store.list_paths(identity_id)
-    table_max_pks = store.get_table_max_pks(identity_id)
 
     customer_rows = store.list_db_rows(identity_id, "customers")
     anchor_customers = [
@@ -119,16 +124,13 @@ def build_world_state_slice(
         if not r["summary"].get("is_admin")
     ][:max_samples]
 
-    return {
-        "identity_id": world["identity_id"],
-        "container_id": world["container_id"],
+    result: dict[str, Any] = {
         "last_sync_at": world["last_sync_at"],
         "source_host": world["source_host"],
         "login_user": world["login_user"],
         "existing_paths": existing_paths,
         "frozen_paths": sorted({str(p) for p in frozen_paths}),
         "frozen_db_scopes": [_serialize_db_scope(s) for s in frozen_db_scopes],
-        "table_max_pks": table_max_pks,
         "reference_samples": {
             "customers": customer_samples,
             "orders": order_samples,
@@ -136,3 +138,8 @@ def build_world_state_slice(
             "staff": staff_samples,
         },
     }
+    if include_internal_ids:
+        result["identity_id"] = world["identity_id"]
+        result["container_id"] = world["container_id"]
+        result["table_max_pks"] = store.get_table_max_pks(identity_id)
+    return result

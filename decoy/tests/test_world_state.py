@@ -579,8 +579,16 @@ def test_build_world_state_slice_bounded_freeze_passthrough_and_no_honeytoken_le
             max_samples=3,
         )
 
-        assert ws_slice["identity_id"] == "id-ctx-0001"
-        assert ws_slice["container_id"] == "decoy-cafe1234"
+        # Default call (include_internal_ids=False) returns only the 7 prompt-safe keys.
+        assert set(ws_slice.keys()) == {
+            "last_sync_at",
+            "source_host",
+            "login_user",
+            "existing_paths",
+            "frozen_paths",
+            "frozen_db_scopes",
+            "reference_samples",
+        }
         assert ws_slice["last_sync_at"] == seed_manifest["last_sync_at"]
         assert ws_slice["source_host"] == "alex-db01.corp.vessara.com"
         assert ws_slice["login_user"] == "deploy"
@@ -599,7 +607,6 @@ def test_build_world_state_slice_bounded_freeze_passthrough_and_no_honeytoken_le
                 "value": "VSL9999-0001",
             },
         ]
-        assert ws_slice["table_max_pks"] == seed_manifest["max_ids"]
 
         samples = ws_slice["reference_samples"]
         assert set(samples.keys()) == {"customers", "orders", "invoices", "staff"}
@@ -617,9 +624,12 @@ def test_build_world_state_slice_bounded_freeze_passthrough_and_no_honeytoken_le
         )
         assert all(s["username"] != "admin" for s in samples["staff"])
 
-        # Zero honeytoken or internal bookkeeping leakage anywhere in serialized output.
+        # Zero honeytoken, host-side ID, or internal bookkeeping leakage in prompt slice.
         serialized = json.dumps(ws_slice)
         for leak in (
+            "id-ctx-0001",
+            "decoy-cafe1234",
+            "table_max_pks",
             "tok-supersecret-998877",
             "VSLKSECRETVALUE99887",
             "world_honeytokens",
@@ -628,6 +638,18 @@ def test_build_world_state_slice_bounded_freeze_passthrough_and_no_honeytoken_le
             "metadata_json",
         ):
             assert leak not in serialized
+
+        # Injector-internal mode explicitly includes identity_id, container_id, table_max_pks.
+        internal_slice = build_world_state_slice(
+            store,
+            "id-ctx-0001",
+            max_samples=2,
+            include_internal_ids=True,
+        )
+        assert internal_slice["identity_id"] == "id-ctx-0001"
+        assert internal_slice["container_id"] == "decoy-cafe1234"
+        assert internal_slice["table_max_pks"] == seed_manifest["max_ids"]
+        assert "tok-supersecret-998877" not in json.dumps(internal_slice)
 
         # max_samples=0 produces empty sample lists, negative raises ValueError.
         zero_slice = build_world_state_slice(store, "id-ctx-0001", max_samples=0)
