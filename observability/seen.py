@@ -31,8 +31,17 @@ LISTING = {"ls", "dir", "vdir", "tree", "du", "find"}
 READING = {
     "cat", "tac", "nl", "less", "more", "head", "tail", "strings", "xxd", "od",
     "file", "stat", "bat",
+    "vi", "vim", "view", "nvim", "nano", "pico", "emacs", "ed",
+    "cp", "base64", "sort", "uniq", "cut", "wc",
 }  # fmt: skip
-SEARCHING = {"grep", "egrep", "fgrep", "rg"}  # first argument is the pattern
+SEARCHING = {
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "awk",
+    "sed",
+}  # first argument is the pattern or script
 WRAPPERS = {"sudo", "time", "nohup", "env"}  # run another command, so look past them
 SEPARATORS = {";", "&&", "||", "|", "&", "|&"}
 

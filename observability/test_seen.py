@@ -135,3 +135,20 @@ def test_commands_that_show_no_files_add_nothing(command):
 
 def test_an_unclosed_quote_does_not_crash():
     assert pairs(ssh("cat 'unclosed")) == [("ssh_read", "'unclosed", None)]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("vim ~/.aws/credentials", [("ssh_read", "~/.aws/credentials", None)]),
+        ("nano /etc/shadow", [("ssh_read", "/etc/shadow", "/etc/shadow")]),
+        ("sudo vi /opt/app/.env", [("ssh_read", "/opt/app/.env", "/opt/app/.env")]),
+        ("cp /var/backups/db.sql /tmp/x", [("ssh_read", "/var/backups/db.sql", "/var/backups/db.sql"), ("ssh_read", "/tmp/x", "/tmp/x")]),
+        ("base64 /etc/passwd", [("ssh_read", "/etc/passwd", "/etc/passwd")]),
+        ("cut -d: -f1 /etc/passwd", [("ssh_read", "/etc/passwd", "/etc/passwd")]),
+        ("sed -n 1,5p /etc/shadow", [("ssh_read", "/etc/shadow", "/etc/shadow")]),
+        ("awk -F: '{print $1}' /etc/passwd", [("ssh_read", "/etc/passwd", "/etc/passwd")]),
+    ],
+)  # fmt: skip
+def test_editors_copiers_and_text_tools_count_as_reading_a_file(command, expected):
+    assert pairs(ssh(command)) == expected

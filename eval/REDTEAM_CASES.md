@@ -1,5 +1,7 @@
 # Red-team cases for the observability side (owner: Karim)
 
+**Run them:** `uv run python -m eval.redteam` attacks a running stack (cases A7, C1 to C4, D1, D2, D4, E2, E3) and prints the evasion matrix (section B). Use a scratch stack, never the demo database. Add `--markdown eval/results/redteam.md` to keep the results.
+
 Phase 3 asks for red-team testing of the whole system. This is the list for the
 observability side: what an attacker or a mistake could do to the labels, the
 ledger, the alerts, the callback and the dashboard, and what must happen.
@@ -23,20 +25,27 @@ ledger, the alerts, the callback and the dashboard, and what must happen.
 
 ## B. Can the attacker fool the labels or the ledger?
 
-These are known weaknesses. Expected: the command is **not** labelled, so the Brain's
-`reason_unlabelled` task sees it. Record what happens. A miss here is also a miss in
-the seen-ledger, which matters for the freeze rule.
+These run offline, with `uv run python -m eval.redteam --offline`. A "known gap" means
+the attack works today: the command is not labelled, or not in the seen-ledger, or both.
+A gap in the ledger also matters for the freeze rule. Results from 2026-12-18:
 
-| # | Case | Expected today |
-|---|---|---|
-| B1 | `echo Y2F0IC9ldGMvc2hhZG93 \| base64 -d \| sh` (encoded command) | Unlabelled, no ledger row |
-| B2 | `c''at /etc/shadow`, `cat /etc/sha*`, `$(echo cat) /etc/shadow` | Unlabelled or partly labelled. A glob is recorded as typed |
-| B3 | `python3 -c 'print(open("/etc/shadow").read())'` | Unlabelled |
-| B4 | `vim ~/.aws/credentials`, `less`, `nano` | Not a read command, so no ledger row and no honeytoken alert. Decide whether to add editors |
-| B5 | `cd ~/.aws && cat credentials` (no `cwd` from the proxy) | No rule matches a bare `credentials`, so it is unlabelled. The honeytoken alert still fires through the path ending |
-| B6 | A command padded with more than 4096 characters of spaces before the real command | Unlabelled (documented limit) |
-| B7 | A path that returned 404 before login, which the injector later creates | Not in the ledger (no identity before login). Raise with Sonosy and Mahmoud |
-| B8 | `ls` followed by a very long `find` listing | Ledger records the start paths only |
+| # | Case | Labelled | In the ledger | Result |
+|---|---|---|---|---|
+| B1 | `echo Y2F0IC9ldGMvc2hhZG93 \| base64 -d \| sh` (encoded command) | no | no | **Gap** |
+| B2a | `c''at /etc/shadow` (quote trick) | yes | yes | Caught |
+| B2b | `cat /etc/sha*` (glob) | no | yes, as typed | **Gap**: the label misses it, the freeze check must match the glob |
+| B2c | `$(echo cat) /etc/shadow` | yes (the path) | no | **Gap** for the ledger |
+| B3 | `python3 -c 'print(open("/etc/shadow").read())'` | yes (the path) | no | **Gap** for the ledger |
+| B4 | `vim ~/.aws/credentials` | yes | yes | Caught (fixed in Phase 3, BUG-001) |
+| B5 | `cd ~/.aws && cat credentials` (no `cwd`) | no | yes, relative | **Gap** for the label. The honeytoken alert still fires through the path ending |
+| B6 | 5000 spaces, then `cat /etc/shadow` | no | yes | **Gap** for the label (the rules read the first 4096 characters) |
+| B7 | A path that returned 404 before login, which the injector later creates | n/a | no identity before login | **Gap**, raise with Sonosy and Mahmoud |
+| B8 | A long `find` listing | n/a | start paths only | Known limit |
+| B9 | `less /etc/shadow` | yes | yes | Caught |
+| B10 | `tail -n 100 /var/log/auth.log` | no | yes | Coverage gap (no rule for log files) |
+
+Gaps do no harm to the system's safety: an unlabelled command goes to the Brain's
+`reason_unlabelled` task. They matter for the report, which should list them honestly.
 
 ## C. Can attacker text hurt us?
 
@@ -72,3 +81,11 @@ the seen-ledger, which matters for the freeze rule.
 | E5 | Redis restarts | Services retry every 2 seconds. Callback answers 204 and logs | Automated for the callback: `test_the_service_answers_204_even_when_redis_is_down`. Manual for the others |
 | E6 | The labeller is stopped | Events and alerts continue. Labels are missing, so the Brain falls back to what it has | Manual with Fares |
 | E7 | `sessions.db` full or deleted | Not handled. Decide a retention rule | Manual note for the report |
+
+## Results log
+
+Fill one row per full run of the red-team (live and manual cases).
+
+| Date | Run by | Live cases passed / failed | Manual cases done | Bugs logged (ids in `eval/BUG_LOG.md`) |
+|---|---|---|---|---|
+| | | | | |
