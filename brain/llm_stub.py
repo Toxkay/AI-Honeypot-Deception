@@ -4,7 +4,14 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from brain.contracts import AttackerProfile, ProposedAction
+from brain.contracts import AttackerProfile, GeneratedArtifact, ProposedAction
+from brain.fallbacks import (
+    ACTIVE_FILE_ARTIFACT_TYPES,
+    get_fallback_artifact,
+    load_fallback_artifacts,
+)
+
+_ACTIVE_TYPE_VALUES = frozenset(t.value for t in ACTIVE_FILE_ARTIFACT_TYPES)
 
 # LLM stub for Phase 0.
 # With LLM_PROVIDER=stub there is no model call, generate() just returns the
@@ -23,10 +30,10 @@ TASKS = [
 ]
 
 # model used to check the answer of each task
-# only these two have a contract for now, the other tasks are not checked yet
 MODELS = {
     "profile_update": AttackerProfile,
     "propose_action": ProposedAction,
+    "generate_artifact": GeneratedArtifact,
 }
 
 
@@ -39,7 +46,7 @@ def make_result(status, data, error, start):
         "source": "stub",
         "model_id": "stub",
         "prompt_version": "0.1",
-        "latency_ms": round((time.time() - start) * 1000, 2),
+        "latency_ms": round((time.perf_counter() - start) * 1000, 2),
     }
 
 
@@ -48,23 +55,47 @@ def generate(task, prompt="", scenario="default"):
     # prompt: not used by the stub, the real layer will send it to the model
     # scenario: which fixture to return, for example "recon"
     # never raises, a problem comes back as status "error"
-    start = time.time()
+    start = time.perf_counter()
     try:
         if task not in TASKS:
             return make_result("error", None, "unknown task " + task, start)
 
-        fixtures = json.loads(FIXTURES_FILE.read_text())
+        fixtures = json.loads(FIXTURES_FILE.read_text(encoding="utf-8"))
         options = fixtures[task]
 
-        # use the requested scenario if it exists, otherwise the default one
-        data = options.get(scenario, options["default"])
+        # use the requested scenario if it exists; for generate_artifact also support
+        # per-type static runtime fallbacks ("<type>" or "<type>:honeytoken").
+        if scenario in options:
+            data = options[scenario]
+        elif task == "generate_artifact" and scenario.endswith(":honeytoken"):
+            prefix = scenario[: -len(":honeytoken")]
+            variant = (
+                load_fallback_artifacts().get(prefix, {}).get("honeytoken")
+                if prefix in _ACTIVE_TYPE_VALUES
+                else None
+            )
+            if variant is not None:
+                data = get_fallback_artifact(
+                    prefix, honeytoken_kind=variant["honeytoken_kind"]
+                )
+            else:
+                data = options.get("honeytoken", options["default"])
+        elif task == "generate_artifact" and scenario in _ACTIVE_TYPE_VALUES:
+            data = get_fallback_artifact(scenario)
+        else:
+            data = options["default"]
 
         # check the answer with the pydantic model (only for tasks that have one)
         if task in MODELS:
             try:
                 MODELS[task].model_validate(data)
             except ValidationError as e:
-                # the fixture is broken, so return the default one as a fallback
+                # the fixture is broken, so use the default one as a fallback,
+                # but only if the default itself passes the contract
+                try:
+                    MODELS[task].model_validate(options["default"])
+                except ValidationError:
+                    return make_result("error", None, str(e), start)
                 return make_result("fallback", options["default"], str(e), start)
 
         return make_result("ok", data, None, start)

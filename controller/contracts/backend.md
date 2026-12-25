@@ -56,7 +56,7 @@ Behavior:
 - Installs the **proxy's public key** into `~<user>/.ssh/authorized_keys` for **every allowed SSH bait user** (`deploy`, `admin`, `backup`). The proxy holds the private key. **Q2 answered by A.** How B receives the public key is a small **OPEN** point (Q9).
 - **Must answer within 15 seconds.** A's gate calls `POST /allocate` with a 15 s timeout. Any error or timeout keeps the gate closed.
 - **"Reachable" means two checks pass:** SSH accepts a connection **and** the portal answers `GET /healthz` with `ok` (C's routes file reserves `/healthz` "for the controller"). Only then does `allocate` return. *(Phase 1; the stand-in has neither service.)*
-- **Portal sync-status file:** C's design shows a "last sync" time from a static file and asks that the controller refresh it at allocation so it looks fresh. See **OPEN Q8**.
+- **Portal sync-status file:** On `reused == false` (Incus), the controller refreshes `/opt/portal/data/sync_status.json` (`0644 root:portal`), preserving `source_host` and `status` and setting `last_sync_at` to the current UTC time (`…Z`). A failed write logs a warning and emits `container_error` (`operation: sync_status`) without failing allocation. See **Q8** (answered & built).
 - If the warm pool is empty, one container is built on demand. A stale container for the identity is replaced.
 - A reused allocation emits `container_allocated` again, with `reused: true`.
 - Errors: `pool_empty`, `allocate_failed`, `backend_unavailable`.
@@ -198,7 +198,7 @@ Without `REDIS_URL`, events are only logged. A Redis failure never fails the req
 | Q5 | `session_id` and `door` in Backend events | D | **ANSWERED:** `null` and `"internal"`. |
 | Q6 | Controller enforces 2 h backstop | A, B | **ANSWERED: yes.** |
 | Q7 | Seen-ledger needs a Backend event? | D | **ANSWERED:** no. |
-| Q8 | Who refreshes the portal's sync-status file at allocation, and with what? | C, B | **OPEN.** Proposal: the controller writes it at allocation (one more `inject`-style host write). C names the path and format. |
+| Q8 | Who refreshes the portal's sync-status file at allocation, and with what? | C, B | **ANSWERED & BUILT.** On `reused == false`, the Incus backend refreshes `/opt/portal/data/sync_status.json` (`0644 root:portal`), preserving `source_host` (default `alex-db01.corp.vessara.com`) and `status` (default `ok`) and updating `last_sync_at` to UTC `…Z`. Failures emit `container_error` (`operation: sync_status`) and never fail allocation. |
 | Q9 | How does B get the proxy's **public** key? | A, B | **BUILT, A to confirm.** The env var `PROXY_PUBLIC_KEY` (one OpenSSH line). |
 | Q10 | The registry has `POST /identities/{id}/expire`, "called when a decoy container is destroyed". Who calls it? | A | **OPEN.** Proposal: A's proxy calls it right after `DELETE /containers/{id}`. The controller does not depend on the registry. |
 

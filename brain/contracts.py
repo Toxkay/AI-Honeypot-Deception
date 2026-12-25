@@ -1,9 +1,38 @@
+import posixpath
+import re
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
-SCHEMA_VERSION = "0.1"
+SCHEMA_VERSION = "0.2"
+
+ALLOWED_TARGET_PREFIXES = ("/home/", "/opt/", "/var/www/", "/srv/", "/tmp/")
+ALLOWED_CONTAINER_ACCOUNTS = frozenset(
+    {
+        "deploy",
+        "admin",
+        "backup",
+        "mfahmy",
+        "yadel",
+        "hsherif",
+        "knabil",
+        "alotfy",
+        "portal",
+        "root",
+    }
+)
+MAX_ARTIFACT_BYTES = 5 * 1024 * 1024  # 5 MiB
+HONEYTOKEN_PLACEHOLDER = "{{HONEYTOKEN}}"
+_MODE_RE = re.compile(r"^0[0-7]{3}$")
 
 
 class ActorType(str, Enum):
@@ -40,10 +69,35 @@ class ActionType(str, Enum):
     FLAG_FOR_SOC = "flag_for_soc"
 
 
-class AttackerProfile(BaseModel):
+class Severity(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+class ArtifactType(str, Enum):
+    AWS_CREDENTIALS = "aws_credentials"
+    ENV_BACKUP = "env_backup"
+    SSH_CONFIG_OR_NOTE = "ssh_config_or_note"
+    OPS_SCRIPT = "ops_script"
+    INTERNAL_NOTE = "internal_note"
+    CUSTOMER_INVOICE_EXPORT = "customer_invoice_export"
+    BACKUP_MANIFEST_OR_LOG = "backup_manifest_or_log"
+    # Phase 2/3 DB honeytoken via plant_honeytoken
+    API_KEY_RECORD = "api_key_record"
+
+
+class HoneytokenKind(str, Enum):
+    AWS_KEY = "aws_key"
+    INTERNAL_API_KEY = "internal_api_key"
+    DEPLOY_CREDENTIAL = "deploy_credential"
+
+
+class AttackerProfileBase(BaseModel):
+    """Slim profile fields decided by the LLM (no deterministic headers)."""
+
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: str = SCHEMA_VERSION
     actor_type: ActorType
     goal: Goal
     target_keywords: list[Annotated[str, Field(max_length=40)]] = Field(max_length=10)
@@ -51,12 +105,137 @@ class AttackerProfile(BaseModel):
     domain: Domain
     environment: str = Field(max_length=40)
     confidence: float = Field(ge=0, le=1)
+
+
+class AttackerProfile(AttackerProfileBase):
+    schema_version: str = SCHEMA_VERSION
     events_seen: int = Field(ge=0)
 
 
-class ProposedAction(BaseModel):
+class ProposedActionBase(BaseModel):
+    """Slim action fields decided by the LLM (no deterministic headers)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: ActionType
+    rationale: str = Field(max_length=300)
+    # only for flag_for_soc: D's dashboard needs it to raise an alert
+    severity: Severity | None = None
+    # required for add_file, plant_honeytoken, raise_realism; rejected on flag_for_soc
+    artifact_type: ArtifactType | None = None
+
+    @model_validator(mode="after")
+    def validate_action_fields(self):
+        if self.action == ActionType.FLAG_FOR_SOC:
+            if self.severity is None:
+                raise ValueError("flag_for_soc needs a severity")
+            if self.artifact_type is not None:
+                raise ValueError("artifact_type is not allowed on flag_for_soc")
+        else:
+            if self.severity is not None:
+                raise ValueError("severity is only allowed on flag_for_soc")
+            if self.artifact_type is None:
+                raise ValueError(f"{self.action.value} needs an artifact_type")
+        return self
+
+
+class ProposedAction(ProposedActionBase):
+    schema_version: str = SCHEMA_VERSION
+
+
+class ReferencedEntities(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    staff_usernames: list[str] = Field(default_factory=list)
+    customer_codes: list[str] = Field(default_factory=list)
+    project_codes: list[str] = Field(default_factory=list)
+    hosts: list[str] = Field(default_factory=list)
+
+
+class GeneratedArtifactBase(BaseModel):
+    """Slim artifact fields decided by the LLM (with path, size, account, mode checks)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_path: str = Field(min_length=2)
+    content: str
+    owner: str | None = None
+    group: str | None = None
+    mode: str | None = None
+    mtime: AwareDatetime | None = None
+    referenced_entities: ReferencedEntities | None = None
+
+    @field_validator("target_path")
+    @classmethod
+    def validate_target_path(cls, v: str) -> str:
+        if not v.startswith("/") or v.endswith("/") or "//" in v:
+            raise ValueError("target_path must be a normalized absolute POSIX path")
+        parts = v.split("/")
+        if ".." in parts or "." in parts:
+            raise ValueError("target_path must not contain '..' or '.' segments")
+        if posixpath.normpath(v) != v:
+            raise ValueError("target_path must be normalized")
+        if not v.startswith(ALLOWED_TARGET_PREFIXES):
+            raise ValueError(
+                f"target_path must be inside {', '.join(ALLOWED_TARGET_PREFIXES)}"
+            )
+        return v
+
+    @field_validator("content")
+    @classmethod
+    def validate_content_size(cls, v: str) -> str:
+        if len(v.encode("utf-8")) > MAX_ARTIFACT_BYTES:
+            raise ValueError("content exceeds 5 MiB UTF-8 limit")
+        return v
+
+    @field_validator("owner", "group")
+    @classmethod
+    def validate_account(cls, v: str | None) -> str | None:
+        if v is not None and v not in ALLOWED_CONTAINER_ACCOUNTS:
+            raise ValueError(f"unknown container account: {v!r}")
+        return v
+
+    @field_validator("mode")
+    @classmethod
+    def validate_mode(cls, v: str | None) -> str | None:
+        if v is not None and not _MODE_RE.match(v):
+            raise ValueError(
+                "mode must be a 4-digit octal string without setuid/setgid (e.g. '0600')"
+            )
+        return v
+
+
+class GeneratedArtifact(GeneratedArtifactBase):
+    schema_version: str = SCHEMA_VERSION
+    artifact_type: ArtifactType
+    honeytoken_kind: HoneytokenKind | None = None
+
+    @model_validator(mode="after")
+    def validate_honeytoken_placeholder(self):
+        if (
+            self.honeytoken_kind is not None
+            and HONEYTOKEN_PLACEHOLDER not in self.content
+        ):
+            raise ValueError(
+                f"content must contain {HONEYTOKEN_PLACEHOLDER} when honeytoken_kind is set"
+            )
+        return self
+
+
+class _Message(BaseModel):
+    # what goes on the Redis streams: the answer plus who it belongs to.
+    # The LLM never writes these fields, the Brain code fills them in.
     model_config = ConfigDict(extra="forbid")
 
     schema_version: str = SCHEMA_VERSION
-    action: ActionType
-    rationale: str = Field(max_length=300)
+    session_id: str = Field(min_length=1)
+    identity_id: str = Field(min_length=1)
+    ts: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class ProfileMessage(_Message):
+    profile: AttackerProfile
+
+
+class ActionMessage(_Message):
+    proposal: ProposedAction
