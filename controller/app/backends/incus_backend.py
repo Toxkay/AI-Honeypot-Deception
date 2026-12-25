@@ -503,12 +503,11 @@ class IncusBackend:
 
         name, ip = self._take_warm(rows) or self._build_now()
 
-        if credentials:
-            self._set_credentials(name, identity_id, credentials)
-
         _incus("config", "set", name, f"{IDENTITY_KEY}={identity_id}")
         _incus("config", "set", name, f"{ALLOCATED_AT_KEY}={time.time():.6f}")
         _incus("config", "set", name, f"{POOL_KEY}=allocated")
+        if credentials:
+            self._set_credentials(name, identity_id, credentials)
         self._refresh_sync_status(name, identity_id)
         emit(
             "container.allocated",
@@ -524,7 +523,7 @@ class IncusBackend:
         chpasswd_input = "\n".join(f"{c.username}:{c.password}" for c in credentials) + "\n"
         try:
             _incus("exec", "-T", name, "--", "chpasswd", stdin=chpasswd_input)
-        except IncusError as e:
+        except Exception as e:  # noqa: BLE001 - fail closed on any error
             log.warning("setting credentials failed for %s (%s)", name, type(e).__name__)
             emit_error(
                 "credentials",
