@@ -25,6 +25,7 @@ from ..events import emit, emit_error
 from ..models import (
     AllocateResponse,
     ContainerSummary,
+    Credential,
     DestroyResponse,
     InjectRequest,
     InjectResponse,
@@ -126,16 +127,20 @@ class DockerBackend:
         self._destroying: set[str] = set()
 
     # ---------------------------------------------------------------- allocate
-    def allocate(self, identity_id: str) -> AllocateResponse:
+    def allocate(
+        self, identity_id: str, credentials: list[Credential] | None = None
+    ) -> AllocateResponse:
         # Holding the destroy lock too means we never hand out a container
         # that is in the middle of being destroyed.
         with self._lock, self._destroy_lock:
             try:
-                return self._allocate(identity_id)
+                return self._allocate(identity_id, credentials=credentials)
             except DockerException as e:
                 raise BackendError("allocate_failed", str(e))
 
-    def _allocate(self, identity_id: str) -> AllocateResponse:
+    def _allocate(
+        self, identity_id: str, credentials: list[Credential] | None = None
+    ) -> AllocateResponse:
         existing = self._find_by_identity(identity_id)
         if existing is not None:
             existing.reload()
@@ -183,6 +188,12 @@ class DockerBackend:
         )
         c.reload()
         log.info("skipping sync_status refresh on docker stand-in for %s", container_id)
+        if credentials:
+            log.info(
+                "ignoring %d credential(s) on docker stand-in for %s",
+                len(credentials),
+                container_id,
+            )
         emit(
             "container.allocated",
             identity_id,

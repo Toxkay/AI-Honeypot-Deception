@@ -147,6 +147,8 @@ CID=decoy-3fa91c2e          # use your own container_id
 
 A second call for the same `identity_id` returns the same container with `"reused": true`. With Incus it returns in well under a second when the pool has a warm container. On `reused: false` (Incus), the controller also refreshes `/opt/portal/data/sync_status.json` (`root:portal`, `0644`) with the current UTC time (`last_sync_at`); a failure logs and emits `container_error` (`operation: sync_status`) without failing allocation.
 
+An optional `"credentials": [{"username": "deploy", "password": "..."}]` list may be sent in `POST /allocate` (usernames limited to `deploy`, `admin`, `backup`; non-empty password up to 128 chars with no newlines or null bytes). On Incus with `reused: false`, passwords are applied host-side via `chpasswd` over stdin (replacing the fixed bait password for that user inside that container only); if `chpasswd` fails, the controller fails closed (deletes the container, emits `container_error` with `operation: credentials`, and returns `502 allocate_failed`). On `reused: true`, `credentials` is ignored. Passwords are redacted from logs, events, error messages, and OpenAPI examples.
+
 ### inject
 
 ```bash

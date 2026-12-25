@@ -27,8 +27,10 @@ from datetime import UTC, datetime
 from ..errors import BackendError
 from ..events import emit, emit_error
 from ..models import (
+    SSH_USERS,
     AllocateResponse,
     ContainerSummary,
+    Credential,
     DestroyResponse,
     InjectRequest,
     InjectResponse,
@@ -46,7 +48,6 @@ GOLDEN_IMAGE = os.getenv("GOLDEN_IMAGE", "golden-base")
 DECOY_PROFILE = os.getenv("DECOY_PROFILE", "decoy")
 POOL_KEY = "user.pool"  # "creating", "warm" or "allocated"
 IDENTITY_KEY = "user.identity_id"  # who owns this container
-SSH_USERS = ("deploy", "admin", "backup")
 MAX_DIFF_ENTRIES = 20000
 FIND_FORMAT = "%y\\t%s\\t%u\\t%g\\t%m\\t%T@\\t%C@\\t%p\\0"
 DIFF_KEYS = ("type", "size", "owner", "group", "mode", "mtime", "ctime", "path")
@@ -72,12 +73,17 @@ def _int_env(name: str, default: int, minimum: int) -> int:
     return value
 
 
-def _incus(*args: str, timeout: int = 30) -> str:
+def _incus(*args: str, timeout: int = 30, stdin: str | None = None) -> str:
     """Run `incus <args>` and return stdout. Never uses a shell."""
     cmd = [INCUS_BIN, *args]
     try:
         r = subprocess.run(
-            cmd, check=False, capture_output=True, text=True, timeout=timeout
+            cmd,
+            input=stdin,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as e:
         raise IncusError(f"timed out after {timeout}s: {' '.join(cmd)}") from e
@@ -447,16 +453,21 @@ class IncusBackend:
             log.info("pool: building warm container")
             _create_warm()
 
-    def allocate(self, identity_id: str) -> AllocateResponse:
-        with self._lock:
-            try:
-                resp = self._allocate(identity_id)
-            except IncusError as e:
-                raise BackendError("allocate_failed", str(e)) from e
-        self._wake.set()  # refill the pool in the background
-        return resp
+    def allocate(
+        self, identity_id: str, credentials: list[Credential] | None = None
+    ) -> AllocateResponse:
+        try:
+            with self._lock:
+                try:
+                    return self._allocate(identity_id, credentials=credentials)
+                except IncusError as e:
+                    raise BackendError("allocate_failed", str(e)) from e
+        finally:
+            self._wake.set()  # refill the pool in the background
 
-    def _allocate(self, identity_id: str) -> AllocateResponse:
+    def _allocate(
+        self, identity_id: str, credentials: list[Credential] | None = None
+    ) -> AllocateResponse:
         rows = _list_decoys()
         owned = [r for r in rows if r["config"].get(POOL_KEY) == "allocated"]
 
@@ -492,6 +503,9 @@ class IncusBackend:
 
         name, ip = self._take_warm(rows) or self._build_now()
 
+        if credentials:
+            self._set_credentials(name, identity_id, credentials)
+
         _incus("config", "set", name, f"{IDENTITY_KEY}={identity_id}")
         _incus("config", "set", name, f"{ALLOCATED_AT_KEY}={time.time():.6f}")
         _incus("config", "set", name, f"{POOL_KEY}=allocated")
@@ -502,6 +516,26 @@ class IncusBackend:
             {"container_id": name, "reused": False},
         )
         return AllocateResponse(container_id=name, ip=ip, ssh_port=22, reused=False)
+
+    def _set_credentials(
+        self, name: str, identity_id: str, credentials: list[Credential]
+    ) -> None:
+        """Set per-visitor OS password(s) via chpasswd on stdin. Fail closed on error."""
+        chpasswd_input = "\n".join(f"{c.username}:{c.password}" for c in credentials) + "\n"
+        try:
+            _incus("exec", "-T", name, "--", "chpasswd", stdin=chpasswd_input)
+        except IncusError as e:
+            log.warning("setting credentials failed for %s (%s)", name, type(e).__name__)
+            emit_error(
+                "credentials",
+                f"setting credentials failed ({type(e).__name__})",
+                container_id=name,
+                identity_id=identity_id,
+            )
+            _delete(name)
+            raise BackendError(
+                "allocate_failed", "failed to apply container credentials"
+            ) from None
 
     def _refresh_sync_status(self, name: str, identity_id: str) -> None:
         """Best-effort refresh of /opt/portal/data/sync_status.json on new allocation."""

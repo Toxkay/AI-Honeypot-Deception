@@ -15,7 +15,7 @@ import pytest
 
 from app.backends.incus_backend import INCUS_BIN, IncusBackend
 from app.errors import BackendError
-from app.models import InjectRequest
+from app.models import Credential, InjectRequest
 
 
 def ident() -> str:
@@ -86,6 +86,24 @@ def test_different_identities_get_different_containers(backend):
     finally:
         backend.destroy(a.container_id)
         backend.destroy(b.container_id)
+
+
+def test_allocate_with_credentials_and_reuse_ignores_credentials(backend):
+    identity = ident()
+    first = backend.allocate(
+        identity,
+        credentials=[Credential(username="deploy", password="ContractTestPw!99")],
+    )
+    try:
+        assert first.reused is False
+        second = backend.allocate(
+            identity,
+            credentials=[Credential(username="deploy", password="OtherTestPw!88")],
+        )
+        assert second.container_id == first.container_id
+        assert second.reused is True
+    finally:
+        backend.destroy(first.container_id)
 
 
 # -------------------------------------------------------------------- inject

@@ -101,7 +101,7 @@ def create_app(backend=None) -> FastAPI:
 
     @app.post("/allocate", response_model=AllocateResponse)
     def allocate(req: AllocateRequest):
-        return backend_().allocate(req.identity_id)
+        return backend_().allocate(req.identity_id, credentials=req.credentials)
 
     @app.post("/containers/{container_id}/inject", response_model=InjectResponse)
     def inject(container_id: str, req: InjectRequest):

@@ -4,6 +4,7 @@ from typing import Protocol
 
 from ..models import (
     AllocateResponse,
+    Credential,
     DestroyResponse,
     InjectRequest,
     InjectResponse,
@@ -13,7 +14,9 @@ from ..models import (
 
 
 class Backend(Protocol):
-    def allocate(self, identity_id: str) -> AllocateResponse: ...
+    def allocate(
+        self, identity_id: str, credentials: list[Credential] | None = None
+    ) -> AllocateResponse: ...
 
     def inject(self, container_id: str, req: InjectRequest) -> InjectResponse: ...
 

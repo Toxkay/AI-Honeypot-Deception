@@ -37,7 +37,7 @@ Request:
 | Field | Type | Notes |
 | --- | --- | --- |
 | `identity_id` | string, 1 to 200 chars | Opaque. Issued by A's registry (looks like `id-4a91f20c3b8e1104`). Stored, never parsed. |
-| `credentials` | list of `{username, password}`, optional | **Phase 2 only** (A, Q1). The per-visitor password(s) set inside the container so `sudo` and `su` behave normally. Phase 1: not sent. |
+| `credentials` | list of `{username, password}`, optional | **Phase 2 (Q1, built).** `username` must be one of `deploy`, `admin`, `backup`; `password` is non-empty, max 128 chars, no newlines or null bytes. Applied host-side via `chpasswd` over stdin on `reused == false` so `sudo` and `su` behave normally. Ignored on `reused == true`. Fail-closed: if `chpasswd` fails, the container is deleted, `container_error` (`operation: credentials`) is emitted, and `allocate_failed` is returned. Passwords are never logged, emitted, or included in error messages. |
 
 Response (200):
 
@@ -191,7 +191,7 @@ Without `REDIS_URL`, events are only logged. A Redis failure never fails the req
 
 | # | Question | Ask | Status |
 | --- | --- | --- | --- |
-| Q1 | What does A need in `allocate` beyond `identity_id`? | A | **ANSWERED.** Phase 1: `identity_id` only. Phase 2: optional `credentials` list `[{username, password}]`. |
+| Q1 | What does A need in `allocate` beyond `identity_id`? | A | **ANSWERED & BUILT.** Phase 1: `identity_id` only. Phase 2: optional `credentials` list `[{username, password}]`, applied via host-side `chpasswd` on stdin (`reused == false` only; fail-closed; passwords redacted everywhere). |
 | Q2 | How does the proxy authenticate its second SSH hop? | A | **ANSWERED.** Controller installs the proxy's public key for `deploy`, `admin`, `backup`. |
 | Q3 | Allowed inject roots and owners | C | **ANSWERED in code and layout:** `/home`, `/opt`, `/var/www`, `/srv`, `/tmp`; caller sets owner. C to tick approval. |
 | Q4 | Can `mtime` be set? What does `ctime` show? | B | **ANSWERED by the spike:** mtime yes, ctime and birth time no. |
