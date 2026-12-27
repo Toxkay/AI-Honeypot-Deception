@@ -42,7 +42,7 @@ def _clean_env(monkeypatch):
 EXPECTED_PROMPT_VERSIONS = {
     "profile_update": "1.0",
     "propose_action": "1.1",
-    "generate_artifact": "1.1",
+    "generate_artifact": "1.2",
     "reason_unlabelled": "1.1",
     "soc_summary": "1.1",
 }
@@ -80,6 +80,87 @@ def test_wrap_untrusted_data_uses_random_boundary_and_truncates():
     assert "(truncated)" in long_block
     payload_line = long_block.splitlines()[2]
     assert len(payload_line) == 50
+    assert json.loads(payload_line)["cmd"].startswith("aaa")
+
+
+def test_wrap_untrusted_data_truncation_preserves_valid_json_and_newest_events():
+    # Exact boundary around max_chars.
+    exact = "x" * 38
+    b_exact, _ = wrap_untrusted_data(exact, max_chars=40)
+    assert "(truncated)" not in b_exact
+    assert json.loads(b_exact.splitlines()[2]) == exact
+
+    b_over, _ = wrap_untrusted_data(exact + "y", max_chars=40)
+    assert "(truncated)" in b_over
+    line_over = b_over.splitlines()[2]
+    assert len(line_over) <= 40
+    assert isinstance(json.loads(line_over), str)
+
+    # Oversized first event must not hide newer tail events.
+    events = [
+        {"text": "A" * 8000},
+        {"text": "cat ~/.aws/credentials"},
+    ]
+    blk, _ = wrap_untrusted_data(events, max_chars=600)
+    assert "(truncated)" in blk
+    payload = blk.splitlines()[2]
+    assert len(payload) <= 600
+    parsed = json.loads(payload)
+    assert isinstance(parsed, list)
+    assert parsed[-1]["text"] == "cat ~/.aws/credentials"
+
+    # Oversized Unicode/Arabic/emoji + quotes stays valid JSON within limit.
+    uni_data = [{"text": 'مرحبا 🔥 "quoted" \\ ' * 200}, {"text": "whoami"}]
+    uni_blk, _ = wrap_untrusted_data(uni_data, max_chars=500)
+    uni_line = uni_blk.splitlines()[2]
+    assert len(uni_line) <= 500
+    uni_parsed = json.loads(uni_line)
+    assert uni_parsed[-1]["text"] == "whoami"
+
+    # Multiple oversized dict fields and tiny budgets still return valid JSON.
+    multi_dict = {"a": "x" * 300, "b": "y" * 300, "c": ["z" * 300, "tail"]}
+    md_blk, _ = wrap_untrusted_data(multi_dict, max_chars=80)
+    md_line = md_blk.splitlines()[2]
+    assert len(md_line) <= 80
+    assert isinstance(json.loads(md_line), dict)
+
+    tiny_blk, _ = wrap_untrusted_data({"very_long_key_name": "value"}, max_chars=2)
+    assert json.loads(tiny_blk.splitlines()[2]) == {}
+
+
+def test_build_generate_artifact_prompt_caps_total_chars_without_mutating_ws():
+    from brain.prompting import DEFAULT_MAX_ARTIFACT_PROMPT_CHARS
+
+    orig_existing = [f"/opt/backups/archive_{i:04d}.txt" for i in range(250)]
+    orig_frozen = [f"/srv/data/dir_{i:02d}/*" for i in range(80)] + [
+        f"/home/deploy/seen_{i:03d}.txt" for i in range(60)
+    ]
+    ws = {
+        "last_sync_at": "2026-12-03T06:00:00Z",
+        "existing_paths": list(orig_existing),
+        "frozen_paths": list(orig_frozen),
+    }
+    uni = {
+        "identity": {"short_name": "Vessara"},
+        "hosts": [{"fqdn": "a.corp.vessara.com"}] * 40,
+    }
+    built = build_generate_artifact_prompt(
+        profile={"goal": "reconnaissance", "domain": "network"},
+        action={
+            "action": "add_file",
+            "artifact_type": "internal_note",
+            "rationale": "Add note.",
+        },
+        login_user="deploy",
+        universe_slice=uni,
+        world_state_slice=ws,
+    )
+    assert (
+        len(built["system"]) + len(built["user"]) <= DEFAULT_MAX_ARTIFACT_PROMPT_CHARS
+    )
+    # Caller's world_state_slice must never be mutated.
+    assert ws["existing_paths"] == orig_existing
+    assert ws["frozen_paths"] == orig_frozen
 
 
 @pytest.mark.parametrize("task", TASKS)
