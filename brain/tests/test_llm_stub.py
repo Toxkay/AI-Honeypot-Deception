@@ -196,6 +196,16 @@ def test_generated_artifact_honeytoken_placeholder_rules():
         GeneratedArtifact.model_validate(
             {**base, "content": "AWS_ACCESS_KEY_ID={{HONEYTOKEN}}\n"}
         )
+    # ssh_key and callback_url kinds are valid when placeholder is present
+    for kind in ("ssh_key", "callback_url"):
+        art = GeneratedArtifact.model_validate(
+            {
+                **base,
+                "honeytoken_kind": kind,
+                "content": "TOKEN={{HONEYTOKEN}}\n",
+            }
+        )
+        assert art.honeytoken_kind.value == kind
 
 
 def test_profile_and_summary_reject_empty_or_control_char_text():

@@ -42,7 +42,7 @@ def _clean_env(monkeypatch):
 EXPECTED_PROMPT_VERSIONS = {
     "profile_update": "1.0",
     "propose_action": "1.1",
-    "generate_artifact": "1.0",
+    "generate_artifact": "1.1",
     "reason_unlabelled": "1.1",
     "soc_summary": "1.1",
 }

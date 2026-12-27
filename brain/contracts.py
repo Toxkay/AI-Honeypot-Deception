@@ -119,6 +119,8 @@ def _has_control_chars(value: str) -> bool:
 class HoneytokenKind(str, Enum):
     AWS_KEY = "aws_key"
     INTERNAL_API_KEY = "internal_api_key"
+    SSH_KEY = "ssh_key"
+    CALLBACK_URL = "callback_url"
     DEPLOY_CREDENTIAL = "deploy_credential"
 
 

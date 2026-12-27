@@ -59,7 +59,7 @@ Output of the `generate_artifact` task. Unknown fields are rejected. Use one `ta
 | `artifact_type` | `ArtifactType` | **yes** | Must match the action's `artifact_type`. |
 | `target_path` | string | **yes** | Normalized absolute POSIX path inside `/home/`, `/opt/`, `/var/www/`, `/srv/`, or `/tmp/` (no `..`, `.`, `//`, trailing `/`, or control characters). |
 | `content` | string (non-empty) | **yes** | UTF-8 text (1 B to 5 MiB). When `honeytoken_kind` is set (`plant_honeytoken`), must contain literal `{{HONEYTOKEN}}`; when `honeytoken_kind` is omitted, must NOT contain `{{HONEYTOKEN}}`. |
-| `honeytoken_kind` | one of `aws_key`, `internal_api_key`, `deploy_credential` | when `action == "plant_honeytoken"` | Tells C's injector which token kind to register before substituting `{{HONEYTOKEN}}`. |
+| `honeytoken_kind` | one of `aws_key`, `internal_api_key`, `ssh_key`, `callback_url`, `deploy_credential` | when `action == "plant_honeytoken"` | Tells C's injector which token kind to register before substituting `{{HONEYTOKEN}}`. For `callback_url`, Brain emits bare `{{HONEYTOKEN}}` (no `http://`/`https://` prefix) and the injector supplies the full callback URL. |
 | `owner` | string | no | Valid container account (`deploy`, `admin`, `backup`, `mfahmy`, `yadel`, `hsherif`, `knabil`, `alotfy`, `portal`, `root`). Injector fills defaults if omitted. |
 | `group` | string | no | Same allowed accounts as `owner`. Injector fills defaults if omitted. |
 | `mode` | string | no | 4-digit octal string without setuid/setgid (e.g. `"0600"`, `"0640"`, `"0644"`, `"0750"`). |
