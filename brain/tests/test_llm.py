@@ -421,7 +421,52 @@ def test_ollama_provider_sends_num_predict_repeat_penalty_and_schema_format(
         seen_request["body"]["options"]["num_predict"]
         == llm.TASK_MAX_TOKENS["reason_unlabelled"]
     )
+    assert seen_request["body"]["options"]["num_ctx"] == llm.DEFAULT_OLLAMA_NUM_CTX
     assert seen_request["body"]["options"]["repeat_penalty"] == 1.15
+
+
+def test_ollama_num_ctx_env_override_and_invalid_fallback(monkeypatch):
+    seen_num_ctx: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_num_ctx.append(body["options"]["num_ctx"])
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "schema_version": "0.2",
+                            "technique_id": "T1083",
+                            "goal_hint": "reconnaissance",
+                            "confidence": 0.8,
+                        }
+                    )
+                }
+            },
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "16384")
+    res1 = generate("reason_unlabelled", "p1", None)
+    assert res1["status"] == "ok"
+
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "not_a_number")
+    res2 = generate("reason_unlabelled", "p2", None)
+    assert res2["status"] == "ok"
+
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "-100")
+    res3 = generate("reason_unlabelled", "p3", None)
+    assert res3["status"] == "ok"
+
+    assert seen_num_ctx == [
+        16384,
+        llm.DEFAULT_OLLAMA_NUM_CTX,
+        llm.DEFAULT_OLLAMA_NUM_CTX,
+    ]
 
 
 def test_ollama_provider_falls_back_to_json_format_when_no_schema_exists(monkeypatch):

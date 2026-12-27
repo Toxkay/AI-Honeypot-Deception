@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from collections import OrderedDict
 
@@ -20,6 +21,9 @@ DEFAULT_PROMPT_VERSION = "0.1"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3:8b"
 DEFAULT_OLLAMA_KEEP_ALIVE = "10m"
+# Fits real build_universe_slice() + build_world_state_slice() (~16K chars) +
+# attacker_data + 768 output tokens while staying inside 8 GB VRAM on H1 (qwen3:8b).
+DEFAULT_OLLAMA_NUM_CTX = 8192
 DEFAULT_API_URL = "https://api.openai.com/v1/chat/completions"
 DEFAULT_TIMEOUT_S = 30.0
 PROVIDERS = ("stub", "ollama", "api")
@@ -51,7 +55,9 @@ MAX_CACHE_SIZE = 256
 # Minimum remaining seconds in the shared deadline budget required to attempt a schema retry.
 MIN_RETRY_BUDGET_S = 0.5
 
-# In-memory bounded response cache and per-provider circuit breaker state.
+# In-memory bounded response cache and per-provider circuit breaker state
+# (guarded by _STATE_LOCK so Redis consumer and HTTP handlers can share one process).
+_STATE_LOCK = threading.Lock()
 _CACHE: OrderedDict[tuple[str, ...], tuple[dict, str]] = OrderedDict()
 _CIRCUIT_STATE: dict[str, dict[str, float | int]] = {}
 _NONCE_MARKER_RE = re.compile(r"<<<(END_)?UNTRUSTED_DATA_[0-9a-f]{16}>>>")
@@ -59,18 +65,31 @@ _NONCE_MARKER_RE = re.compile(r"<<<(END_)?UNTRUSTED_DATA_[0-9a-f]{16}>>>")
 
 def clear_cache() -> None:
     """Clear the in-memory LLM response cache."""
-    _CACHE.clear()
+    with _STATE_LOCK:
+        _CACHE.clear()
 
 
 def reset_circuit_breaker() -> None:
     """Reset failure counts and open-circuit timers for all providers."""
-    _CIRCUIT_STATE.clear()
+    with _STATE_LOCK:
+        _CIRCUIT_STATE.clear()
 
 
 def reset_runtime_state() -> None:
     """Reset both cache and circuit breaker state (useful in tests)."""
     clear_cache()
     reset_circuit_breaker()
+
+
+def _resolve_ollama_num_ctx() -> int:
+    raw = os.environ.get("OLLAMA_NUM_CTX", "").strip()
+    if not raw:
+        return DEFAULT_OLLAMA_NUM_CTX
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_OLLAMA_NUM_CTX
+    return value if value > 0 else DEFAULT_OLLAMA_NUM_CTX
 
 
 def _normalize_prompt_for_cache(prompt: str) -> str:
@@ -106,11 +125,21 @@ def _cache_key(
     return (provider, model_id, task, prompt_version, schema_name, prompt_hash)
 
 
+def _cache_get(key: tuple[str, ...]) -> tuple[dict, str] | None:
+    with _STATE_LOCK:
+        cached = _CACHE.get(key)
+        if cached is None:
+            return None
+        _CACHE.move_to_end(key)
+        return copy.deepcopy(cached[0]), cached[1]
+
+
 def _cache_set(key: tuple[str, ...], value: tuple[dict, str]) -> None:
-    _CACHE[key] = value
-    _CACHE.move_to_end(key)
-    while len(_CACHE) > MAX_CACHE_SIZE:
-        _CACHE.popitem(last=False)
+    with _STATE_LOCK:
+        _CACHE[key] = value
+        _CACHE.move_to_end(key)
+        while len(_CACHE) > MAX_CACHE_SIZE:
+            _CACHE.popitem(last=False)
 
 
 def _get_timeout_s(task: str) -> float:
@@ -122,29 +151,32 @@ def _get_max_tokens(task: str) -> int:
 
 
 def _is_circuit_open(provider: str) -> bool:
-    state = _CIRCUIT_STATE.get(provider)
-    if not state:
-        return False
-    open_until = float(state.get("open_until", 0.0))
-    if open_until <= 0.0:
-        return False
-    if time.monotonic() >= open_until:
-        # Cooldown elapsed: allow a probe call (half-open).
-        state["open_until"] = 0.0
-        return False
-    return True
+    with _STATE_LOCK:
+        state = _CIRCUIT_STATE.get(provider)
+        if not state:
+            return False
+        open_until = float(state.get("open_until", 0.0))
+        if open_until <= 0.0:
+            return False
+        if time.monotonic() >= open_until:
+            # Cooldown elapsed: allow a probe call (half-open).
+            state["open_until"] = 0.0
+            return False
+        return True
 
 
 def _record_success(provider: str) -> None:
-    _CIRCUIT_STATE.pop(provider, None)
+    with _STATE_LOCK:
+        _CIRCUIT_STATE.pop(provider, None)
 
 
 def _record_failure(provider: str) -> None:
-    state = _CIRCUIT_STATE.setdefault(provider, {"failures": 0, "open_until": 0.0})
-    failures = int(state["failures"]) + 1
-    state["failures"] = failures
-    if failures >= CIRCUIT_FAILURE_THRESHOLD:
-        state["open_until"] = time.monotonic() + CIRCUIT_COOLDOWN_S
+    with _STATE_LOCK:
+        state = _CIRCUIT_STATE.setdefault(provider, {"failures": 0, "open_until": 0.0})
+        failures = int(state["failures"]) + 1
+        state["failures"] = failures
+        if failures >= CIRCUIT_FAILURE_THRESHOLD:
+            state["open_until"] = time.monotonic() + CIRCUIT_COOLDOWN_S
 
 
 def make_result(
@@ -458,6 +490,7 @@ def _call_ollama(
             "keep_alive": keep_alive,
             "options": {
                 "temperature": 0.1,
+                "num_ctx": _resolve_ollama_num_ctx(),
                 "num_predict": _get_max_tokens(task),
                 "repeat_penalty": 1.15,
             },
@@ -623,9 +656,8 @@ def _run_generate(
             provider=provider,
             model_id=model_id,
         )
-        cached = _CACHE.get(cache_key)
+        cached = _cache_get(cache_key)
         if cached is not None:
-            _CACHE.move_to_end(cache_key)
             cached_data, cached_model = cached
             validated, val_err = _validate_schema(cached_data, effective_schema)
             if val_err is None:
