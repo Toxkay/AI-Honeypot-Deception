@@ -623,7 +623,7 @@ class IncusBackend:
         self, name: str, row: dict, path: str, req: InjectRequest
     ) -> InjectResponse:
         try:
-            data = base64.b64decode(req.content_b64, validate=True)
+            data = base64.b64decode("".join(req.content_b64.split()), validate=True)
         except (binascii.Error, ValueError) as e:
             raise BackendError("inject_failed", f"invalid base64 content: {e}") from e
 
