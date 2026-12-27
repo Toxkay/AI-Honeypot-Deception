@@ -22,6 +22,7 @@ class FakeIncus:
         self.links = {}  # path -> target
         self.dirmeta = {}  # path -> (mode, uid, gid)
         self.deleted = []
+        self.snapshots = []
         self.fail_push = False
         self.fail_delete = 0
         self.calls = []
@@ -66,6 +67,9 @@ class FakeIncus:
         if a[:2] == ["config", "set"]:
             k, v = a[3].split("=", 1)
             self.cfg[a[2]][k] = v
+            return ""
+        if a[:2] == ["snapshot", "create"]:
+            self.snapshots.append((a[2], a[3]))
             return ""
         if a[0] == "delete":
             if self.fail_delete:

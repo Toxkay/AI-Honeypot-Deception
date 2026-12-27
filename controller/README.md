@@ -147,6 +147,8 @@ CID=decoy-3fa91c2e          # use your own container_id
 
 A second call for the same `identity_id` returns the same container with `"reused": true`. With Incus it returns in well under a second when the pool has a warm container. On `reused: false` (Incus), the controller also refreshes `/opt/portal/data/sync_status.json` (`root:portal`, `0644`) with the current UTC time (`last_sync_at`); a failure logs and emits `container_error` (`operation: sync_status`) without failing allocation.
 
+An optional `"credentials": [{"username": "deploy", "password": "..."}]` list may be sent in `POST /allocate` (usernames limited to `deploy`, `admin`, `backup`; non-empty password up to 128 chars with no newlines or null bytes). On Incus with `reused: false`, passwords are applied host-side via `chpasswd` over stdin (replacing the fixed bait password for that user inside that container only); if `chpasswd` fails, the controller fails closed (deletes the container, emits `container_error` with `operation: credentials`, and returns `502 allocate_failed`). On `reused: true`, `credentials` is ignored. Passwords are redacted from logs, events, error messages, and OpenAPI examples.
+
 ### inject
 
 ```bash
@@ -248,6 +250,8 @@ To test it quickly, restart the controller with `MAX_SESSION_SECONDS=60` (the mi
 | `GOLDEN_IMAGE` | incus | `golden-base` | Incus image to clone |
 | `DECOY_PROFILE` | incus | `decoy` | Incus profile for clones |
 | `INCUS_BIN` | incus | `incus` | Path to the incus binary (set it if root cannot find `incus`) |
+| `ZFS_BIN` | incus | `zfs` | Path to the zfs binary for host-side overlay diff |
+| `ZFS_POOL` | incus | `warm-pool` | ZFS pool hosting decoy containers (`<ZFS_POOL>/containers/<id>@snapshot-alloc`) |
 
 ---
 
@@ -339,7 +343,7 @@ To include Incus, stop the controller, destroy allocated decoys, then run with `
 
 On start the controller deletes containers left at `creating` by a crashed build and adopts the warm ones. Only names matching `decoy-[0-9a-f]{8}` are ever touched, so other instances (such as `golden-build`) are ignored.
 
-**Diff evidence.** On destroy, `find` runs inside the decoy and lists files whose `ctime` is after `user.allocated_at`. `/run`, the system journal and systemd's private temp folders are skipped. Deleted files are not listed.
+**Diff evidence.** On `allocate` (`reused: false`), the controller takes an `alloc` snapshot after credential and `sync_status.json` setup. On destroy, it runs host-side `zfs diff -H <ZFS_POOL>/containers/<id>@snapshot-alloc` outside the decoy, recording `added`, `modified`, `deleted`, and `renamed` files under `rootfs/`. Non-rootfs metadata (`backup.yaml`, `(on_delete_queue)`), `/run`, the system journal, and systemd's private temp folders are skipped.
 
 **Everything runs from the host.** Nothing is installed inside the decoy. `inject` uses `incus file push` and `incus exec`, with `--uid`, `--gid` and `--mode` always passed.
 
@@ -374,7 +378,6 @@ On start the controller deletes containers left at `creating` by a crashed build
 - Running the controller inside Docker Compose with `BACKEND=incus` is not set up (it needs the host's Incus socket and the `10.77.0.0/24` network). Run it on the host.
 - The Incus pool starts empty until the first request (for example `GET /health`).
 - All decoys share the SSH host key from `golden-base`, so two attackers comparing fingerprints could tell they hit copies. A later fix is to generate keys per container (agree with A first if the proxy pins the key).
-- Diff evidence is collected inside the decoy, so an attacker with root (`deploy` and `admin` have sudo) could tamper with it. Collecting it from the host would close this.
 - Decoys share the host kernel, so `uname` and the login banner show the host's Ubuntu kernel on a Debian system.
 
 ---

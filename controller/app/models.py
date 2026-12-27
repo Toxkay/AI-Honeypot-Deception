@@ -7,10 +7,38 @@ from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
 
 MAX_INJECT_BYTES = 5 * 1024 * 1024
+SSH_USERS = ("deploy", "admin", "backup")
+MAX_PASSWORD_LEN = 128
+
+
+class Credential(BaseModel):
+    username: str
+    password: str = Field(min_length=1, max_length=MAX_PASSWORD_LEN, repr=False)
+
+    @field_validator("username")
+    @classmethod
+    def _allowed_user(cls, v: str) -> str:
+        if v not in SSH_USERS:
+            raise ValueError(f"username must be one of {', '.join(SSH_USERS)}")
+        return v
+
+    @field_validator("password")
+    @classmethod
+    def _safe_password(cls, v: str) -> str:
+        if "\n" in v or "\r" in v or "\x00" in v:
+            raise ValueError("password must not contain newlines or null bytes")
+        return v
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [{"username": "deploy", "password": "<redacted>"}]
+        }
+    }
 
 
 class AllocateRequest(BaseModel):
     identity_id: str = Field(min_length=1, max_length=200)
+    credentials: list[Credential] | None = None
 
 
 class AllocateResponse(BaseModel):

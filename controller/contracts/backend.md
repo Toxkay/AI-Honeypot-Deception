@@ -37,7 +37,7 @@ Request:
 | Field | Type | Notes |
 | --- | --- | --- |
 | `identity_id` | string, 1 to 200 chars | Opaque. Issued by A's registry (looks like `id-4a91f20c3b8e1104`). Stored, never parsed. |
-| `credentials` | list of `{username, password}`, optional | **Phase 2 only** (A, Q1). The per-visitor password(s) set inside the container so `sudo` and `su` behave normally. Phase 1: not sent. |
+| `credentials` | list of `{username, password}`, optional | **Phase 2 (Q1, built).** `username` must be one of `deploy`, `admin`, `backup`; `password` is non-empty, max 128 chars, no newlines or null bytes. Applied host-side via `chpasswd` over stdin on `reused == false` so `sudo` and `su` behave normally. Ignored on `reused == true`. Fail-closed: if `chpasswd` fails, the container is deleted, `container_error` (`operation: credentials`) is emitted, and `allocate_failed` is returned. Passwords are never logged, emitted, or included in error messages. |
 
 Response (200):
 
@@ -110,7 +110,7 @@ Response (200): `destroyed` (true also when it was already gone), `diff_saved` (
 Order of work:
 
 1. Mark the container `destroying`. New `inject` calls get `not_found`.
-2. Save the filesystem diff to `EVIDENCE_DIR/<container_id>.diff.json`. On Incus this lists files whose `ctime` is after allocation, found by running `find` **inside the container**, so a root attacker could tamper with it. **OPEN (B):** keep this or move to a host-side `zfs diff`.
+2. Save the filesystem diff to `EVIDENCE_DIR/<container_id>.diff.json`. On Incus, the controller takes an `alloc` snapshot at allocation (`reused == false`, after credential setup and `sync_status.json` refresh) and runs host-side `zfs diff -H <ZFS_POOL>/containers/<id>@snapshot-alloc` at destroy. This runs completely outside the decoy (tamper-proof even against root/`sudo` attackers) and records added, modified, deleted, and renamed files under `rootfs/`. (`OPEN (B)` closed.)
 3. Delete the container. **Delete even if the diff failed**; report `diff_saved: false`.
 4. Emit `container_destroyed`.
 
@@ -191,7 +191,7 @@ Without `REDIS_URL`, events are only logged. A Redis failure never fails the req
 
 | # | Question | Ask | Status |
 | --- | --- | --- | --- |
-| Q1 | What does A need in `allocate` beyond `identity_id`? | A | **ANSWERED.** Phase 1: `identity_id` only. Phase 2: optional `credentials` list `[{username, password}]`. |
+| Q1 | What does A need in `allocate` beyond `identity_id`? | A | **ANSWERED & BUILT.** Phase 1: `identity_id` only. Phase 2: optional `credentials` list `[{username, password}]`, applied via host-side `chpasswd` on stdin (`reused == false` only; fail-closed; passwords redacted everywhere). |
 | Q2 | How does the proxy authenticate its second SSH hop? | A | **ANSWERED.** Controller installs the proxy's public key for `deploy`, `admin`, `backup`. |
 | Q3 | Allowed inject roots and owners | C | **ANSWERED in code and layout:** `/home`, `/opt`, `/var/www`, `/srv`, `/tmp`; caller sets owner. C to tick approval. |
 | Q4 | Can `mtime` be set? What does `ctime` show? | B | **ANSWERED by the spike:** mtime yes, ctime and birth time no. |

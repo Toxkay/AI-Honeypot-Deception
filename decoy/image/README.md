@@ -12,7 +12,7 @@ Debian 12 ships a built-in system user `backup` with home `/var/backups` and she
 for that account. Before copying `/home/backup/*` or installing proxy SSH keys, run:
 
 ```bash
-usermod -d /home/backup -m -s /bin/bash backup
+install -d -m 0750 -o backup -g backup /home/backup && cp -a /etc/skel/. /home/backup/ && chown -R backup:backup /home/backup && usermod -d /home/backup -s /bin/bash backup
 ```
 
 Never pre-populate `~/.ssh/authorized_keys` inside `golden-base`; Security B's

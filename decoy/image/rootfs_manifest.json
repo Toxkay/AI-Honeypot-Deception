@@ -3,7 +3,7 @@
   "host": "alex-app01.corp.vessara.com",
   "last_sync_at": "2026-12-03T06:00:00Z",
   "prerequisites": [
-    "Debian 12 built-in backup user defaults to /var/backups and /usr/sbin/nologin; run: usermod -d /home/backup -m -s /bin/bash backup before installing /home/backup files.",
+    "Debian 12 built-in backup user defaults to /var/backups and /usr/sbin/nologin; run: install -d -m 0750 -o backup -g backup /home/backup && cp -a /etc/skel/. /home/backup/ && chown -R backup:backup /home/backup && usermod -d /home/backup -s /bin/bash backup before installing /home/backup files.",
     "Never overwrite ~/.ssh/authorized_keys; Security B's controller installs PROXY_PUBLIC_KEY at container allocation."
   ],
   "portal_deploy_allowlist": {

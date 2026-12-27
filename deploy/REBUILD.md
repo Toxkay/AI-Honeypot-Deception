@@ -64,8 +64,12 @@ Provision it (`incus exec golden-build -- bash`, then run inside). These command
 
     # keep this order so the UIDs stay 1000-1007
     for u in deploy admin backup mfahmy yadel hsherif knabil alotfy; do useradd -m -s /bin/bash "$u"; done
-    # Debian 12 ships a built-in backup user (/var/backups, /usr/sbin/nologin)
-    usermod -d /home/backup -m -s /bin/bash backup
+    # Debian 12 ships a built-in backup user (/var/backups, /usr/sbin/nologin).
+    # Do not pass -m to usermod: that moves root-owned /var/backups to /home/backup.
+    install -d -m 0750 -o backup -g backup /home/backup
+    cp -a /etc/skel/. /home/backup/
+    chown -R backup:backup /home/backup
+    usermod -d /home/backup -s /bin/bash backup
     getent passwd backup   # must show /home/backup and /bin/bash
     usermod -aG sudo deploy
     usermod -aG sudo admin

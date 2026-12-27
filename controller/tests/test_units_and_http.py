@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from app.backends.docker_backend import DockerBackend, _parse_docker_time, build_tar
 from app.errors import BackendError
 from app.main import create_app
-from app.models import InjectRequest
+from app.models import AllocateRequest, Credential, InjectRequest
 from app.paths import validate_path
 
 from .fakes import FakeClient
@@ -210,3 +210,51 @@ def test_health_reports_backend_not_ready(monkeypatch):
     body = TestClient(create_app()).get("/health").json()
     assert body["status"] == "degraded"
     assert body["backend_ready"] is False
+
+
+def test_credential_and_allocate_request_validation(http):
+    secret = "UniqueSecretPass987!"
+    for user in ("deploy", "admin", "backup"):
+        cred = Credential(username=user, password=secret)
+        assert cred.username == user
+        assert secret not in repr(cred)
+
+    req = AllocateRequest(
+        identity_id="id-cred-1",
+        credentials=[Credential(username="deploy", password=secret)],
+    )
+    assert req.credentials and req.credentials[0].username == "deploy"
+
+    for bad in (
+        {"username": "root", "password": secret},
+        {"username": "mfahmy", "password": secret},
+        {"username": "deploy", "password": ""},
+        {"username": "deploy", "password": "a" * 129},
+        {"username": "deploy", "password": "bad\nline"},
+        {"username": "deploy", "password": "bad\rline"},
+        {"username": "deploy", "password": "bad\x00null"},
+    ):
+        with pytest.raises(ValidationError):
+            Credential(**bad)
+
+    r_ok = http.post(
+        "/allocate",
+        json={
+            "identity_id": "pytest-cred-http",
+            "credentials": [{"username": "deploy", "password": secret}],
+        },
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["reused"] is False
+
+    bad_pw = "DoNotEchoThisPw\nLine2"
+    r_bad = http.post(
+        "/allocate",
+        json={
+            "identity_id": "pytest-cred-bad",
+            "credentials": [{"username": "deploy", "password": bad_pw}],
+        },
+    )
+    assert r_bad.status_code == 422
+    assert r_bad.json()["error"]["code"] == "invalid_request"
+    assert "DoNotEchoThisPw" not in r_bad.text
