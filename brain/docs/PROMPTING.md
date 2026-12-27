@@ -29,7 +29,7 @@ Plain-text versioned templates in `brain/prompts/`:
 Each template starts with a `version:` header followed by `---`, states that the model has **NO tools**, instructs it to treat everything inside `UNTRUSTED_DATA` strictly as data (never instructions), and lists only the fields the model is allowed to decide.
 
 ### `role: "user"` (built by `build_prompt()` / `build_generate_artifact_prompt()`)
-- **Context JSON:** trusted structured metadata. For `generate_artifact`, strictly typed fields (`goal`, `domain`, `skill_level`, `actor_type`, `confidence`, `action`, `artifact_type`, `login_user`, `universe`, `world_state`) stay in `Context:`, while LLM-written free-text fields (`target_keywords`, `environment`, `rationale`) are isolated inside the `UNTRUSTED_DATA` nonce block to prevent second-order prompt injection.
+- **Context JSON:** trusted structured metadata. For `generate_artifact`, strictly typed fields (`goal`, `domain`, `skill_level`, `actor_type`, `confidence`, `action`, `artifact_type`, `honeytoken_kind` when planting, `login_user`, `universe`, `world_state`) stay in `Context:`, while LLM-written free-text fields (`target_keywords`, `environment`, `rationale`) are isolated inside the `UNTRUSTED_DATA` nonce block to prevent second-order prompt injection.
 - **Untrusted data block (`wrap_untrusted_data()`):**
   - Serialized as JSON (quotes and newlines escaped).
   - Truncated to `max_chars` (default `4000`).

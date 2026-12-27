@@ -1,3 +1,4 @@
+import atexit
 import copy
 import hashlib
 import json
@@ -60,7 +61,28 @@ MIN_RETRY_BUDGET_S = 0.5
 _STATE_LOCK = threading.Lock()
 _CACHE: OrderedDict[tuple[str, ...], tuple[dict, str]] = OrderedDict()
 _CIRCUIT_STATE: dict[str, dict[str, float | int]] = {}
+_HTTP_CLIENT: httpx.Client | None = None
 _NONCE_MARKER_RE = re.compile(r"<<<(END_)?UNTRUSTED_DATA_[0-9a-f]{16}>>>")
+
+
+def _get_http_client() -> httpx.Client:
+    global _HTTP_CLIENT
+    with _STATE_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.Client()
+        return _HTTP_CLIENT
+
+
+def _close_http_client() -> None:
+    global _HTTP_CLIENT
+    with _STATE_LOCK:
+        client = _HTTP_CLIENT
+        _HTTP_CLIENT = None
+    if client is not None and not client.is_closed:
+        client.close()
+
+
+atexit.register(_close_http_client)
 
 
 def clear_cache() -> None:
@@ -76,9 +98,10 @@ def reset_circuit_breaker() -> None:
 
 
 def reset_runtime_state() -> None:
-    """Reset both cache and circuit breaker state (useful in tests)."""
+    """Reset cache, circuit breaker, and pooled HTTP client (useful in tests)."""
     clear_cache()
     reset_circuit_breaker()
+    _close_http_client()
 
 
 def _resolve_ollama_num_ctx() -> int:
@@ -97,7 +120,14 @@ def _normalize_prompt_for_cache(prompt: str) -> str:
     return _NONCE_MARKER_RE.sub(r"<<<\1UNTRUSTED_DATA>>>", prompt)
 
 
-def _resolve_model_id(provider: str) -> str:
+def resolve_provider() -> str:
+    return (
+        os.environ.get("LLM_PROVIDER", DEFAULT_PROVIDER).strip().lower()
+        or DEFAULT_PROVIDER
+    )
+
+
+def resolve_model_id(provider: str) -> str:
     if provider == "ollama":
         return (
             os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
@@ -158,9 +188,10 @@ def _is_circuit_open(provider: str) -> bool:
         open_until = float(state.get("open_until", 0.0))
         if open_until <= 0.0:
             return False
-        if time.monotonic() >= open_until:
-            # Cooldown elapsed: allow a probe call (half-open).
-            state["open_until"] = 0.0
+        now = time.monotonic()
+        if now >= open_until:
+            # Reserve a single half-open probe slot so concurrent callers fail fast.
+            state["open_until"] = now + CIRCUIT_COOLDOWN_S
             return False
         return True
 
@@ -327,11 +358,17 @@ def _http_post_json(
     timeout_s: float = DEFAULT_TIMEOUT_S,
     transport: httpx.BaseTransport | None = None,
 ) -> dict:
-    # Send a JSON POST request through httpx and return the decoded response body.
-    with httpx.Client(timeout=timeout_s, transport=transport) as client:
-        resp = client.post(url, json=payload, headers=headers)
-        resp.raise_for_status()
-        return resp.json()
+    # Reuse a pooled httpx.Client in production; use an ephemeral client for injected transports.
+    if transport is not None:
+        with httpx.Client(timeout=timeout_s, transport=transport) as client:
+            resp = client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            return resp.json()
+    resp = _get_http_client().post(
+        url, json=payload, headers=headers, timeout=timeout_s
+    )
+    resp.raise_for_status()
+    return resp.json()
 
 
 def _parse_and_validate(
@@ -470,10 +507,7 @@ def _call_ollama(
     base_url = (
         os.environ.get("OLLAMA_URL", DEFAULT_OLLAMA_URL).strip() or DEFAULT_OLLAMA_URL
     )
-    model_id = (
-        os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
-        or DEFAULT_OLLAMA_MODEL
-    )
+    model_id = resolve_model_id("ollama")
     keep_alive = (
         os.environ.get("OLLAMA_KEEP_ALIVE", DEFAULT_OLLAMA_KEEP_ALIVE).strip()
         or DEFAULT_OLLAMA_KEEP_ALIVE
@@ -530,7 +564,7 @@ def _call_api(
     # Call an OpenAI-compatible hosted chat completions endpoint.
     api_url = os.environ.get("API_URL", DEFAULT_API_URL).strip() or DEFAULT_API_URL
     api_key = os.environ.get("API_KEY", "").strip()
-    model_id = os.environ.get("API_MODEL", "").strip() or "unconfigured"
+    model_id = resolve_model_id("api")
     timeout_s = _get_timeout_s(task)
 
     if not api_key:
@@ -644,9 +678,8 @@ def _run_generate(
     # Use the caller's schema, or fall back to the default contract for this task.
     effective_schema = schema if schema is not None else MODELS.get(task)
 
-    # For real providers, check response cache and circuit breaker first.
     if provider != "stub":
-        model_id = _resolve_model_id(provider)
+        model_id = resolve_model_id(provider)
         cache_key = _cache_key(
             task,
             prompt,
@@ -663,7 +696,7 @@ def _run_generate(
             if val_err is None:
                 return make_result(
                     "ok",
-                    copy.deepcopy(validated),
+                    validated,
                     None,
                     source="cache",
                     model_id=cached_model,
@@ -706,11 +739,8 @@ def generate(
     identity_id: str | None = None,
 ) -> dict:
     """Run an LLM task through the configured provider. Never raises."""
-    # Start the latency timer and read which provider to use (default: stub).
     start = time.perf_counter()
-    provider = os.environ.get("LLM_PROVIDER", DEFAULT_PROVIDER).strip().lower()
-    if not provider:
-        provider = DEFAULT_PROVIDER
+    provider = resolve_provider()
 
     try:
         result = _run_generate(

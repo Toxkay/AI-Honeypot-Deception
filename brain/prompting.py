@@ -12,7 +12,6 @@ from brain.contracts import (
     ArtifactType,
     AttackerProfile,
     AttackerProfileBase,
-    Domain,
     GeneratedArtifact,
     GeneratedArtifactBase,
     HoneytokenKind,
@@ -23,7 +22,11 @@ from brain.contracts import (
     UnlabelledReasoning,
     UnlabelledReasoningBase,
 )
-from brain.validation import sanitize_environment, sanitize_target_keywords
+from brain.validation import (
+    default_environment,
+    sanitize_environment,
+    sanitize_target_keywords,
+)
 
 PROMPTS_DIR = Path(__file__).parent / "prompts"
 DEFAULT_MAX_DATA_CHARS = 4000
@@ -133,6 +136,7 @@ def build_generate_artifact_prompt(
     universe_slice: dict[str, Any],
     world_state_slice: dict[str, Any],
     attacker_data: Any = None,
+    honeytoken_kind: HoneytokenKind | str | None = None,
     version: str = "v1",
     max_data_chars: int = DEFAULT_MAX_DATA_CHARS,
 ) -> dict[str, str]:
@@ -150,10 +154,17 @@ def build_generate_artifact_prompt(
         "actor_type": profile.get("actor_type"),
         "confidence": profile.get("confidence"),
     }
-    action_fields = {
+    action_fields: dict[str, Any] = {
         "action": action.get("action"),
         "artifact_type": action.get("artifact_type"),
     }
+    hk = (
+        honeytoken_kind.value
+        if isinstance(honeytoken_kind, HoneytokenKind)
+        else (honeytoken_kind or action.get("honeytoken_kind"))
+    )
+    if hk is not None:
+        action_fields["honeytoken_kind"] = hk
     context = {
         "profile": profile_fields,
         "action": action_fields,
@@ -167,9 +178,7 @@ def build_generate_artifact_prompt(
         ),
         "environment": sanitize_environment(
             profile.get("environment"),
-            default="web_portal"
-            if profile.get("domain") == Domain.WEB.value
-            else "linux_server",
+            default=default_environment(profile.get("domain")),
         ),
         "rationale": action.get("rationale"),
     }
@@ -198,12 +207,12 @@ def apply_deterministic_profile_fields(
         k: v for k, v in profile.items() if k not in ("schema_version", "events_seen")
     }
     validated_llm = LLMProfileOutput.model_validate(llm_fields)
-    default_env = "web_portal" if validated_llm.domain == Domain.WEB else "linux_server"
     data = {
         **validated_llm.model_dump(mode="json"),
         "target_keywords": sanitize_target_keywords(validated_llm.target_keywords),
         "environment": sanitize_environment(
-            validated_llm.environment, default=default_env
+            validated_llm.environment,
+            default=default_environment(validated_llm.domain),
         ),
         "schema_version": schema_version,
         "events_seen": events_seen,

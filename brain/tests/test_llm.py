@@ -282,6 +282,23 @@ def test_circuit_breaker_opens_after_three_failures(monkeypatch):
     assert opened["error"] == "circuit_open"
 
 
+def test_circuit_breaker_half_open_allows_single_probe(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(llm.time, "monotonic", lambda: clock[0])
+    for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD):
+        llm._record_failure("ollama")
+    assert llm._is_circuit_open("ollama") is True
+
+    # After cooldown expires, exactly one caller gets the half-open probe slot.
+    clock[0] += llm.CIRCUIT_COOLDOWN_S + 1.0
+    assert llm._is_circuit_open("ollama") is False
+    assert llm._is_circuit_open("ollama") is True
+
+    # Recording success clears the breaker.
+    llm._record_success("ollama")
+    assert llm._is_circuit_open("ollama") is False
+
+
 def test_cache_evicts_oldest_entries_beyond_max_size(monkeypatch):
     monkeypatch.setattr(llm, "MAX_CACHE_SIZE", 2)
     llm._cache_set(("profile_update", "0.1", "S", "k1"), ({"a": 1}, "m"))

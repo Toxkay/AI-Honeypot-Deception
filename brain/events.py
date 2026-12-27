@@ -5,8 +5,10 @@ be updated in one place. Events are validated with `common.events.Event` and
 never include prompt text, model output, raw error messages, or attacker text.
 """
 
+import contextlib
 import logging
 import os
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -29,6 +31,7 @@ ERROR_KINDS = frozenset(
     }
 )
 
+_REDIS_LOCK = threading.Lock()
 _sink: Callable[[str], None] | None = None
 _redis = None
 _redis_url: str | None = None
@@ -45,9 +48,14 @@ def set_sink(sink: Callable[[str], None] | None) -> None:
 def reset_redis() -> None:
     """Clear the cached Redis client and backoff state (used in tests)."""
     global _redis, _redis_url, _redis_backoff_until
-    _redis = None
-    _redis_url = None
-    _redis_backoff_until = 0.0
+    with _REDIS_LOCK:
+        old = _redis
+        _redis = None
+        _redis_url = None
+        _redis_backoff_until = 0.0
+    if old is not None:
+        with contextlib.suppress(Exception):
+            old.close()
 
 
 def classify_error_kind(error: str | None) -> str | None:
@@ -110,21 +118,28 @@ def _publish_redis(data: str) -> None:
     url = os.getenv("REDIS_URL", "").strip()
     if not url:
         return
-    if time.monotonic() < _redis_backoff_until:
-        return
-    try:
-        if _redis is None or _redis_url != url:
-            import redis  # lazy import: only needed when REDIS_URL is set
+    with _REDIS_LOCK:
+        if time.monotonic() < _redis_backoff_until:
+            return
+        try:
+            if _redis is None or _redis_url != url:
+                import redis  # lazy import: only needed when REDIS_URL is set
 
-            _redis = redis.Redis.from_url(
-                url, decode_responses=True, socket_timeout=2, socket_connect_timeout=2
-            )
-            _redis_url = url
-        _redis.xadd(STREAM, {"data": data})
-        _redis_backoff_until = 0.0
-    except Exception:
-        _redis_backoff_until = time.monotonic() + REDIS_BACKOFF_S
-        raise
+                if _redis is not None:
+                    with contextlib.suppress(Exception):
+                        _redis.close()
+                _redis = redis.Redis.from_url(
+                    url,
+                    decode_responses=True,
+                    socket_timeout=2,
+                    socket_connect_timeout=2,
+                )
+                _redis_url = url
+            _redis.xadd(STREAM, {"data": data})
+            _redis_backoff_until = 0.0
+        except Exception:
+            _redis_backoff_until = time.monotonic() + REDIS_BACKOFF_S
+            raise
 
 
 def emit_llm_call(

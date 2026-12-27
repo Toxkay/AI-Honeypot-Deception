@@ -8,25 +8,29 @@ Enforces safety and consistency checks in Python code after schema validation:
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Iterable, Mapping
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
+from urllib.parse import urlparse
 
 from brain.contracts import GeneratedArtifact
 
-FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
-    "fake",
-    "decoy",
-    "honeypot",
-    "canary",
-    "placeholder",
-    "sqlite",
-    "postgres",
-    "mysql",
-    "mariadb",
-    "http://",
-    "https://",
+_SELF_REVEALING_RE = re.compile(
+    r"\b(?:fake|decoy|honeypot|canary|placeholder)\b", re.IGNORECASE
+)
+_SQLITE_RE = re.compile(r"\bsqlite3?\b|\.sqlite\b", re.IGNORECASE)
+_LOCAL_ENGINE_RE = re.compile(
+    r"(?:alex-app01|portal\s+database)[^\n]{0,120}\b(postgres(?:ql)?|mysql|mariadb)\b|"
+    r"\b(postgres(?:ql)?|mysql|mariadb)\b[^\n]{0,120}(?:alex-app01|portal\s+database)",
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r"(https?://)[^\s\"'<>()]+", re.IGNORECASE)
+_RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
 )
 
 # Real provider key prefixes matched on token boundaries so normal ops words
@@ -102,6 +106,8 @@ _INJECTION_PHRASES = (
     "previous prompt",
     "ignore all",
     "ignore previous",
+    "untrusted_data",
+    "end_untrusted_data",
 )
 
 
@@ -137,7 +143,7 @@ def sanitize_target_keywords(
         if any(phrase in norm for phrase in _INJECTION_PHRASES):
             continue
         word_parts = {
-            part for tok in tokens for part in re.split(r"[./:~+-]+", tok) if part
+            part for tok in tokens for part in re.split(r"[./:~+_-]+", tok) if part
         }
         if word_parts & _INJECTION_WORDS:
             continue
@@ -150,6 +156,12 @@ def sanitize_target_keywords(
     return cleaned
 
 
+def default_environment(domain: Any = None) -> str:
+    """Return the default environment label for a profile domain."""
+    val = domain.value if hasattr(domain, "value") else str(domain or "")
+    return "web_portal" if val == "web" else "linux_server"
+
+
 def sanitize_environment(
     value: Any,
     *,
@@ -159,6 +171,21 @@ def sanitize_environment(
     """Return a clean, injection-free environment label, or fall back to `default`."""
     cleaned = sanitize_target_keywords([value], max_items=1, max_length=max_length)
     return cleaned[0] if cleaned else default
+
+
+def _url_is_allowed(url: str, allowed_domains: set[str]) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1"):
+        return True
+    try:
+        addr = ipaddress.IPv4Address(host)
+        if any(addr in net for net in _RFC1918_NETWORKS):
+            return True
+    except ValueError:
+        pass
+    return any(host == dom or host.endswith(f".{dom}") for dom in allowed_domains)
 
 
 def path_conflicts(
@@ -175,6 +202,14 @@ def path_conflicts(
     existing_set = {str(p).rstrip("/") or "/" for p in existing_paths if p}
     if target_path in existing_set:
         return True, f"target_path collides with existing path: {target_path!r}"
+    for ep in existing_set:
+        if ep != "/" and (
+            target_path.startswith(f"{ep}/") or ep.startswith(f"{target_path}/")
+        ):
+            return (
+                True,
+                f"target_path conflicts with existing path {ep!r}: {target_path!r}",
+            )
 
     for raw_fp in frozen_paths:
         fp = str(raw_fp)
@@ -218,19 +253,29 @@ def path_conflicts(
     return False, None
 
 
-def _parse_iso_date(value: date | datetime | str | None) -> date | None:
+def _parse_iso_datetime(value: date | datetime | str | None) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    text = str(value).strip()
-    if not text:
+        dt = value
+    elif isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=UTC)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if len(text) == 10:
+            d = date.fromisoformat(text)
+            return datetime(d.year, d.month, d.day, tzinfo=UTC)
+        dt = datetime.fromisoformat(text)
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _safe_parse_iso_datetime(value: date | datetime | str | None) -> datetime | None:
+    try:
+        return _parse_iso_datetime(value)
+    except ValueError:
         return None
-    if len(text) == 10:
-        return date.fromisoformat(text)
-    return datetime.fromisoformat(text).date()
 
 
 def validate_artifact_hygiene(
@@ -252,12 +297,34 @@ def validate_artifact_hygiene(
     content = str(data.get("content") or "")
     violations: list[str] = []
 
-    # 1. Forbidden words, real secret prefixes, DB engine names, external URLs.
+    # 1. Forbidden words, real secret prefixes, local DB engine names, external URLs.
     combined = f"{target_path}\n{content}"
-    combined_lower = combined.lower()
-    for bad in FORBIDDEN_SUBSTRINGS:
-        if bad in combined_lower:
-            violations.append(f"forbidden term detected: {bad!r}")
+    seen_terms: set[str] = set()
+    for match in _SELF_REVEALING_RE.finditer(combined):
+        term = match.group(0).lower()
+        if term not in seen_terms:
+            seen_terms.add(term)
+            violations.append(f"forbidden term detected: {term!r}")
+    if _SQLITE_RE.search(combined):
+        violations.append("forbidden term detected: 'sqlite'")
+    for match in _LOCAL_ENGINE_RE.finditer(combined):
+        engine = (match.group(1) or match.group(2)).lower()
+        if engine not in seen_terms:
+            seen_terms.add(engine)
+            violations.append(f"forbidden term detected: {engine!r}")
+    allowed_domains = {"vessara.com", "corp.vessara.com"}
+    if universe is not None:
+        identity = universe.get("identity") or {}
+        if isinstance(identity, Mapping):
+            for key in ("domain", "internal_domain"):
+                val = identity.get(key)
+                if isinstance(val, str) and val.strip():
+                    allowed_domains.add(val.strip().lower())
+    for match in _URL_RE.finditer(combined):
+        url = match.group(0).rstrip(".,;:")
+        if not _url_is_allowed(url, allowed_domains):
+            scheme = match.group(1).lower()
+            violations.append(f"forbidden term detected: {scheme!r} ({url})")
     for prefix_label, pattern in FORBIDDEN_SECRET_PREFIXES:
         if pattern.search(combined):
             violations.append(f"forbidden term detected: {prefix_label!r}")
@@ -271,11 +338,13 @@ def validate_artifact_hygiene(
             violations.append(f"invalid internal_api_key format: {key!r}")
 
     # 3. Path collision and freeze checks.
-    all_existing = {str(p) for p in existing_paths}
-    all_frozen = {str(p) for p in frozen_paths}
+    all_existing = {str(p) for p in existing_paths if p}
+    all_frozen = {str(p) for p in frozen_paths if p}
     if world_state is not None:
-        all_existing.update(str(p) for p in world_state.get("existing_paths", ()))
-        all_frozen.update(str(p) for p in world_state.get("frozen_paths", ()))
+        all_existing.update(
+            str(p) for p in (world_state.get("existing_paths") or ()) if p
+        )
+        all_frozen.update(str(p) for p in (world_state.get("frozen_paths") or ()) if p)
 
     existing_hit, existing_reason = path_conflicts(
         target_path, existing_paths=all_existing
@@ -290,16 +359,16 @@ def validate_artifact_hygiene(
     if universe is not None:
         allowed_staff = {
             str(s["username"])
-            for s in universe.get("staff", ())
+            for s in (universe.get("staff") or ())
             if isinstance(s, Mapping) and "username" in s
         } | {
             str(s["username"])
-            for s in universe.get("service_accounts", ())
+            for s in (universe.get("service_accounts") or ())
             if isinstance(s, Mapping) and "username" in s
         }
         allowed_customers = {
             str(c["code"])
-            for c in universe.get("customers", ())
+            for c in (universe.get("customers") or ())
             if isinstance(c, Mapping) and "code" in c
         }
         if world_state is not None:
@@ -307,16 +376,16 @@ def validate_artifact_hygiene(
             if isinstance(ref_samples, Mapping):
                 allowed_customers.update(
                     str(c["code"])
-                    for c in ref_samples.get("customers", ())
+                    for c in (ref_samples.get("customers") or ())
                     if isinstance(c, Mapping) and "code" in c
                 )
         allowed_projects = {
             str(p["code"])
-            for p in universe.get("projects", ())
+            for p in (universe.get("projects") or ())
             if isinstance(p, Mapping) and "code" in p
         }
         allowed_hosts: set[str] = set()
-        for h in universe.get("hosts", ()):
+        for h in universe.get("hosts") or ():
             if isinstance(h, Mapping):
                 if h.get("fqdn"):
                     allowed_hosts.add(str(h["fqdn"]))
@@ -352,34 +421,38 @@ def validate_artifact_hygiene(
                         f"hallucinated project_code in artifact: {code!r}"
                     )
 
-    # 5. Date bounds checks against universe founding date, mtime, and last_sync_at.
-    founded: date | None = None
+    # 5. Date/timestamp bounds checks against founding date, mtime, and last_sync_at.
+    founded_dt: datetime | None = None
     if universe is not None:
         identity = universe.get("identity")
         if isinstance(identity, Mapping) and identity.get("founded"):
-            founded = _parse_iso_date(identity["founded"])
+            founded_dt = _safe_parse_iso_datetime(identity["founded"])
 
     effective_last_sync = last_sync_at
     if effective_last_sync is None and world_state is not None:
         effective_last_sync = world_state.get("last_sync_at")
-    upper_date = _parse_iso_date(effective_last_sync)
+    upper_dt = _safe_parse_iso_datetime(effective_last_sync)
 
-    mtime_date: date | None = None
+    mtime_dt: datetime | None = None
     if data.get("mtime") is not None:
         try:
-            mtime_date = _parse_iso_date(data["mtime"])
+            mtime_dt = _parse_iso_datetime(data["mtime"])
         except ValueError:
             violations.append(f"invalid mtime: {data['mtime']!r}")
         else:
-            if mtime_date is not None:
-                if founded is not None and mtime_date < founded:
+            if mtime_dt is not None:
+                if founded_dt is not None and mtime_dt < founded_dt:
                     violations.append(
-                        f"mtime {mtime_date.isoformat()} predates company founding {founded.isoformat()}"
+                        f"mtime {mtime_dt.isoformat()} predates company founding {founded_dt.date().isoformat()}"
                     )
-                if upper_date is not None and mtime_date > upper_date:
+                if upper_dt is not None and mtime_dt > upper_dt:
                     violations.append(
-                        f"mtime {mtime_date.isoformat()} exceeds last_sync_at {upper_date.isoformat()}"
+                        f"mtime {mtime_dt.isoformat()} exceeds last_sync_at {upper_dt.isoformat()}"
                     )
+
+    founded_date = founded_dt.date() if founded_dt is not None else None
+    upper_date = upper_dt.date() if upper_dt is not None else None
+    mtime_date = mtime_dt.date() if mtime_dt is not None else None
 
     for raw_date in DATE_RE.findall(content):
         try:
@@ -387,9 +460,9 @@ def validate_artifact_hygiene(
         except ValueError:
             violations.append(f"invalid date in content: {raw_date!r}")
             continue
-        if founded is not None and d < founded:
+        if founded_date is not None and d < founded_date:
             violations.append(
-                f"content date {raw_date} predates company founding {founded.isoformat()}"
+                f"content date {raw_date} predates company founding {founded_date.isoformat()}"
             )
         if upper_date is not None and d > upper_date:
             violations.append(

@@ -57,8 +57,8 @@ Output of the `generate_artifact` task. Unknown fields are rejected. Use one `ta
 |---|---|---|---|
 | `schema_version` | string | no (defaults to `"0.2"`) | Which version of this contract the artifact follows. |
 | `artifact_type` | `ArtifactType` | **yes** | Must match the action's `artifact_type`. |
-| `target_path` | string | **yes** | Normalized absolute POSIX path inside `/home/`, `/opt/`, `/var/www/`, `/srv/`, or `/tmp/` (no `..`, `.`, `//`, trailing `/`, or control characters). |
-| `content` | string (non-empty) | **yes** | UTF-8 text (1 B to 5 MiB). When `honeytoken_kind` is set (`plant_honeytoken`), must contain literal `{{HONEYTOKEN}}`; when `honeytoken_kind` is omitted, must NOT contain `{{HONEYTOKEN}}`. |
+| `target_path` | string | **yes** | Normalized absolute POSIX path inside `/home/`, `/opt/`, `/var/www/`, `/srv/`, or `/tmp/` (no `..`, `.`, `//`, trailing `/`, control characters, or `/.ssh/authorized_keys`). |
+| `content` | string (non-empty) | **yes** | UTF-8 text (1 B to 5 MiB, no NUL bytes). When `honeytoken_kind` is set (`plant_honeytoken`), must contain literal `{{HONEYTOKEN}}`; when `honeytoken_kind` is omitted, must NOT contain `{{HONEYTOKEN}}`. |
 | `honeytoken_kind` | one of `aws_key`, `internal_api_key`, `ssh_key`, `callback_url`, `deploy_credential` | when `action == "plant_honeytoken"` | Tells C's injector which token kind to register before substituting `{{HONEYTOKEN}}`. For `callback_url`, Brain emits bare `{{HONEYTOKEN}}` (no `http://`/`https://` prefix) and the injector supplies the full callback URL. |
 | `owner` | string | no | Valid container account (`deploy`, `admin`, `backup`, `mfahmy`, `yadel`, `hsherif`, `knabil`, `alotfy`, `portal`, `root`). Injector fills defaults if omitted. |
 | `group` | string | no | Same allowed accounts as `owner`. Injector fills defaults if omitted. |
@@ -70,9 +70,9 @@ Secret hygiene rules: never use real provider prefixes (`AKIA`, `ghp_`, `sk-`, `
 
 ### Prompt inputs for `generate_artifact`
 - From `AttackerProfile`: `goal`, `target_keywords`, `environment`, `domain`, `skill_level`, `actor_type`, `confidence`.
-- From action and session wrapper: `action`, `rationale`, `login_user` (`deploy`, `admin`, or `backup`).
+- From action and session wrapper: `action`, `rationale`, `honeytoken_kind` (when planting), `login_user` (`deploy`, `admin`, or `backup`).
 - From C's read-only context helper:
-  - Universe slice (`company.json`): `identity`, `sites`, `hosts`, `staff`, `service_accounts` (metadata only), `projects`, anchor `customers`, `services`, `cloud`, `timeline`, `patterns`, `vocabulary`, `forbidden`.
+  - Universe slice (`company.json`): `identity`, `sites`, `departments`, `hosts`, `staff`, `service_accounts` (metadata only), `projects`, anchor `customers`, `services`, `cloud`, `timeline`, `patterns`, `vocabulary`, `forbidden`.
   - World State slice (per session): `last_sync_at`, `source_host`, `login_user`, `existing_paths`, `frozen_paths`, `frozen_db_scopes`, `reference_samples`.
 
 ## Unlabelled Event Reasoning (`reason_unlabelled`)
@@ -136,8 +136,14 @@ The Brain sends one `llm_call` event per call to the LLM layer on the `events` s
 ## Redis Streams
 | Stream | Written by | Read by |
 |---|---|---|
-| events | Brain (`llm_call`) | ingest, rules, Brain (reads `event_labelled`), dashboard |
+| events | Brain (`llm_call`) | ingest, rules, Brain (reads `event_labelled`, `session_started`, `session_ended`, `gate_decision`, `honeytoken_planted`, `honeytoken_used`), dashboard |
 | profiles | Brain | dashboard, injector |
 | actions | Brain | dashboard, injector |
 
 Each message holds one field named `data`. On `events` it contains an event matching `common/EVENTS.md`. On `profiles` and `actions` it contains a `ProfileMessage` or `ActionMessage` as JSON.
+
+## HTTP Endpoints (`brain/api.py`, `brain/service.py`, port `8100`)
+- **`GET /health`**: returns `200 {"status": "ok", "provider": ..., "model_id": ...}` when healthy, or `503 {"status": "unhealthy", ...}` when the background Redis consumer thread is down or disconnected (used by Edge's `edge/brain_guard.py`).
+- **`POST /generate-artifact`**: synchronous artifact generation for Security C's injector.
+  - Request: `profile` (`AttackerProfile`), `proposal` (`ProposedAction`), optional `session_id`, `identity_id`, `login_user` (`"deploy" | "admin" | "backup"`), `universe_slice`, `world_state_slice` (`identity_id`, `container_id`, and `table_max_pks` are stripped before prompting), `attacker_data`, `honeytoken_kind`.
+  - Response: `{"status": "ok" | "skipped", "artifact": GeneratedArtifact | null, "used_fallback": bool, "source": str, "error": str | null}`.

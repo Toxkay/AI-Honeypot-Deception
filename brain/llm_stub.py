@@ -1,5 +1,4 @@
 import copy
-import json
 import time
 from pathlib import Path
 
@@ -16,6 +15,7 @@ from brain.fallbacks import (
     ACTIVE_FILE_ARTIFACT_TYPE_VALUES,
     get_fallback_artifact,
     load_fallback_artifacts,
+    load_json_cached,
 )
 
 # LLM stub for Phase 0.
@@ -24,17 +24,6 @@ from brain.fallbacks import (
 # return the same shape of result so the rest of the system does not change.
 
 FIXTURES_FILE = Path(__file__).parent / "fixtures.json"
-_FIXTURES_CACHE: tuple[tuple[Path, int, int], dict] | None = None
-
-
-def _load_fixtures() -> dict:
-    global _FIXTURES_CACHE
-    path = FIXTURES_FILE.resolve()
-    st = path.stat()
-    key = (path, st.st_mtime_ns, st.st_size)
-    if _FIXTURES_CACHE is None or _FIXTURES_CACHE[0] != key:
-        _FIXTURES_CACHE = (key, json.loads(path.read_text(encoding="utf-8")))
-    return _FIXTURES_CACHE[1]
 
 
 # the five tasks the brain can ask the LLM to do
@@ -79,7 +68,7 @@ def generate(task, prompt="", scenario="default"):
         if task not in TASKS:
             return make_result("error", None, "unknown task " + task, start)
 
-        fixtures = _load_fixtures()
+        fixtures = load_json_cached(FIXTURES_FILE)
         options = fixtures[task]
 
         # use the requested scenario if it exists; for generate_artifact also support

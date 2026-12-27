@@ -7,10 +7,11 @@ Exposes:
 
 from __future__ import annotations
 
-import os
+from collections.abc import Callable
 from typing import Any, Literal
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from brain import llm
@@ -23,8 +24,8 @@ from brain.contracts import (
 from brain.tasks import run_generate_artifact
 
 # Host-side bookkeeping keys stripped from world_state_slice so the LLM can never
-# echo container/identity IDs into generated container files.
-_HOST_ONLY_WORLD_KEYS = frozenset({"identity_id", "container_id"})
+# echo container/identity IDs or internal PK watermarks into generated files.
+_HOST_ONLY_WORLD_KEYS = frozenset({"identity_id", "container_id", "table_max_pks"})
 
 
 class GenerateArtifactRequest(BaseModel):
@@ -32,7 +33,7 @@ class GenerateArtifactRequest(BaseModel):
 
     session_id: str | None = None
     identity_id: str | None = None
-    login_user: str = "deploy"
+    login_user: Literal["deploy", "admin", "backup"] = "deploy"
     profile: AttackerProfile
     proposal: ProposedAction
     universe_slice: dict[str, Any] = Field(default_factory=dict)
@@ -49,20 +50,26 @@ class GenerateArtifactResponse(BaseModel):
     error: str | None = None
 
 
-def create_app(*, lifespan=None) -> FastAPI:
+def create_app(
+    *,
+    lifespan=None,
+    health_check: Callable[[], bool] | None = None,
+) -> FastAPI:
     app = FastAPI(title="Honey Agent Brain", version="0.2", lifespan=lifespan)
 
-    @app.get("/health")
-    def health() -> dict[str, str]:
-        provider = (
-            os.environ.get("LLM_PROVIDER", llm.DEFAULT_PROVIDER).strip().lower()
-            or llm.DEFAULT_PROVIDER
-        )
-        return {
+    @app.get("/health", response_model=None)
+    def health():
+        provider = llm.resolve_provider()
+        body = {
             "status": "ok",
             "provider": provider,
-            "model_id": llm._resolve_model_id(provider),
+            "model_id": llm.resolve_model_id(provider),
         }
+        if health_check is not None and not health_check():
+            return JSONResponse(
+                status_code=503, content={**body, "status": "unhealthy"}
+            )
+        return body
 
     @app.post("/generate-artifact", response_model=GenerateArtifactResponse)
     def generate_artifact(req: GenerateArtifactRequest) -> GenerateArtifactResponse:
@@ -92,7 +99,7 @@ def create_app(*, lifespan=None) -> FastAPI:
             )
         return GenerateArtifactResponse(
             status="ok",
-            artifact=GeneratedArtifact.model_validate(res.data),
+            artifact=res.data,
             used_fallback=res.used_fallback,
             source=res.source,
             error=res.error,

@@ -69,9 +69,91 @@ def _fail_ollama(monkeypatch):
 
 def test_pre_auth_events_are_skipped():
     engine = BrainEngine()
-    assert engine.process_event(
-        _labelled_event(session_id=None)
-    ) == engine.process_event(_labelled_event(identity_id=None))
+    out = engine.process_event(_labelled_event(session_id=None, identity_id=None))
+    assert out.profile_message is None
+    assert out.action_message is None
+    assert engine.active_session_count == 0
+
+
+def test_pre_session_env_fetch_and_cross_door_sessions_merge_by_identity():
+    engine = BrainEngine()
+    # Pre-session GET /.env carries identity_id with session_id=None.
+    pre_out = engine.process_event(
+        _labelled_event(
+            session_id=None,
+            identity_id="id-shared",
+            source_event_id="web-env",
+            source_type="web_request",
+            text="/.env",
+            rule_confidence=0.85,
+            rules=["WEB-CRED-ENV"],
+        )
+    )
+    assert pre_out.profile_message is None
+    assert pre_out.action_message is None
+    assert engine.active_session_count == 1
+
+    # SSH session attaches and shares the buffered GET /.env event.
+    engine.process_event(
+        Event(
+            door=Door.SSH,
+            type=EventType.SESSION_STARTED,
+            session_id="ssh-1",
+            identity_id="id-shared",
+            payload={"username": "deploy", "credential_kind": "generated"},
+        )
+    )
+    ssh_out = engine.process_event(
+        _labelled_event(
+            session_id="ssh-1",
+            identity_id="id-shared",
+            source_event_id="ssh-aws",
+            source_type="ssh_command",
+            text="cat ~/.aws/credentials",
+            rule_confidence=0.5,
+        )
+    )
+    assert ssh_out.profile_message is not None
+    assert ssh_out.profile_message.session_id == "ssh-1"
+    assert ssh_out.profile_message.identity_id == "id-shared"
+    assert engine.get_session("ssh-1").total_labelled_events == 2
+    assert engine.get_session("ssh-1").doors_seen == {"web", "ssh"}
+
+    # Concurrent web session shares the same identity state.
+    engine.process_event(
+        Event(
+            door=Door.WEB,
+            type=EventType.SESSION_STARTED,
+            session_id="web-1",
+            identity_id="id-shared",
+            payload={"username": "deploy", "credential_kind": "generated"},
+        )
+    )
+    assert engine.get_session("web-1") is engine.get_session("ssh-1")
+
+    # Ending only one session keeps identity alive until the last session ends.
+    engine.process_event(
+        Event(
+            door=Door.SSH,
+            type=EventType.SESSION_ENDED,
+            session_id="ssh-1",
+            identity_id="id-shared",
+            payload={"reason": "client_disconnect", "duration_s": 10},
+        )
+    )
+    assert engine.get_session("ssh-1") is None
+    assert engine.get_session("web-1") is not None
+    assert engine.active_session_count == 1
+
+    engine.process_event(
+        Event(
+            door=Door.WEB,
+            type=EventType.SESSION_ENDED,
+            session_id="web-1",
+            identity_id="id-shared",
+            payload={"reason": "idle_timeout", "duration_s": 20},
+        )
+    )
     assert engine.active_session_count == 0
 
 
@@ -264,3 +346,212 @@ def test_session_ended_evicts_state_and_max_sessions_is_bounded():
     )
     assert engine.get_session("s2") is None
     assert engine.active_session_count == 1
+
+
+def test_malformed_rule_confidence_does_not_crash_engine():
+    engine = BrainEngine()
+    ev = _labelled_event(source_event_id="bad-conf", rule_confidence=0.0)
+    ev.payload["rule_confidence"] = None
+    out = engine.process_event(ev)
+    assert out.profile_message is None
+    assert engine.active_session_count == 1
+
+
+def test_honeytoken_planted_resolves_callback_without_ids_and_dedups(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "action": "flag_for_soc",
+                            "severity": "high",
+                            "rationale": "Callback token triggered.",
+                        }
+                    )
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    orig_post = llm._http_post_json
+    monkeypatch.setattr(
+        llm,
+        "_http_post_json",
+        lambda url, payload, **kw: orig_post(
+            url, payload, **{**kw, "transport": transport}
+        ),
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    engine = BrainEngine()
+    engine.process_event(
+        Event(
+            door=Door.INTERNAL,
+            type=EventType.HONEYTOKEN_PLANTED,
+            session_id="s-cb",
+            identity_id="id-cb",
+            payload={"token_id": "ht-abc123", "kind": "callback_url", "path": "/opt/a"},
+        )
+    )
+
+    # Unknown scanner token is ignored.
+    unknown_out = engine.process_event(
+        Event(
+            door=Door.WEB,
+            type=EventType.HONEYTOKEN_USED,
+            session_id=None,
+            identity_id=None,
+            payload={
+                "token_id": "ht-unknown",
+                "source": "callback",
+                "src_ip": "9.9.9.9",
+            },
+        )
+    )
+    assert unknown_out.action_message is None
+    assert engine.active_session_count == 0
+
+    # Real callback arrives with session_id=None and identity_id=None.
+    cb_event = Event(
+        event_id="cb-evt-1",
+        door=Door.WEB,
+        type=EventType.HONEYTOKEN_USED,
+        session_id=None,
+        identity_id=None,
+        payload={"token_id": "ht-abc123", "source": "callback", "src_ip": "1.2.3.4"},
+    )
+    out = engine.process_event(cb_event)
+    assert out.profile_message is not None
+    assert out.profile_message.session_id == "s-cb"
+    assert out.profile_message.identity_id == "id-cb"
+    assert out.action_message is not None
+    assert out.action_message.proposal.action.value == "flag_for_soc"
+
+    # Redelivered callback with same event_id is ignored.
+    dup_out = engine.process_event(cb_event)
+    assert dup_out.profile_message is None
+    assert dup_out.action_message is None
+
+
+def test_unlabelled_guesses_feed_profile_update_context(monkeypatch):
+    seen_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_prompts.append(body["messages"][1]["content"])
+        if len(seen_prompts) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "technique_id": "T1083",
+                                "goal_hint": "reconnaissance",
+                                "confidence": 0.6,
+                            }
+                        )
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "actor_type": "human",
+                            "goal": "credential_hunting",
+                            "target_keywords": ["aws"],
+                            "skill_level": "medium",
+                            "domain": "network",
+                            "environment": "linux_server",
+                            "confidence": 0.8,
+                        }
+                    )
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    orig_post = llm._http_post_json
+    monkeypatch.setattr(
+        llm,
+        "_http_post_json",
+        lambda url, payload, **kw: orig_post(
+            url, payload, **{**kw, "transport": transport}
+        ),
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    engine = BrainEngine()
+    engine.process_event(
+        _labelled_event(
+            source_event_id="u1",
+            text="weird_recon_cmd",
+            labelled=False,
+            technique_id=None,
+            goal_hint="unknown",
+            rule_confidence=0.0,
+            rules=[],
+        )
+    )
+    engine.process_event(_labelled_event(source_event_id="l1", rule_confidence=0.85))
+    assert any('"unlabelled_guesses"' in p for p in seen_prompts)
+
+
+def test_action_cooldown_respected_when_llm_down_and_for_non_flag_honeytoken(
+    monkeypatch,
+):
+    from brain import tasks as brain_tasks
+
+    calls: list[str] = []
+    orig_propose = brain_tasks.run_propose_action
+
+    def spy_propose(*args, **kwargs):
+        calls.append("propose")
+        return orig_propose(*args, **kwargs)
+
+    monkeypatch.setattr("brain.state.run_propose_action", spy_propose)
+    _fail_ollama(monkeypatch)
+    engine = BrainEngine(action_cooldown_events=2)
+    for i in range(6):
+        engine.process_event(
+            _labelled_event(source_event_id=f"ev-{i}", rule_confidence=0.85)
+        )
+    # Fired at event 1, then cooled down for 2 events (3, 5).
+    assert len(calls) == 3
+
+    # Honeytoken bypass runs once even if the action wasn't flag_for_soc.
+    calls.clear()
+    monkeypatch.setenv("LLM_PROVIDER", "stub")
+    engine.process_event(
+        Event(
+            event_id="ht-evt-2",
+            door=Door.WEB,
+            type=EventType.HONEYTOKEN_USED,
+            session_id="s1",
+            identity_id="id1",
+            payload={"token_id": "tok-x", "source": "callback", "src_ip": "1.2.3.4"},
+        )
+    )
+    assert len(calls) == 1
+    engine.process_event(
+        _labelled_event(source_event_id="after-ht", rule_confidence=0.85)
+    )
+    assert len(calls) == 1  # cooldown active
+
+
+def test_labelled_events_and_seen_ids_are_bounded():
+    engine = BrainEngine(max_events_per_session=3, max_seen_ids_per_session=4)
+    for i in range(6):
+        engine.process_event(
+            _labelled_event(source_event_id=f"id-{i}", rule_confidence=0.2)
+        )
+    session = engine.get_session("s1")
+    assert session is not None
+    assert len(session.labelled_events) == 3
+    assert session.total_labelled_events == 6
+    assert len(session.seen_source_ids) == 4

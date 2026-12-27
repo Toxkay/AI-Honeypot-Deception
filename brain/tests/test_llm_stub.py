@@ -179,7 +179,13 @@ def test_generated_artifact_rejects_bad_paths_and_modes():
             {**base, "target_path": "/home/deploy/bad\x00path.txt"}
         )
     with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate(
+            {**base, "target_path": "/home/deploy/.ssh/authorized_keys"}
+        )
+    with pytest.raises(ValidationError):
         GeneratedArtifact.model_validate({**base, "content": ""})
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate({**base, "content": "abc\x00def"})
     with pytest.raises(ValidationError):
         GeneratedArtifact.model_validate({**base, "mode": "4755"})
     with pytest.raises(ValidationError):

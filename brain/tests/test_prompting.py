@@ -122,6 +122,7 @@ def test_build_generate_artifact_prompt_includes_c_inputs_and_isolates_llm_text(
         login_user="deploy",
         universe_slice=universe_slice,
         world_state_slice=world_state_slice,
+        honeytoken_kind="aws_key",
     )
     context_section, untrusted_section = built["user"].split(
         "\n\nUntrusted JSON data follows", 1
@@ -132,6 +133,7 @@ def test_build_generate_artifact_prompt_includes_c_inputs_and_isolates_llm_text(
         '"actor_type":"human"',
         '"confidence":0.8',
         '"action":"plant_honeytoken"',
+        '"honeytoken_kind":"aws_key"',
         '"login_user":"deploy"',
         '"Vessara"',
         '"last_sync_at":"2026-12-03T06:00:00Z"',

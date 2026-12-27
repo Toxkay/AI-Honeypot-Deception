@@ -78,8 +78,13 @@ def _deliver(
     *,
     profiles_stream: str,
     actions_stream: str,
+    stop: Callable[[], bool] = lambda: False,
 ) -> None:
-    for _msg_id, fields in messages:
+    if not messages:
+        return
+    for msg_id, fields in messages:
+        if stop():
+            break
         handle_message(
             r,
             engine,
@@ -87,7 +92,7 @@ def _deliver(
             profiles_stream=profiles_stream,
             actions_stream=actions_stream,
         )
-    r.xack(stream, group, *[msg_id for msg_id, _ in messages])
+        r.xack(stream, group, msg_id)
 
 
 def run_consumer(
@@ -121,6 +126,7 @@ def run_consumer(
             messages,
             profiles_stream=profiles_stream,
             actions_stream=actions_stream,
+            stop=stop,
         )
 
     # 2. Wait for new messages.
@@ -141,19 +147,50 @@ def run_consumer(
                 messages,
                 profiles_stream=profiles_stream,
                 actions_stream=actions_stream,
+                stop=stop,
             )
 
 
-def _consumer_worker(redis_url: str, stop_event: threading.Event) -> None:
+def _consumer_worker(
+    redis_url: str,
+    stop_event: threading.Event,
+    health_state: dict[str, bool] | None = None,
+) -> None:
     engine = BrainEngine()
+    if health_state is not None:
+        health_state["consumer_alive"] = True
     log.info("brain consumer started: redis=%s", redis_url)
-    while not stop_event.is_set():
-        try:
-            r = redis.Redis.from_url(redis_url, decode_responses=True)
-            run_consumer(r, engine, stop=stop_event.is_set)
-        except redis.RedisError as exc:
-            log.warning("redis problem: %s. Retrying in 2 seconds.", exc)
-            stop_event.wait(2.0)
+    try:
+        while not stop_event.is_set():
+            r = None
+            try:
+                r = redis.Redis.from_url(
+                    redis_url,
+                    decode_responses=True,
+                    socket_connect_timeout=5.0,
+                    socket_timeout=5.0,
+                )
+                r.ping()
+                if health_state is not None:
+                    health_state["redis_ok"] = True
+                run_consumer(r, engine, stop=stop_event.is_set)
+            except redis.RedisError as exc:
+                if health_state is not None:
+                    health_state["redis_ok"] = False
+                log.warning("redis problem: %s. Retrying in 2 seconds.", exc)
+                stop_event.wait(2.0)
+            except Exception:
+                if health_state is not None:
+                    health_state["redis_ok"] = False
+                log.exception("unexpected brain consumer error. Retrying in 2 seconds.")
+                stop_event.wait(2.0)
+            finally:
+                if r is not None:
+                    r.close()
+    finally:
+        if health_state is not None:
+            health_state["consumer_alive"] = False
+            health_state["redis_ok"] = False
     log.info("brain consumer stopped")
 
 
@@ -163,15 +200,27 @@ def create_service_app(redis_url: str | None = None):
     # processes if artifact generation ever starves event polling.
     url = redis_url or os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
     stop_event = threading.Event()
+    health_state = {"consumer_alive": False, "redis_ok": False}
+    worker_ref: dict[str, threading.Thread | None] = {"thread": None}
+
+    def is_healthy() -> bool:
+        worker = worker_ref["thread"]
+        return bool(
+            worker is not None
+            and worker.is_alive()
+            and health_state["consumer_alive"]
+            and health_state["redis_ok"]
+        )
 
     @asynccontextmanager
     async def lifespan(_app):
         worker = threading.Thread(
             target=_consumer_worker,
-            args=(url, stop_event),
+            args=(url, stop_event, health_state),
             name="brain-consumer",
             daemon=True,
         )
+        worker_ref["thread"] = worker
         worker.start()
         try:
             yield
@@ -179,7 +228,7 @@ def create_service_app(redis_url: str | None = None):
             stop_event.set()
             worker.join(timeout=5.0)
 
-    return create_app(lifespan=lifespan)
+    return create_app(lifespan=lifespan, health_check=is_healthy)
 
 
 def main() -> None:

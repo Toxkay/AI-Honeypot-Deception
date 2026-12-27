@@ -116,6 +116,12 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
+def _require_clean_text(value: str, field_name: str) -> str:
+    if not value.strip() or _has_control_chars(value):
+        raise ValueError(f"{field_name} must be non-empty without control characters")
+    return value
+
+
 class HoneytokenKind(str, Enum):
     AWS_KEY = "aws_key"
     INTERNAL_API_KEY = "internal_api_key"
@@ -140,9 +146,7 @@ class AttackerProfileBase(BaseModel):
     @field_validator("environment")
     @classmethod
     def validate_environment(cls, v: str) -> str:
-        if not v.strip() or _has_control_chars(v):
-            raise ValueError("environment must be non-empty without control characters")
-        return v
+        return _require_clean_text(v, "environment")
 
 
 class AttackerProfile(AttackerProfileBase):
@@ -165,9 +169,7 @@ class ProposedActionBase(BaseModel):
     @field_validator("rationale")
     @classmethod
     def validate_rationale(cls, v: str) -> str:
-        if not v.strip() or _has_control_chars(v):
-            raise ValueError("rationale must be non-empty without control characters")
-        return v
+        return _require_clean_text(v, "rationale")
 
     @model_validator(mode="after")
     def validate_action_fields(self):
@@ -233,11 +235,15 @@ class GeneratedArtifactBase(BaseModel):
             raise ValueError(
                 f"target_path must be inside {', '.join(ALLOWED_TARGET_PREFIXES)}"
             )
+        if v.endswith("/.ssh/authorized_keys"):
+            raise ValueError("target_path must not target ~/.ssh/authorized_keys")
         return v
 
     @field_validator("content")
     @classmethod
     def validate_content_size(cls, v: str) -> str:
+        if "\x00" in v:
+            raise ValueError("content must not contain NUL bytes")
         if len(v.encode("utf-8")) > MAX_ARTIFACT_BYTES:
             raise ValueError("content exceeds 5 MiB UTF-8 limit")
         return v
@@ -316,19 +322,12 @@ class SocSummaryBase(BaseModel):
     @field_validator("headline")
     @classmethod
     def validate_headline(cls, v: str) -> str:
-        if not v.strip() or _has_control_chars(v):
-            raise ValueError("headline must be non-empty without control characters")
-        return v
+        return _require_clean_text(v, "headline")
 
     @field_validator("key_events")
     @classmethod
     def validate_key_events(cls, items: list[str]) -> list[str]:
-        for item in items:
-            if not item.strip() or _has_control_chars(item):
-                raise ValueError(
-                    "key_events items must be non-empty without control characters"
-                )
-        return items
+        return [_require_clean_text(item, "key_events items") for item in items]
 
 
 class SocSummary(SocSummaryBase):

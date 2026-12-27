@@ -294,6 +294,69 @@ def test_run_generate_artifact_stub_and_honeytoken():
     assert "{{HONEYTOKEN}}" in art.content
 
 
+def test_run_generate_artifact_stub_rewrites_login_user_and_rejects_mismatched_kind():
+    profile = build_rule_only_profile(_sample_cred_events())
+    # Stub mode rewrites /home/deploy/ and owner/group for admin.
+    admin_res = run_generate_artifact(
+        profile,
+        {
+            "action": "add_file",
+            "artifact_type": "aws_credentials",
+            "rationale": "Place creds for admin.",
+        },
+        login_user="admin",
+    )
+    assert admin_res.used_fallback is False
+    assert admin_res.data is not None
+    assert admin_res.data["target_path"] == "/home/admin/.aws/credentials"
+    assert admin_res.data["owner"] == "admin"
+    assert admin_res.data["group"] == "admin"
+
+    # Explicit honeytoken_kind="callback_url" on ops_script must not be silently
+    # swapped to aws_key in stub or fallback mode.
+    cb_res = run_generate_artifact(
+        profile,
+        {
+            "action": "plant_honeytoken",
+            "artifact_type": "ops_script",
+            "rationale": "Plant callback URL.",
+        },
+        honeytoken_kind="callback_url",
+    )
+    assert cb_res.data is None
+    assert cb_res.used_fallback is True
+    assert cb_res.source == "none"
+
+
+def test_run_generate_artifact_passes_honeytoken_kind_to_prompt_and_no_silent_swap(
+    monkeypatch,
+):
+    seen_prompt = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_prompt["body"] = json.loads(request.content)
+        return httpx.Response(503, json={"error": "down"})
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    profile = build_rule_only_profile(_sample_cred_events())
+    res = run_generate_artifact(
+        profile,
+        {
+            "action": "plant_honeytoken",
+            "artifact_type": "ops_script",
+            "rationale": "Plant callback URL.",
+        },
+        honeytoken_kind="callback_url",
+    )
+    user_msg = seen_prompt["body"]["messages"][1]["content"]
+    assert '"honeytoken_kind":"callback_url"' in user_msg
+    assert res.data is None
+    assert res.used_fallback is True
+    assert res.source == "none"
+
+
 def test_run_generate_artifact_falls_back_on_hygiene_or_entity_hallucination(
     monkeypatch,
 ):

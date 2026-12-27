@@ -56,6 +56,7 @@ from brain.prompting import (
     build_prompt,
 )
 from brain.validation import (
+    default_environment,
     path_conflicts,
     sanitize_environment,
     sanitize_target_keywords,
@@ -123,11 +124,19 @@ class TaskResult:
     llm_result: dict[str, Any] | None = None
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json")
+    return dict(value)
+
+
 def _only_labelled(events: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     return [ev for ev in events if ev.get("labelled", True)]
 
 
-def _goal_confidence_pairs(
+def goal_confidence_pairs(
     labelled_events: Sequence[Mapping[str, Any]],
 ) -> list[tuple[str, float]]:
     pairs: list[tuple[str, float]] = []
@@ -180,7 +189,7 @@ def build_rule_only_profile(
 ) -> dict[str, Any]:
     """Build a valid AttackerProfile purely from D's labelled events (LLM-down fallback)."""
     labelled = _only_labelled(labelled_events)
-    pairs = _goal_confidence_pairs(labelled)
+    pairs = goal_confidence_pairs(labelled)
 
     best_goal = Goal.UNKNOWN
     best_score = 0.0
@@ -196,7 +205,7 @@ def build_rule_only_profile(
         best_score = rule_confidence(pairs, Goal.UNKNOWN.value)
 
     domain = _infer_domain(doors_seen, labelled)
-    environment = "web_portal" if domain == Domain.WEB else "linux_server"
+    environment = default_environment(domain)
     actor_type = ActorType.BOT if likely_bot else ActorType.UNKNOWN
 
     profile = AttackerProfile(
@@ -225,7 +234,7 @@ def run_profile_update(
 ) -> TaskResult:
     """Run profile_update through the LLM layer; fall back to a rule-only profile on failure."""
     labelled = _only_labelled(labelled_events)
-    pairs = _goal_confidence_pairs(labelled)
+    pairs = goal_confidence_pairs(labelled)
     events_seen = len(labelled)
     domain = _infer_domain(doors_seen, labelled)
 
@@ -318,11 +327,7 @@ def run_propose_action(
     scenario: str = "default",
 ) -> TaskResult:
     """Run propose_action; returns data=None (no action) if the LLM is unavailable or invalid."""
-    prof = (
-        profile.model_dump(mode="json")
-        if isinstance(profile, AttackerProfile)
-        else dict(profile)
-    )
+    prof = _as_dict(profile)
     trusted_context: dict[str, Any] = {
         "profile": {
             "actor_type": prof.get("actor_type"),
@@ -346,9 +351,7 @@ def run_propose_action(
         "target_keywords": sanitize_target_keywords(prof.get("target_keywords") or []),
         "environment": sanitize_environment(
             prof.get("environment"),
-            default="web_portal"
-            if prof.get("domain") == Domain.WEB.value
-            else "linux_server",
+            default=default_environment(prof.get("domain")),
         ),
         "recent_events": [
             {
@@ -406,17 +409,6 @@ def run_propose_action(
             llm_result=llm_res,
         )
 
-    # Defense-in-depth: LLMActionOutput already excludes api_key_record,
-    # but keep this guard in case a caller overrides the schema.
-    if validated.get("artifact_type") == ArtifactType.API_KEY_RECORD.value:
-        return TaskResult(
-            data=None,
-            used_fallback=True,
-            source="none",
-            error="deferred artifact_type: api_key_record",
-            llm_result=llm_res,
-        )
-
     return TaskResult(
         data=validated,
         used_fallback=False,
@@ -454,23 +446,24 @@ def _build_safe_fallback_artifact(
     honeytoken_kind: HoneytokenKind | None,
     login_user: str,
     world_state_slice: Mapping[str, Any] | None,
+    strict_honeytoken_kind: bool = False,
 ) -> dict[str, Any] | None:
     fb_hk = honeytoken_kind
     if fb_hk is not None:
         if artifact_type not in HONEYTOKEN_FALLBACK_KINDS:
             return None
-        fb_hk = HONEYTOKEN_FALLBACK_KINDS[artifact_type]
+        expected_hk = HONEYTOKEN_FALLBACK_KINDS[artifact_type]
+        if strict_honeytoken_kind and fb_hk != expected_hk:
+            return None
+        fb_hk = expected_hk
 
     try:
         art = get_fallback_artifact(
             artifact_type, honeytoken_kind=fb_hk, login_user=login_user
         )
-        existing = {
-            str(p) for p in (world_state_slice or {}).get("existing_paths", ()) if p
-        }
-        frozen = {
-            str(p) for p in (world_state_slice or {}).get("frozen_paths", ()) if p
-        }
+        ws = world_state_slice or {}
+        existing = {str(p) for p in (ws.get("existing_paths") or ()) if p}
+        frozen = {str(p) for p in (ws.get("frozen_paths") or ()) if p}
         resolved_path = _resolve_non_colliding_path(
             art["target_path"], existing, frozen
         )
@@ -497,16 +490,8 @@ def run_generate_artifact(
     identity_id: str | None = None,
 ) -> TaskResult:
     """Generate and hygiene-validate an artifact, falling back to fallback_artifacts.json."""
-    prof = (
-        profile.model_dump(mode="json")
-        if isinstance(profile, AttackerProfile)
-        else dict(profile)
-    )
-    act = (
-        proposal.model_dump(mode="json")
-        if isinstance(proposal, ProposedAction)
-        else dict(proposal)
-    )
+    prof = _as_dict(profile)
+    act = _as_dict(proposal)
 
     raw_action = str(act.get("action") or "")
     if raw_action == ActionType.FLAG_FOR_SOC.value:
@@ -572,10 +557,13 @@ def run_generate_artifact(
         else:
             effective_hk = HONEYTOKEN_FALLBACK_KINDS[at]
 
+    explicit_hk = honeytoken_kind is not None
     scenario = f"{at.value}:honeytoken" if effective_hk is not None else at.value
     uni = dict(universe_slice) if universe_slice is not None else {}
     ws = dict(world_state_slice) if world_state_slice is not None else {}
 
+    llm_res: dict[str, Any] | None = None
+    err: str | None = None
     try:
         built = build_generate_artifact_prompt(
             profile=prof,
@@ -584,6 +572,7 @@ def run_generate_artifact(
             universe_slice=uni,
             world_state_slice=ws,
             attacker_data=attacker_data,
+            honeytoken_kind=effective_hk,
         )
         llm_res = llm.generate(
             "generate_artifact",
@@ -596,59 +585,57 @@ def run_generate_artifact(
             identity_id=identity_id,
         )
     except Exception as exc:  # noqa: BLE001
-        fb = _build_safe_fallback_artifact(
-            at,
-            honeytoken_kind=effective_hk,
-            login_user=safe_login_user,
-            world_state_slice=ws,
-        )
-        if fb is None:
-            return TaskResult(
-                data=None,
-                used_fallback=True,
-                source="none",
-                error=f"{exc}; no non-colliding fallback path available",
-                llm_result=None,
-            )
-        return TaskResult(
-            data=fb,
-            used_fallback=True,
-            source="fallback_artifact",
-            error=str(exc),
-            llm_result=None,
-        )
+        err = str(exc)
 
-    if llm_res["status"] == "ok" and llm_res["data"] is not None:
-        try:
-            validated = apply_deterministic_artifact_fields(
-                llm_res["data"],
-                artifact_type=at,
-                honeytoken_kind=effective_hk,
-            )
-            violations = validate_artifact_hygiene(
-                validated,
-                universe=uni or None,
-                world_state=ws or None,
-            )
-            if not violations:
-                return TaskResult(
-                    data=validated,
-                    used_fallback=False,
-                    source=str(llm_res["source"]),
-                    error=None,
-                    llm_result=llm_res,
-                )
-            err = "hygiene_invalid: " + "; ".join(violations)
-        except Exception as exc:  # noqa: BLE001
-            err = f"post_validation_error: {exc}"
-    else:
-        err = llm_res.get("error") or f"llm status={llm_res.get('status')}"
+    if err is None and llm_res is not None:
+        if llm_res["status"] == "ok" and llm_res["data"] is not None:
+            candidate = dict(llm_res["data"])
+            if llm_res["source"] == "stub":
+                if explicit_hk and effective_hk != HONEYTOKEN_FALLBACK_KINDS.get(at):
+                    err = (
+                        "stub fixture does not match honeytoken_kind "
+                        f"{effective_hk.value!r}"
+                    )
+                elif safe_login_user != "deploy" and str(
+                    candidate.get("target_path", "")
+                ).startswith("/home/deploy/"):
+                    candidate["target_path"] = str(candidate["target_path"]).replace(
+                        "/home/deploy/", f"/home/{safe_login_user}/", 1
+                    )
+                    candidate["owner"] = safe_login_user
+                    candidate["group"] = safe_login_user
+            if err is None:
+                try:
+                    validated = apply_deterministic_artifact_fields(
+                        candidate,
+                        artifact_type=at,
+                        honeytoken_kind=effective_hk,
+                    )
+                    violations = validate_artifact_hygiene(
+                        validated,
+                        universe=uni or None,
+                        world_state=ws or None,
+                    )
+                    if not violations:
+                        return TaskResult(
+                            data=validated,
+                            used_fallback=False,
+                            source=str(llm_res["source"]),
+                            error=None,
+                            llm_result=llm_res,
+                        )
+                    err = "hygiene_invalid: " + "; ".join(violations)
+                except Exception as exc:  # noqa: BLE001
+                    err = f"post_validation_error: {exc}"
+        else:
+            err = llm_res.get("error") or f"llm status={llm_res.get('status')}"
 
     fb = _build_safe_fallback_artifact(
         at,
         honeytoken_kind=effective_hk,
         login_user=safe_login_user,
         world_state_slice=ws,
+        strict_honeytoken_kind=explicit_hk,
     )
     if fb is None:
         return TaskResult(
@@ -749,11 +736,7 @@ def build_template_soc_summary(
     end_reason: str | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic plain-English SocSummary without copying raw attacker text."""
-    prof = (
-        profile.model_dump(mode="json")
-        if isinstance(profile, AttackerProfile)
-        else (dict(profile) if profile is not None else {})
-    )
+    prof = _as_dict(profile)
     try:
         goal = Goal(str(prof.get("goal") or Goal.UNKNOWN.value))
     except ValueError:
@@ -831,11 +814,7 @@ def run_soc_summary(
     scenario: str = "default",
 ) -> TaskResult:
     """Generate a structured SocSummary, falling back to a deterministic template summary."""
-    prof = (
-        profile.model_dump(mode="json")
-        if isinstance(profile, AttackerProfile)
-        else (dict(profile) if profile is not None else {})
-    )
+    prof = _as_dict(profile)
     trusted_context: dict[str, Any] = {
         "profile": {
             "actor_type": prof.get("actor_type"),

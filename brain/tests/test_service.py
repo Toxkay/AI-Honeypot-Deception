@@ -275,3 +275,124 @@ def test_consumer_recovers_pending_messages_and_falls_back_to_rule_only_when_llm
     assert p.profile.goal == "credential_hunting"
     assert p.profile.events_seen == 1
     assert r.streams.get(STREAM_ACTIONS, []) == []
+
+
+def test_deliver_skips_xack_on_empty_batch():
+    from brain.service import _deliver
+
+    class StrictAckRedis:
+        def xack(self, stream, group, *ids):
+            assert ids, "real Redis rejects XACK with zero message IDs"
+
+    _deliver(
+        StrictAckRedis(),
+        BrainEngine(),
+        STREAM_EVENTS,
+        GROUP,
+        [],
+        profiles_stream=STREAM_PROFILES,
+        actions_stream=STREAM_ACTIONS,
+    )
+
+
+def test_health_endpoint_returns_503_when_unhealthy():
+    unhealthy = TestClient(create_app(health_check=lambda: False))
+    resp = unhealthy.get("/health")
+    assert resp.status_code == 503
+    assert resp.json()["status"] == "unhealthy"
+
+    healthy = TestClient(create_app(health_check=lambda: True))
+    ok_resp = healthy.get("/health")
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["status"] == "ok"
+
+
+def test_deliver_acks_each_message_and_honors_stop(monkeypatch):
+    from brain import service
+
+    acked: list[str] = []
+    processed = 0
+
+    class RecordingRedis:
+        def xack(self, stream, group, *ids):
+            acked.extend(ids)
+
+    def fake_handle(*args, **kwargs):
+        nonlocal processed
+        processed += 1
+        if processed == 2:
+            raise RuntimeError("boom on second message")
+
+    monkeypatch.setattr(service, "handle_message", fake_handle)
+
+    with pytest.raises(RuntimeError, match="boom on second message"):
+        service._deliver(
+            RecordingRedis(),
+            BrainEngine(),
+            STREAM_EVENTS,
+            GROUP,
+            [("1-0", {"data": "{}"}), ("2-0", {"data": "{}"}), ("3-0", {"data": "{}"})],
+            profiles_stream=STREAM_PROFILES,
+            actions_stream=STREAM_ACTIONS,
+        )
+    assert acked == ["1-0"]
+
+    acked.clear()
+    processed = 0
+    service._deliver(
+        RecordingRedis(),
+        BrainEngine(),
+        STREAM_EVENTS,
+        GROUP,
+        [("1-0", {"data": "{}"}), ("2-0", {"data": "{}"})],
+        profiles_stream=STREAM_PROFILES,
+        actions_stream=STREAM_ACTIONS,
+        stop=lambda: processed >= 1,
+    )
+    assert acked == ["1-0"]
+
+
+def test_generate_artifact_validates_login_user_and_strips_table_max_pks(monkeypatch):
+    client = TestClient(create_app())
+    bad = client.post(
+        "/generate-artifact", json=_sample_generate_request(login_user="depl0y")
+    )
+    assert bad.status_code == 422
+
+    seen_prompt = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_prompt["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "target_path": "/home/deploy/.aws/credentials",
+                            "content": "[default]\naws_access_key_id = {{HONEYTOKEN}}\n",
+                            "owner": "deploy",
+                            "group": "deploy",
+                            "mode": "0600",
+                        }
+                    )
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    orig_post = llm._http_post_json
+    monkeypatch.setattr(
+        llm,
+        "_http_post_json",
+        lambda url, payload, **kw: orig_post(
+            url, payload, **{**kw, "transport": transport}
+        ),
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    req = _sample_generate_request()
+    req["world_state_slice"]["table_max_pks"] = {"customers": 150}
+    resp = client.post("/generate-artifact", json=req)
+    assert resp.status_code == 200
+    assert "table_max_pks" not in json.dumps(seen_prompt["body"])
