@@ -111,12 +111,11 @@ def test_chpasswd_failure_fails_closed_and_redacts_password(env, caplog):
     fake.fail_chpasswd = True
     secret = "NeverLeakThisPw99!"
 
-    with caplog.at_level(logging.DEBUG):
-        with pytest.raises(BackendError) as exc:
-            b.allocate(
-                "id-cred-fail",
-                credentials=[Credential(username="deploy", password=secret)],
-            )
+    with caplog.at_level(logging.DEBUG), pytest.raises(BackendError) as exc:
+        b.allocate(
+            "id-cred-fail",
+            credentials=[Credential(username="deploy", password=secret)],
+        )
 
     assert exc.value.code == "allocate_failed"
     assert secret not in exc.value.message
