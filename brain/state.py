@@ -350,6 +350,8 @@ class BrainEngine:
             state.doors_seen.add("web")
 
         if not payload.get("labelled", False):
+            if not str(payload.get("text") or "").strip():
+                return BrainOutputs()
             if state.reasoned_unlabelled_count < self.max_unlabelled_reasoning:
                 state.reasoned_unlabelled_count += 1
                 res = run_reason_unlabelled(
