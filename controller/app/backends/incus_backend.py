@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import secrets
 import socket
 import subprocess
@@ -53,6 +54,16 @@ ZFS_BIN = os.getenv("ZFS_BIN", "zfs")
 ZFS_POOL = os.getenv("ZFS_POOL", "warm-pool")
 ALLOC_SNAPSHOT = "alloc"
 DIFF_CHANGE_MAP = {"+": "added", "-": "deleted", "M": "modified", "R": "renamed"}
+DIFF_TYPE_MAP = {
+    "F": "file",
+    "/": "dir",
+    "@": "symlink",
+    "|": "fifo",
+    "=": "socket",
+    "B": "block",
+    "C": "char",
+}
+_ZFS_OCTAL_RE = re.compile(rb"\\([0-7]{4})")
 KEY_TYPES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")
 SYNC_STATUS_PATH = "/opt/portal/data/sync_status.json"
 DEFAULT_SYNC_SOURCE_HOST = "alex-db01.corp.vessara.com"
@@ -97,9 +108,9 @@ def _incus(*args: str, timeout: int = 30, stdin: str | None = None) -> str:
 
 
 def _zfs_diff(name: str, timeout: int = 60) -> str:
-    """Run host-side `zfs diff -H` against the allocation snapshot."""
+    """Run host-side `zfs diff -H -F -t` against the allocation snapshot."""
     snap = f"{ZFS_POOL}/containers/{name}@snapshot-{ALLOC_SNAPSHOT}"
-    cmd = [ZFS_BIN, "diff", "-H", snap]
+    cmd = [ZFS_BIN, "diff", "-H", "-F", "-t", snap]
     try:
         r = subprocess.run(
             cmd, check=False, capture_output=True, text=True, timeout=timeout
@@ -113,11 +124,17 @@ def _zfs_diff(name: str, timeout: int = 60) -> str:
     return r.stdout
 
 
+def _unescape_zfs_path(raw: str) -> str:
+    raw_bytes = raw.encode("utf-8", errors="surrogateescape")
+    decoded = _ZFS_OCTAL_RE.sub(lambda m: bytes([int(m.group(1), 8)]), raw_bytes)
+    return decoded.decode("utf-8", errors="replace")
+
+
 def _rootfs_rel(raw_path: str) -> str | None:
     """Convert host ZFS path under .../rootfs/<rel> to /<rel>, or None if outside rootfs."""
     if "/rootfs/" not in raw_path:
         return None
-    return "/" + raw_path.split("/rootfs/", 1)[1]
+    return "/" + _unescape_zfs_path(raw_path.split("/rootfs/", 1)[1])
 
 
 def _is_diff_noise(path: str) -> bool:
@@ -130,22 +147,36 @@ def _is_diff_noise(path: str) -> bool:
 
 
 def _parse_zfs_diff(raw: str) -> tuple[list[dict], bool]:
+    """Parse `zfs diff -H -F -t` lines: `<epoch>\\t<change>\\t<type>\\t<path>[\\t<new>]`."""
     entries: list[dict] = []
     for line in raw.splitlines():
         if not line.strip():
             continue
         parts = line.split("\t")
-        if len(parts) < 2:
+        if len(parts) < 4:
             continue
-        change = DIFF_CHANGE_MAP.get(parts[0])
+        ts_raw, change_code, ftype_code, path_raw = (
+            parts[0],
+            parts[1],
+            parts[2],
+            parts[3],
+        )
+        change = DIFF_CHANGE_MAP.get(change_code)
         if not change:
             continue
-        path = _rootfs_rel(parts[1])
+        ftype = DIFF_TYPE_MAP.get(ftype_code, "other")
+        if ftype == "dir" and change == "modified":
+            continue
+        path = _rootfs_rel(path_raw)
         if not path or _is_diff_noise(path):
             continue
-        entry: dict[str, str] = {"change": change, "path": path}
-        if change == "renamed" and len(parts) >= 3:
-            new_path = _rootfs_rel(parts[2])
+        entry: dict[str, str] = {"change": change, "type": ftype, "path": path}
+        try:
+            entry["ts"] = datetime.fromtimestamp(float(ts_raw), tz=UTC).isoformat()
+        except (TypeError, ValueError, OverflowError):
+            pass
+        if change == "renamed" and len(parts) >= 5:
+            new_path = _rootfs_rel(parts[4])
             if new_path:
                 entry["new_path"] = new_path
         entries.append(entry)

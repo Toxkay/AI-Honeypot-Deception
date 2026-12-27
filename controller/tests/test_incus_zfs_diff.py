@@ -1,6 +1,7 @@
-"""Task 6 tests for IncusBackend: host-side zfs diff overlay evidence."""
+"""Task 6 tests for IncusBackend: host-side zfs diff -H -F -t overlay evidence."""
 
 import json
+from datetime import UTC, datetime
 
 import pytest
 
@@ -12,6 +13,8 @@ from .test_incus_sync_status import SyncFakeIncus
 
 CID = "decoy-aaaaaaaa"
 BASE = f"/var/lib/incus/storage-pools/warm-pool/containers/{CID}"
+TS_EPOCH = "1798390620.0"
+TS_ISO = datetime.fromtimestamp(float(TS_EPOCH), tz=UTC).isoformat()
 
 
 class SnapFakeIncus(SyncFakeIncus):
@@ -53,37 +56,50 @@ def env(monkeypatch, tmp_path):
     events.set_sink(None)
 
 
-def test_parse_zfs_diff_filters_noise_and_maps_changes():
+def test_parse_zfs_diff_filters_noise_dirs_and_decodes_escapes():
     raw = "\n".join(
         [
-            f"M\t{BASE}/rootfs/etc/hostname",
-            f"+\t{BASE}/rootfs/tmp/new.txt",
-            f"-\t{BASE}/rootfs/home/deploy/HANDOVER.txt",
-            f"R\t{BASE}/rootfs/tmp/old.txt\t{BASE}/rootfs/tmp/renamed.txt",
-            f"M\t{BASE}/backup.yaml",
-            f"M\t{BASE}(on_delete_queue)",
-            f"+\t{BASE}/rootfs/run/utmp",
-            f"M\t{BASE}/rootfs/var/log/journal/abc123/system.journal",
-            f"+\t{BASE}/rootfs/tmp/systemd-private-xyz-portal.service/tmp/x",
+            f"{TS_EPOCH}\tM\tF\t{BASE}/rootfs/etc/hostname",
+            f"{TS_EPOCH}\tM\t/\t{BASE}/rootfs/home/deploy",
+            f"{TS_EPOCH}\tM\t/\t{BASE}/rootfs/tmp",
+            f"{TS_EPOCH}\t+\t/\t{BASE}/rootfs/tmp/loot",
+            f"{TS_EPOCH}\t-\t/\t{BASE}/rootfs/tmp/old_dir",
+            f"{TS_EPOCH}\t+\tF\t{BASE}/rootfs/tmp/my\\0040notes.txt",
+            f"{TS_EPOCH}\t-\tF\t{BASE}/rootfs/home/deploy/HANDOVER.txt",
+            f"{TS_EPOCH}\tR\tF\t{BASE}/rootfs/tmp/old.txt\t{BASE}/rootfs/tmp/renamed.txt",
+            f"{TS_EPOCH}\tM\tF\t{BASE}/backup.yaml",
+            f"{TS_EPOCH}\tM\tF\t{BASE}(on_delete_queue)",
+            f"{TS_EPOCH}\t+\tF\t{BASE}/rootfs/run/utmp",
+            f"{TS_EPOCH}\tM\tF\t{BASE}/rootfs/var/log/journal/abc123/system.journal",
+            f"{TS_EPOCH}\t+\tF\t{BASE}/rootfs/tmp/systemd-private-xyz-portal.service/tmp/x",
         ]
     )
     entries, truncated = ib._parse_zfs_diff(raw)
     assert truncated is False
     assert entries == [
-        {"change": "modified", "path": "/etc/hostname"},
-        {"change": "added", "path": "/tmp/new.txt"},
-        {"change": "deleted", "path": "/home/deploy/HANDOVER.txt"},
+        {"change": "modified", "type": "file", "path": "/etc/hostname", "ts": TS_ISO},
+        {"change": "added", "type": "dir", "path": "/tmp/loot", "ts": TS_ISO},
+        {"change": "deleted", "type": "dir", "path": "/tmp/old_dir", "ts": TS_ISO},
+        {"change": "added", "type": "file", "path": "/tmp/my notes.txt", "ts": TS_ISO},
+        {
+            "change": "deleted",
+            "type": "file",
+            "path": "/home/deploy/HANDOVER.txt",
+            "ts": TS_ISO,
+        },
         {
             "change": "renamed",
+            "type": "file",
             "path": "/tmp/old.txt",
             "new_path": "/tmp/renamed.txt",
+            "ts": TS_ISO,
         },
     ]
 
 
 def test_parse_zfs_diff_truncates_at_max_entries(monkeypatch):
     monkeypatch.setattr(ib, "MAX_DIFF_ENTRIES", 2)
-    raw = "\n".join(f"+\t{BASE}/rootfs/tmp/f{i}.txt" for i in range(5))
+    raw = "\n".join(f"{TS_EPOCH}\t+\tF\t{BASE}/rootfs/tmp/f{i}.txt" for i in range(5))
     entries, truncated = ib._parse_zfs_diff(raw)
     assert truncated is True
     assert len(entries) == 2
@@ -124,9 +140,10 @@ def test_destroy_writes_host_side_zfs_diff_and_catches_deletions(env, monkeypatc
     b.allocate("id-zfs-2")
     raw = "\n".join(
         [
-            f"+\t{BASE}/rootfs/tmp/new.txt",
-            f"-\t{BASE}/rootfs/home/deploy/HANDOVER.txt",
-            f"M\t{BASE}/rootfs/etc/hostname",
+            f"{TS_EPOCH}\t+\tF\t{BASE}/rootfs/tmp/my\\0040new.txt",
+            f"{TS_EPOCH}\t-\tF\t{BASE}/rootfs/home/deploy/HANDOVER.txt",
+            f"{TS_EPOCH}\tM\t/\t{BASE}/rootfs/home/deploy",
+            f"{TS_EPOCH}\tM\tF\t{BASE}/rootfs/etc/hostname",
         ]
     )
     monkeypatch.setattr(ib, "_zfs_diff", lambda name: raw)
@@ -142,9 +159,14 @@ def test_destroy_writes_host_side_zfs_diff_and_catches_deletions(env, monkeypatc
     assert saved["method"] == "zfs_diff"
     assert saved["truncated"] is False
     assert saved["entries"] == [
-        {"change": "added", "path": "/tmp/new.txt"},
-        {"change": "deleted", "path": "/home/deploy/HANDOVER.txt"},
-        {"change": "modified", "path": "/etc/hostname"},
+        {"change": "added", "type": "file", "path": "/tmp/my new.txt", "ts": TS_ISO},
+        {
+            "change": "deleted",
+            "type": "file",
+            "path": "/home/deploy/HANDOVER.txt",
+            "ts": TS_ISO,
+        },
+        {"change": "modified", "type": "file", "path": "/etc/hostname", "ts": TS_ISO},
     ]
     assert json.loads(sent[-1])["type"] == "container_destroyed"
 
