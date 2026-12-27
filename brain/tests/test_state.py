@@ -1,0 +1,266 @@
+import json
+
+import httpx
+import pytest
+
+from brain import llm
+from brain.contracts import ActionMessage, ProfileMessage
+from brain.state import BrainEngine
+from common.events import Door, Event, EventType
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setenv("LLM_PROVIDER", "stub")
+    llm.reset_runtime_state()
+    yield
+    llm.reset_runtime_state()
+
+
+def _labelled_event(
+    *,
+    session_id: str | None = "s1",
+    identity_id: str | None = "id1",
+    source_event_id: str = "ev-1",
+    source_type: str = "ssh_command",
+    text: str = "cat ~/.aws/credentials",
+    labelled: bool = True,
+    technique_id: str | None = "T1552.001",
+    goal_hint: str = "credential_hunting",
+    rule_confidence: float = 0.5,
+    rules: list[str] | None = None,
+) -> Event:
+    return Event(
+        door=Door.INTERNAL,
+        type=EventType.EVENT_LABELLED,
+        session_id=session_id,
+        identity_id=identity_id,
+        payload={
+            "source_event_id": source_event_id,
+            "source_type": source_type,
+            "text": text,
+            "labelled": labelled,
+            "technique_id": technique_id,
+            "goal_hint": goal_hint,
+            "rule_confidence": rule_confidence,
+            "rules": rules
+            if rules is not None
+            else (["SSH-CRED-AWS"] if labelled else []),
+        },
+    )
+
+
+def _fail_ollama(monkeypatch):
+    def fail_connect(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("ollama down", request=request)
+
+    transport = httpx.MockTransport(fail_connect)
+    orig_post = llm._http_post_json
+    monkeypatch.setattr(
+        llm,
+        "_http_post_json",
+        lambda url, payload, **kw: orig_post(
+            url, payload, **{**kw, "transport": transport}
+        ),
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+
+def test_pre_auth_events_are_skipped():
+    engine = BrainEngine()
+    assert engine.process_event(
+        _labelled_event(session_id=None)
+    ) == engine.process_event(_labelled_event(identity_id=None))
+    assert engine.active_session_count == 0
+
+
+def test_profile_triggers_at_three_events_and_reprofiles_every_two():
+    engine = BrainEngine()
+    # Events 1 and 2 have confidence 0.5 (< 0.80 early threshold) -> no profile yet.
+    out1 = engine.process_event(
+        _labelled_event(source_event_id="e1", rule_confidence=0.5)
+    )
+    out2 = engine.process_event(
+        _labelled_event(source_event_id="e2", rule_confidence=0.5)
+    )
+    assert out1.profile_message is None
+    assert out2.profile_message is None
+
+    # Event 3 reaches min_events_for_profile=3 -> emits profile + first action.
+    out3 = engine.process_event(
+        _labelled_event(source_event_id="e3", rule_confidence=0.5)
+    )
+    assert isinstance(out3.profile_message, ProfileMessage)
+    assert out3.profile_message.profile.events_seen == 3
+    assert isinstance(out3.action_message, ActionMessage)
+
+    # Event 4: cooldown/reprofile interval not reached yet.
+    out4 = engine.process_event(
+        _labelled_event(source_event_id="e4", rule_confidence=0.5)
+    )
+    assert out4.profile_message is None
+    assert out4.action_message is None
+
+    # Event 5: +2 events -> re-profiles; back-to-back duplicate stub action is suppressed.
+    out5 = engine.process_event(
+        _labelled_event(source_event_id="e5", rule_confidence=0.5)
+    )
+    assert isinstance(out5.profile_message, ProfileMessage)
+    assert out5.profile_message.profile.events_seen == 5
+    assert out5.action_message is None  # duplicate (add_file, aws_credentials) deduped
+
+
+def test_early_profile_triggers_on_high_rule_confidence_and_deduplicates_source_ids():
+    engine = BrainEngine()
+    ev = _labelled_event(source_event_id="dup-1", rule_confidence=0.85)
+    out1 = engine.process_event(ev)
+    assert out1.profile_message is not None
+    assert out1.profile_message.profile.events_seen == 1
+
+    # Redelivering the exact same source_event_id must be ignored.
+    out_dup = engine.process_event(ev)
+    assert out_dup.profile_message is None
+    assert out_dup.action_message is None
+    assert len(engine.get_session("s1").labelled_events) == 1
+
+
+def test_unknown_goal_never_triggers_adaptation_even_with_high_rule_confidence(
+    monkeypatch,
+):
+    _fail_ollama(monkeypatch)
+    engine = BrainEngine()
+    for i in range(4):
+        out = engine.process_event(
+            _labelled_event(
+                source_event_id=f"auth-{i}",
+                source_type="ssh_auth_attempt",
+                text="login attempt as admin",
+                technique_id="T1110.001",
+                goal_hint="unknown",
+                rule_confidence=0.40,
+                rules=["AUTH-FAILED"],
+            )
+        )
+    assert (
+        out.profile_message is None
+        or out.profile_message.profile.goal.value == "unknown"
+    )
+    session = engine.get_session("s1")
+    assert session is not None
+    assert session.current_profile["goal"] == "unknown"
+    assert session.current_profile["confidence"] >= 0.6
+    assert session.actions_taken == []
+
+
+def test_rule_only_profile_fallback_when_llm_is_stopped(monkeypatch):
+    _fail_ollama(monkeypatch)
+    engine = BrainEngine()
+    out = None
+    for i in range(3):
+        out = engine.process_event(
+            _labelled_event(source_event_id=f"c-{i}", rule_confidence=0.5)
+        )
+    assert out is not None
+    assert isinstance(out.profile_message, ProfileMessage)
+    assert out.profile_message.profile.goal.value == "credential_hunting"
+    assert out.profile_message.profile.events_seen == 3
+    assert out.profile_message.profile.confidence == 0.875
+    # With LLM down, propose_action safely returns no action.
+    assert out.action_message is None
+
+
+def test_honeytoken_used_triggers_immediate_profile_and_flag_action(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "action": "flag_for_soc",
+                            "severity": "high",
+                            "rationale": "Planted honeytoken was triggered.",
+                        }
+                    )
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    orig_post = llm._http_post_json
+    monkeypatch.setattr(
+        llm,
+        "_http_post_json",
+        lambda url, payload, **kw: orig_post(
+            url, payload, **{**kw, "transport": transport}
+        ),
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    engine = BrainEngine()
+    out = engine.process_event(
+        Event(
+            door=Door.WEB,
+            type=EventType.HONEYTOKEN_USED,
+            session_id="s1",
+            identity_id="id1",
+            payload={"token_id": "tok-1", "source": "callback", "src_ip": "1.2.3.4"},
+        )
+    )
+    assert out.profile_message is not None
+    assert out.action_message is not None
+    assert out.action_message.proposal.action.value == "flag_for_soc"
+    assert out.action_message.proposal.severity.value == "high"
+
+
+def test_unlabelled_reasoning_is_capped_per_session():
+    engine = BrainEngine(max_unlabelled_reasoning=2)
+    outs = [
+        engine.process_event(
+            _labelled_event(
+                source_event_id=f"u-{i}",
+                text=f"custom_cmd_{i}",
+                labelled=False,
+                technique_id=None,
+                goal_hint="unknown",
+                rule_confidence=0.0,
+                rules=[],
+            )
+        )
+        for i in range(4)
+    ]
+    assert outs[0].unlabelled_reasoning is not None
+    assert outs[1].unlabelled_reasoning is not None
+    assert outs[2].unlabelled_reasoning is None
+    assert outs[3].unlabelled_reasoning is None
+
+
+def test_session_ended_evicts_state_and_max_sessions_is_bounded():
+    engine = BrainEngine(max_active_sessions=2)
+    for sid in ("s1", "s2", "s3"):
+        engine.process_event(
+            Event(
+                door=Door.SSH,
+                type=EventType.SESSION_STARTED,
+                session_id=sid,
+                identity_id=f"id-{sid}",
+                payload={"username": "admin", "credential_kind": "generated"},
+            )
+        )
+    assert engine.active_session_count == 2
+    assert engine.get_session("s1") is None
+    assert engine.get_session("s2").login_user == "admin"
+    assert engine.get_session("s2").generated_cred_used is True
+
+    engine.process_event(
+        Event(
+            door=Door.SSH,
+            type=EventType.SESSION_ENDED,
+            session_id="s2",
+            identity_id="id-s2",
+            payload={"reason": "idle_timeout", "duration_s": 60},
+        )
+    )
+    assert engine.get_session("s2") is None
+    assert engine.active_session_count == 1
