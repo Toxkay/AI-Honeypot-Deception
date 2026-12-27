@@ -555,3 +555,34 @@ def test_labelled_events_and_seen_ids_are_bounded():
     assert len(session.labelled_events) == 3
     assert session.total_labelled_events == 6
     assert len(session.seen_source_ids) == 4
+
+
+def test_blank_unlabelled_events_do_not_consume_reasoning_budget():
+    engine = BrainEngine(max_unlabelled_reasoning=2)
+    blank = engine.process_event(
+        _labelled_event(
+            source_event_id="blank-1",
+            text="   \n",
+            labelled=False,
+            technique_id=None,
+            goal_hint="unknown",
+            rule_confidence=0.0,
+            rules=[],
+        )
+    )
+    assert blank.unlabelled_reasoning is None
+    assert engine.get_session("s1").reasoned_unlabelled_count == 0
+
+    non_blank = engine.process_event(
+        _labelled_event(
+            source_event_id="cmd-1",
+            text="weird_binary --flag",
+            labelled=False,
+            technique_id=None,
+            goal_hint="unknown",
+            rule_confidence=0.0,
+            rules=[],
+        )
+    )
+    assert non_blank.unlabelled_reasoning is not None
+    assert engine.get_session("s1").reasoned_unlabelled_count == 1
