@@ -180,7 +180,33 @@ def path_conflicts(
         fp = str(raw_fp)
         if not fp:
             continue
-        fp_norm = fp.rstrip("/")
+        if fp == "/*":
+            if target_path.startswith("/"):
+                return (
+                    True,
+                    f"target_path violates frozen path {fp!r}: {target_path!r}",
+                )
+            continue
+        # Matches decoy/state/context.py serialize_frozen_paths_for_prompt() patterns.
+        if fp.startswith("*/"):
+            if fp.endswith("/*"):
+                mid = fp[2:-2].strip("/")
+                if mid and (
+                    f"/{mid}/" in target_path or target_path.endswith(f"/{mid}")
+                ):
+                    return (
+                        True,
+                        f"target_path violates frozen path {fp!r}: {target_path!r}",
+                    )
+            else:
+                tail = fp[2:].lstrip("/")
+                if tail and target_path.endswith(f"/{tail}"):
+                    return (
+                        True,
+                        f"target_path violates frozen path {fp!r}: {target_path!r}",
+                    )
+            continue
+        fp_norm = fp[:-2].rstrip("/") if fp.endswith("/*") else fp.rstrip("/")
         if fp_norm == "":
             if target_path.startswith("/"):
                 return (

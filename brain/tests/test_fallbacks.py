@@ -211,3 +211,49 @@ def test_llm_generate_stub_and_ollama_fallback_support_per_type_scenarios(
     assert fb_res["status"] == "fallback"
     assert fb_res["data"]["artifact_type"] == artifact_type.value
     GeneratedArtifact.model_validate(fb_res["data"])
+
+
+def test_all_fallback_artifacts_pass_decoy_injector_validator(tmp_path):
+    from decoy.image import build_seed as bs
+    from decoy.injector import (
+        FreezeState,
+        generate_honeytoken_secret,
+        generate_token_id,
+        parse_brain_v02_artifact,
+        substitute_honeytoken,
+        validate_file_proposal,
+    )
+    from decoy.state.world_state import WorldStateStore
+    from decoy.universe.context import build_universe_slice
+
+    bs.build_seed(
+        db_path=tmp_path / "portal.db",
+        sync_status_path=tmp_path / "sync_status.json",
+        manifest_path=tmp_path / "manifest.json",
+    )
+    uni = build_universe_slice()
+    store = WorldStateStore(":memory:")
+    store.init_world(
+        identity_id="id-cross-check",
+        container_id="decoy-cross-check",
+        login_user="deploy",
+        seed_manifest=tmp_path / "manifest.json",
+    )
+    freeze = FreezeState()
+    for artifact_type, variant_name, entry in _iter_catalog_entries():
+        label = f"{artifact_type}.{variant_name}"
+        prop = parse_brain_v02_artifact(entry)
+        res = validate_file_proposal(
+            prop,
+            world_state=store,
+            identity_id="id-cross-check",
+            universe=uni,
+            freeze_state=freeze,
+        )
+        assert res.ok, f"{label} failed decoy validator: {res.issues}"
+        if prop.honeytoken_kind:
+            secret = generate_honeytoken_secret(
+                prop.honeytoken_kind, token_id=generate_token_id(), universe=uni
+            )
+            rendered = substitute_honeytoken(prop.content, secret)
+            assert "{{HONEYTOKEN}}" not in rendered

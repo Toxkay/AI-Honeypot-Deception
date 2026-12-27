@@ -119,6 +119,46 @@ def test_path_conflicts_matches_normalized_frozen_directories_without_trailing_s
     assert root_hit is True
 
 
+def test_path_conflicts_matches_decoy_serialized_frozen_glob_patterns():
+    assert (
+        path_conflicts(
+            "/home/deploy/.aws/credentials", frozen_paths=["/home/deploy/*"]
+        )[0]
+        is True
+    )
+    assert (
+        path_conflicts(
+            "/home/deploy2/.aws/credentials", frozen_paths=["/home/deploy/*"]
+        )[0]
+        is False
+    )
+    assert path_conflicts("/tmp/anything.txt", frozen_paths=["/*"])[0] is True
+    assert (
+        path_conflicts(
+            "/home/deploy/.aws/credentials", frozen_paths=["*/.aws/credentials"]
+        )[0]
+        is True
+    )
+    assert (
+        path_conflicts("/home/deploy/.aws/config", frozen_paths=["*/.aws/credentials"])[
+            0
+        ]
+        is False
+    )
+    assert (
+        path_conflicts(
+            "/home/deploy/.ssh/bastion_notes.txt", frozen_paths=["*/.ssh/*"]
+        )[0]
+        is True
+    )
+    assert (
+        path_conflicts(
+            "/home/deploy/not.ssh/bastion_notes.txt", frozen_paths=["*/.ssh/*"]
+        )[0]
+        is False
+    )
+
+
 def test_validate_artifact_hygiene_passes_clean_artifact():
     company = _load_company()
     art = GeneratedArtifact.model_validate(_valid_artifact())

@@ -28,7 +28,7 @@ _FALLBACK_CACHE: tuple[tuple[Path, int, int], dict[str, dict[str, dict]]] | None
 HONEYTOKEN_FALLBACK_KINDS: dict[ArtifactType, HoneytokenKind] = {
     ArtifactType.AWS_CREDENTIALS: HoneytokenKind.AWS_KEY,
     ArtifactType.ENV_BACKUP: HoneytokenKind.INTERNAL_API_KEY,
-    ArtifactType.SSH_CONFIG_OR_NOTE: HoneytokenKind.DEPLOY_CREDENTIAL,
+    ArtifactType.SSH_CONFIG_OR_NOTE: HoneytokenKind.SSH_KEY,
     ArtifactType.OPS_SCRIPT: HoneytokenKind.AWS_KEY,
 }
 
