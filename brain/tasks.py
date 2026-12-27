@@ -238,6 +238,28 @@ def run_profile_update(
     events_seen = len(labelled)
     domain = _infer_domain(doors_seen, labelled)
 
+    if not labelled_events and not context:
+        return TaskResult(
+            data=build_rule_only_profile(
+                labelled, doors_seen=doors_seen, likely_bot=likely_bot
+            ),
+            used_fallback=True,
+            source="rule_only",
+            error="empty_input",
+            llm_result=None,
+        )
+    has_text = any(str(ev.get("text") or "").strip() for ev in labelled_events)
+    if events_seen == 0 and not has_text and not context:
+        return TaskResult(
+            data=build_rule_only_profile(
+                labelled, doors_seen=doors_seen, likely_bot=likely_bot
+            ),
+            used_fallback=True,
+            source="rule_only",
+            error="empty_input",
+            llm_result=None,
+        )
+
     attacker_payload = [
         {
             "source_type": ev.get("source_type"),
@@ -669,6 +691,18 @@ def run_reason_unlabelled(
         confidence=0.0,
     ).model_dump(mode="json")
 
+    if (
+        not isinstance(event_payload, Mapping)
+        or not str(event_payload.get("text") or "").strip()
+    ):
+        return TaskResult(
+            data=fallback_data,
+            used_fallback=True,
+            source="rule_only",
+            error="empty_input",
+            llm_result=None,
+        )
+
     attacker_payload = {
         "source_type": event_payload.get("source_type"),
         "text": event_payload.get("text"),
@@ -815,6 +849,19 @@ def run_soc_summary(
 ) -> TaskResult:
     """Generate a structured SocSummary, falling back to a deterministic template summary."""
     prof = _as_dict(profile)
+    if not prof and not labelled_events and not honeytoken_events:
+        return TaskResult(
+            data=build_template_soc_summary(
+                profile=prof,
+                labelled_events=labelled_events,
+                honeytoken_events=honeytoken_events,
+                end_reason=end_reason,
+            ),
+            used_fallback=True,
+            source="template",
+            error="empty_input",
+            llm_result=None,
+        )
     trusted_context: dict[str, Any] = {
         "profile": {
             "actor_type": prof.get("actor_type"),
