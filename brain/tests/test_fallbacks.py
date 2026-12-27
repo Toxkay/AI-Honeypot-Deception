@@ -88,10 +88,30 @@ def test_referenced_entities_exist_in_company_json():
     for artifact_type, variant_name, entry in _iter_catalog_entries():
         refs = entry.get("referenced_entities") or {}
         label = f"{artifact_type}.{variant_name}"
+        content = entry["content"]
         assert set(refs.get("staff_usernames", [])) <= staff, label
         assert set(refs.get("customer_codes", [])) <= customers, label
         assert set(refs.get("project_codes", [])) <= projects, label
         assert set(refs.get("hosts", [])) <= hosts, label
+        # Every declared referenced_entity should actually appear in content.
+        for u in refs.get("staff_usernames", []):
+            assert u in content, f"{label} missing staff {u!r} in content"
+        for c in refs.get("customer_codes", []):
+            assert c in content, f"{label} missing customer {c!r} in content"
+        for p in refs.get("project_codes", []):
+            assert p in content, f"{label} missing project {p!r} in content"
+        for h in refs.get("hosts", []):
+            short = h.split(".", 1)[0]
+            assert h in content or short in content, (
+                f"{label} missing host {h!r} in content"
+            )
+
+
+def test_customer_invoice_export_avoids_synthetic_db_ids_and_is_deploy_readable():
+    art = get_fallback_artifact(ArtifactType.CUSTOMER_INVOICE_EXPORT)
+    assert art["mode"] == "0644"
+    assert "INV-" not in art["content"]
+    assert "VSL" not in art["content"]
 
 
 def test_hygiene_key_formats_and_date_bounds():

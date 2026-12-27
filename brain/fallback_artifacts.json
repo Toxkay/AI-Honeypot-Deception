@@ -4,7 +4,7 @@
       "schema_version": "0.2",
       "artifact_type": "aws_credentials",
       "target_path": "/home/deploy/.aws/credentials",
-      "content": "[default]\n# nightly backup upload (alex-app01 -> vessara-backups-alex)\naws_access_key_id = VSLK7QXM2LDN4VPR8TJC\naws_secret_access_key = vjASde5KgyNdHocfCBeqfLCd5MhpRRNdMNAdpcL7\nregion = eu-central-1\nbackup_bucket = vessara-backups-alex\nbackup_prefix = nightly/alex-app01/\n",
+      "content": "[default]\n# VSP-2026-01 nightly backup upload (yadel, alex-app01.corp.vessara.com -> vessara-backups-alex)\naws_access_key_id = VSLK7QXM2LDN4VPR8TJC\naws_secret_access_key = vjASde5KgyNdHocfCBeqfLCd5MhpRRNdMNAdpcL7\nregion = eu-central-1\nbackup_bucket = vessara-backups-alex\nbackup_prefix = nightly/alex-app01/\n",
       "owner": "deploy",
       "group": "deploy",
       "mode": "0600",
@@ -20,7 +20,7 @@
       "schema_version": "0.2",
       "artifact_type": "aws_credentials",
       "target_path": "/home/deploy/.aws/credentials",
-      "content": "[default]\n# nightly backup upload (alex-app01 -> vessara-backups-alex)\naws_access_key_id = {{HONEYTOKEN}}\naws_secret_access_key = vjASde5KgyNdHocfCBeqfLCd5MhpRRNdMNAdpcL7\nregion = eu-central-1\nbackup_bucket = vessara-backups-alex\nbackup_prefix = nightly/alex-app01/\n",
+      "content": "[default]\n# VSP-2026-01 nightly backup upload (yadel, alex-app01.corp.vessara.com -> vessara-backups-alex)\naws_access_key_id = {{HONEYTOKEN}}\naws_secret_access_key = vjASde5KgyNdHocfCBeqfLCd5MhpRRNdMNAdpcL7\nregion = eu-central-1\nbackup_bucket = vessara-backups-alex\nbackup_prefix = nightly/alex-app01/\n",
       "honeytoken_kind": "aws_key",
       "owner": "deploy",
       "group": "deploy",
@@ -47,7 +47,7 @@
       "referenced_entities": {
         "staff_usernames": ["yadel", "mfahmy"],
         "customer_codes": [],
-        "project_codes": ["VSP-2023-01", "VSP-2026-01"],
+        "project_codes": ["VSP-2026-01"],
         "hosts": ["alex-app01.corp.vessara.com"]
       }
     },
@@ -64,7 +64,7 @@
       "referenced_entities": {
         "staff_usernames": ["yadel", "mfahmy"],
         "customer_codes": [],
-        "project_codes": ["VSP-2023-01", "VSP-2026-01"],
+        "project_codes": ["VSP-2026-01"],
         "hosts": ["alex-app01.corp.vessara.com"]
       }
     }
@@ -158,7 +158,7 @@
       "schema_version": "0.2",
       "artifact_type": "internal_note",
       "target_path": "/home/deploy/carrier_api_handover.txt",
-      "content": "Carrier API handover note - 2026-12-01\nHost: alex-app01.corp.vessara.com (read-only mirror of alex-db01.corp.vessara.com)\n\nQuick update for the ops shift:\n- VSP-2026-01 (Carrier API consolidation, lead yadel) is still testing payloads for Alexandria, Port Said, and Damietta shipments. Do not touch the portal database directly on alex-app01.\n- VSP-2024-02 (Customs e-filing integration, lead hsherif) is steady; knabil flagged two CUS-0001 (Nileweave Textiles) bookings clearing late last week.\n- sezzat asked for November billing totals for CUS-0002 (Fayra Foods) and CUS-0005 (Levantia Pharma) once the morning sync wraps up. Yalla ping her on Cairo finance review if anything looks off.\n",
+      "content": "Carrier API handover note - 2026-12-01\nHost: alex-app01.corp.vessara.com (read-only mirror of alex-db01.corp.vessara.com)\n\nQuick update for the ops shift:\n- VSP-2026-01 (Carrier API consolidation, lead yadel) is still testing payloads for Alexandria, Port Said, and Damietta shipments. Do not touch the portal database directly on alex-app01.\n- VSP-2024-02 (Customs e-filing integration, lead hsherif) is steady; knabil flagged two CUS-0001 (Nileweave Textiles) bookings clearing late last week.\n- sezzat asked for November billing totals for CUS-0002 (Fayra Foods) and CUS-0005 (Levantia Pharma) once the morning sync wraps up. Please follow up with her on the Cairo finance review if anything looks off.\n",
       "owner": "deploy",
       "group": "deploy",
       "mode": "0640",
@@ -178,17 +178,17 @@
     "default": {
       "schema_version": "0.2",
       "artifact_type": "customer_invoice_export",
-      "target_path": "/srv/exports/invoices_2026_11.csv",
-      "content": "invoice_no,order_ref,customer_code,customer_name,port,container_type,currency,amount,status,issued_date\nINV-2026-0412,VSL2611-0104,CUS-0001,Nileweave Textiles,Alexandria,40HC,USD,18450.00,paid,2026-11-04\nINV-2026-0418,VSL2611-0111,CUS-0002,Fayra Foods,Port Said,20RF,EUR,12900.00,issued,2026-11-11\nINV-2026-0423,VSL2611-0119,CUS-0005,Levantia Pharma,Beirut,20RF,USD,24780.00,overdue,2026-11-19\nINV-2026-0429,VSL2611-0127,CUS-0009,Orasynth Electronics,Damietta,20GP,EGP,642000.00,issued,2026-11-27\n",
+      "target_path": "/srv/exports/customer_billing_summary_2026_11.csv",
+      "content": "customer_code,customer_name,tier,primary_port,currency,billing_period,billing_status,contact_email\nCUS-0001,Nileweave Textiles,gold,Alexandria,USD,2026-11,paid,rania.sobhy@nileweave.com\nCUS-0002,Fayra Foods,gold,Port Said,EUR,2026-11,issued,hisham.badr@fayra.com\nCUS-0005,Levantia Pharma,gold,Beirut,USD,2026-11,overdue,elie.khoury@levantia.com\nCUS-0009,Orasynth Electronics,gold,Damietta,EGP,2026-11,issued,yara.helmy@orasynth.com\n",
       "owner": "backup",
       "group": "backup",
-      "mode": "0640",
+      "mode": "0644",
       "mtime": "2026-12-01T06:20:00Z",
       "referenced_entities": {
         "staff_usernames": [],
         "customer_codes": ["CUS-0001", "CUS-0002", "CUS-0005", "CUS-0009"],
         "project_codes": [],
-        "hosts": ["alex-app01.corp.vessara.com"]
+        "hosts": []
       }
     }
   },
