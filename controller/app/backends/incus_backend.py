@@ -49,8 +49,10 @@ DECOY_PROFILE = os.getenv("DECOY_PROFILE", "decoy")
 POOL_KEY = "user.pool"  # "creating", "warm" or "allocated"
 IDENTITY_KEY = "user.identity_id"  # who owns this container
 MAX_DIFF_ENTRIES = 20000
-FIND_FORMAT = "%y\\t%s\\t%u\\t%g\\t%m\\t%T@\\t%C@\\t%p\\0"
-DIFF_KEYS = ("type", "size", "owner", "group", "mode", "mtime", "ctime", "path")
+ZFS_BIN = os.getenv("ZFS_BIN", "zfs")
+ZFS_POOL = os.getenv("ZFS_POOL", "warm-pool")
+ALLOC_SNAPSHOT = "alloc"
+DIFF_CHANGE_MAP = {"+": "added", "-": "deleted", "M": "modified", "R": "renamed"}
 KEY_TYPES = ("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")
 SYNC_STATUS_PATH = "/opt/portal/data/sync_status.json"
 DEFAULT_SYNC_SOURCE_HOST = "alex-db01.corp.vessara.com"
@@ -92,6 +94,63 @@ def _incus(*args: str, timeout: int = 30, stdin: str | None = None) -> str:
     if r.returncode != 0:
         raise IncusError(f"{' '.join(cmd)} failed ({r.returncode}): {r.stderr.strip()}")
     return r.stdout
+
+
+def _zfs_diff(name: str, timeout: int = 60) -> str:
+    """Run host-side `zfs diff -H` against the allocation snapshot."""
+    snap = f"{ZFS_POOL}/containers/{name}@snapshot-{ALLOC_SNAPSHOT}"
+    cmd = [ZFS_BIN, "diff", "-H", snap]
+    try:
+        r = subprocess.run(
+            cmd, check=False, capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as e:
+        raise IncusError(f"timed out after {timeout}s: {' '.join(cmd)}") from e
+    except OSError as e:
+        raise IncusError(f"cannot run zfs: {e}") from e
+    if r.returncode != 0:
+        raise IncusError(f"{' '.join(cmd)} failed ({r.returncode}): {r.stderr.strip()}")
+    return r.stdout
+
+
+def _rootfs_rel(raw_path: str) -> str | None:
+    """Convert host ZFS path under .../rootfs/<rel> to /<rel>, or None if outside rootfs."""
+    if "/rootfs/" not in raw_path:
+        return None
+    return "/" + raw_path.split("/rootfs/", 1)[1]
+
+
+def _is_diff_noise(path: str) -> bool:
+    return (
+        path == "/run"
+        or path.startswith("/run/")
+        or path.startswith("/var/log/journal/")
+        or path.startswith("/tmp/systemd-private-")
+    )
+
+
+def _parse_zfs_diff(raw: str) -> tuple[list[dict], bool]:
+    entries: list[dict] = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        change = DIFF_CHANGE_MAP.get(parts[0])
+        if not change:
+            continue
+        path = _rootfs_rel(parts[1])
+        if not path or _is_diff_noise(path):
+            continue
+        entry: dict[str, str] = {"change": change, "path": path}
+        if change == "renamed" and len(parts) >= 3:
+            new_path = _rootfs_rel(parts[2])
+            if new_path:
+                entry["new_path"] = new_path
+        entries.append(entry)
+    truncated = len(entries) > MAX_DIFF_ENTRIES
+    return entries[:MAX_DIFF_ENTRIES], truncated
 
 
 def _list_decoys() -> list[dict]:
@@ -509,12 +568,26 @@ class IncusBackend:
         if credentials:
             self._set_credentials(name, identity_id, credentials)
         self._refresh_sync_status(name, identity_id)
+        self._take_alloc_snapshot(name, identity_id)
         emit(
             "container.allocated",
             identity_id,
             {"container_id": name, "reused": False},
         )
         return AllocateResponse(container_id=name, ip=ip, ssh_port=22, reused=False)
+
+    def _take_alloc_snapshot(self, name: str, identity_id: str) -> None:
+        """Best-effort ZFS snapshot after setup so destroy can run host-side zfs diff."""
+        try:
+            _incus("snapshot", "create", name, ALLOC_SNAPSHOT)
+        except Exception as e:  # noqa: BLE001 - must never fail allocation
+            log.warning("alloc snapshot failed for %s: %s", name, e)
+            emit_error(
+                "save_diff",
+                f"alloc snapshot failed ({type(e).__name__})",
+                container_id=name,
+                identity_id=identity_id,
+            )
 
     def _set_credentials(
         self, name: str, identity_id: str, credentials: list[Credential]
@@ -809,50 +882,16 @@ class IncusBackend:
             return DestroyResponse(destroyed=True, diff_saved=diff_saved)
 
     def _save_diff(self, name: str, identity: str | None) -> bool:
-        """Files whose ctime is after allocation. ctime cannot be backdated."""
-        row = _row(name)
-        if not row:
-            return False
+        """Host-side `zfs diff` against the allocation snapshot. Runs outside the decoy."""
         tmp_path = None
         try:
-            raw = row["config"].get(ALLOCATED_AT_KEY)
-            if raw:
-                try:
-                    since = float(raw)
-                except (TypeError, ValueError):
-                    since = datetime.fromisoformat(str(raw)).timestamp()
-            else:
-                since = datetime.fromisoformat(row["created_at"]).timestamp()
-            out = _incus(
-                "exec",
-                name,
-                "--",
-                "find",
-                "/",
-                "-xdev",
-                "-newerct",
-                f"@{since}",
-                "-not",
-                "-path",
-                "/var/log/journal/*",
-                "-not",
-                "-path",
-                "/tmp/systemd-private-*",
-                "-not",
-                "-path",
-                "/run",
-                "-printf",
-                FIND_FORMAT,
-                timeout=60,
-            )
-            parsed = [
-                dict(zip(DIFF_KEYS, rec.split("\t", 7)))
-                for rec in out.split("\0")
-                if rec.count("\t") >= 7
-            ]
-            truncated = len(parsed) > MAX_DIFF_ENTRIES
-            entries = parsed[:MAX_DIFF_ENTRIES]
-            payload = {"truncated": truncated, "entries": entries}
+            out = _zfs_diff(name)
+            entries, truncated = _parse_zfs_diff(out)
+            payload = {
+                "method": "zfs_diff",
+                "truncated": truncated,
+                "entries": entries,
+            }
 
             os.makedirs(self.evidence_dir, mode=0o700, exist_ok=True)
             target_path = os.path.join(self.evidence_dir, f"{name}.diff.json")

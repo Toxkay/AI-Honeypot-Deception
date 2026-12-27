@@ -126,14 +126,7 @@ def test_save_diff_failure_emits_sanitized_container_error(env, monkeypatch):
         raise ib.IncusError(f"cannot read {secret}")
 
     # Fail inside _save_diff without breaking destroy's config/delete steps.
-    orig_incus = ib._incus
-
-    def selective(*args, timeout=30):
-        if args and args[0] == "exec" and "find" in args:
-            return boom()
-        return orig_incus(*args, timeout=timeout)
-
-    monkeypatch.setattr(ib, "_incus", selective)
+    monkeypatch.setattr(ib, "_zfs_diff", lambda name: boom())
     r = b.destroy(CID)
     assert r.destroyed and r.diff_saved is False
 

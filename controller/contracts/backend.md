@@ -110,7 +110,7 @@ Response (200): `destroyed` (true also when it was already gone), `diff_saved` (
 Order of work:
 
 1. Mark the container `destroying`. New `inject` calls get `not_found`.
-2. Save the filesystem diff to `EVIDENCE_DIR/<container_id>.diff.json`. On Incus this lists files whose `ctime` is after allocation, found by running `find` **inside the container**, so a root attacker could tamper with it. **OPEN (B):** keep this or move to a host-side `zfs diff`.
+2. Save the filesystem diff to `EVIDENCE_DIR/<container_id>.diff.json`. On Incus, the controller takes an `alloc` snapshot at allocation (`reused == false`, after credential setup and `sync_status.json` refresh) and runs host-side `zfs diff -H <ZFS_POOL>/containers/<id>@snapshot-alloc` at destroy. This runs completely outside the decoy (tamper-proof even against root/`sudo` attackers) and records added, modified, deleted, and renamed files under `rootfs/`. (`OPEN (B)` closed.)
 3. Delete the container. **Delete even if the diff failed**; report `diff_saved: false`.
 4. Emit `container_destroyed`.
 
