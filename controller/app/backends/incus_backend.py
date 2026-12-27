@@ -138,11 +138,8 @@ def _rootfs_rel(raw_path: str) -> str | None:
 
 
 def _is_diff_noise(path: str) -> bool:
-    return (
-        path == "/run"
-        or path.startswith("/run/")
-        or path.startswith("/var/log/journal/")
-        or path.startswith("/tmp/systemd-private-")
+    return path == "/run" or path.startswith(
+        ("/run/", "/var/log/journal/", "/tmp/systemd-private-")
     )
 
 
@@ -624,11 +621,15 @@ class IncusBackend:
         self, name: str, identity_id: str, credentials: list[Credential]
     ) -> None:
         """Set per-visitor OS password(s) via chpasswd on stdin. Fail closed on error."""
-        chpasswd_input = "\n".join(f"{c.username}:{c.password}" for c in credentials) + "\n"
+        chpasswd_input = (
+            "\n".join(f"{c.username}:{c.password}" for c in credentials) + "\n"
+        )
         try:
             _incus("exec", "-T", name, "--", "chpasswd", stdin=chpasswd_input)
         except Exception as e:  # noqa: BLE001 - fail closed on any error
-            log.warning("setting credentials failed for %s (%s)", name, type(e).__name__)
+            log.warning(
+                "setting credentials failed for %s (%s)", name, type(e).__name__
+            )
             emit_error(
                 "credentials",
                 f"setting credentials failed ({type(e).__name__})",
