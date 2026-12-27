@@ -614,3 +614,53 @@ def test_build_template_soc_summary_strips_control_chars_and_never_raises(monkey
     assert res.source == "template"
     validated = SocSummary.model_validate(res.data)
     assert all("\n" not in ev and "\x00" not in ev for ev in validated.key_events)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"text": ""}, {"text": "   \n\t  "}, {"text": None}],
+)
+def test_run_reason_unlabelled_short_circuits_blank_input(monkeypatch, payload):
+    called = False
+
+    def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("llm.generate must not be called for blank input")
+
+    monkeypatch.setattr(llm, "generate", fail_if_called)
+    res = run_reason_unlabelled(payload)
+    assert called is False
+    assert res.used_fallback is True
+    assert res.source == "rule_only"
+    assert res.error == "empty_input"
+    assert res.llm_result is None
+    validated = UnlabelledReasoning.model_validate(res.data)
+    assert validated.technique_id is None
+    assert validated.goal_hint.value == "unknown"
+    assert validated.confidence == 0.0
+
+
+def test_run_profile_update_and_soc_summary_short_circuit_empty_inputs(monkeypatch):
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("llm.generate must not be called for empty inputs")
+
+    monkeypatch.setattr(llm, "generate", fail_if_called)
+
+    prof = run_profile_update([])
+    assert prof.used_fallback is True
+    assert prof.error == "empty_input"
+    assert prof.llm_result is None
+    assert AttackerProfile.model_validate(prof.data).goal.value == "unknown"
+
+    blank_prof = run_profile_update([{"labelled": False, "text": "   "}])
+    assert blank_prof.used_fallback is True
+    assert blank_prof.error == "empty_input"
+    assert blank_prof.llm_result is None
+
+    summary = run_soc_summary()
+    assert summary.used_fallback is True
+    assert summary.source == "template"
+    assert summary.error == "empty_input"
+    assert summary.llm_result is None
+    assert SocSummary.model_validate(summary.data).severity.value == "low"
