@@ -65,6 +65,13 @@ def test_custom_schema_validation_failure_returns_error(monkeypatch):
     assert result["data"] is None
     assert result["error"] is not None
 
+    class EmptyStrictModel(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+    empty_res = generate("profile_update", "test", EmptyStrictModel)
+    assert empty_res["status"] == "error"
+    assert empty_res["data"] is None
+
 
 def _mock_transport(monkeypatch, handler):
     transport = httpx.MockTransport(handler)
@@ -275,6 +282,23 @@ def test_circuit_breaker_opens_after_three_failures(monkeypatch):
     assert opened["error"] == "circuit_open"
 
 
+def test_circuit_breaker_half_open_allows_single_probe(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(llm.time, "monotonic", lambda: clock[0])
+    for _ in range(llm.CIRCUIT_FAILURE_THRESHOLD):
+        llm._record_failure("ollama")
+    assert llm._is_circuit_open("ollama") is True
+
+    # After cooldown expires, exactly one caller gets the half-open probe slot.
+    clock[0] += llm.CIRCUIT_COOLDOWN_S + 1.0
+    assert llm._is_circuit_open("ollama") is False
+    assert llm._is_circuit_open("ollama") is True
+
+    # Recording success clears the breaker.
+    llm._record_success("ollama")
+    assert llm._is_circuit_open("ollama") is False
+
+
 def test_cache_evicts_oldest_entries_beyond_max_size(monkeypatch):
     monkeypatch.setattr(llm, "MAX_CACHE_SIZE", 2)
     llm._cache_set(("profile_update", "0.1", "S", "k1"), ({"a": 1}, "m"))
@@ -380,7 +404,7 @@ def test_task_timeouts_and_max_tokens_cover_all_tasks():
     assert all(v > 0 for v in llm.TASK_MAX_TOKENS.values())
 
 
-def test_ollama_provider_sends_num_predict_repeat_penalty_and_json_format_without_schema(
+def test_ollama_provider_sends_num_predict_repeat_penalty_and_schema_format(
     monkeypatch,
 ):
     seen_request = {}
@@ -393,6 +417,7 @@ def test_ollama_provider_sends_num_predict_repeat_penalty_and_json_format_withou
                 "message": {
                     "content": json.dumps(
                         {
+                            "schema_version": "0.2",
                             "technique_id": "T1083",
                             "goal_hint": "reconnaissance",
                             "confidence": 0.8,
@@ -407,12 +432,137 @@ def test_ollama_provider_sends_num_predict_repeat_penalty_and_json_format_withou
 
     result = generate("reason_unlabelled", "find /opt -name '*.bak'", None)
     assert result["status"] == "ok"
-    assert seen_request["body"]["format"] == "json"
+    assert isinstance(seen_request["body"]["format"], dict)
+    assert "technique_id" in seen_request["body"]["format"]["properties"]
     assert (
         seen_request["body"]["options"]["num_predict"]
         == llm.TASK_MAX_TOKENS["reason_unlabelled"]
     )
+    assert seen_request["body"]["options"]["num_ctx"] == llm.DEFAULT_OLLAMA_NUM_CTX
     assert seen_request["body"]["options"]["repeat_penalty"] == 1.15
+
+
+def test_ollama_num_ctx_env_override_and_invalid_fallback(monkeypatch):
+    seen_num_ctx: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen_num_ctx.append(body["options"]["num_ctx"])
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "schema_version": "0.2",
+                            "technique_id": "T1083",
+                            "goal_hint": "reconnaissance",
+                            "confidence": 0.8,
+                        }
+                    )
+                }
+            },
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "16384")
+    res1 = generate("reason_unlabelled", "p1", None)
+    assert res1["status"] == "ok"
+
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "not_a_number")
+    res2 = generate("reason_unlabelled", "p2", None)
+    assert res2["status"] == "ok"
+
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "-100")
+    res3 = generate("reason_unlabelled", "p3", None)
+    assert res3["status"] == "ok"
+
+    assert seen_num_ctx == [
+        16384,
+        llm.DEFAULT_OLLAMA_NUM_CTX,
+        llm.DEFAULT_OLLAMA_NUM_CTX,
+    ]
+
+
+def test_ollama_provider_falls_back_to_json_format_when_no_schema_exists(monkeypatch):
+    seen_request = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_request["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={"message": {"content": json.dumps({"ok": True})}},
+        )
+
+    _mock_transport(monkeypatch, handler)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.delitem(llm.MODELS, "reason_unlabelled")
+
+    result = generate("reason_unlabelled", "find /opt -name '*.bak'", None)
+    assert result["status"] == "ok"
+    assert seen_request["body"]["format"] == "json"
+
+
+def test_retry_shares_single_deadline_budget_and_skips_when_exhausted(monkeypatch):
+    seen_timeouts: list[float] = []
+    clock = [100.0]
+
+    def fake_perf_counter() -> float:
+        return clock[0]
+
+    def fake_post(url, payload, **kw):
+        seen_timeouts.append(kw["timeout_s"])
+        # Simulate attempt 0 taking 3.7s out of a 4.0s budget (leaving 0.3s < MIN_RETRY_BUDGET_S).
+        clock[0] += 3.7
+        return {"message": {"content": json.dumps({"actor_type": "human"})}}
+
+    monkeypatch.setattr(llm.time, "perf_counter", fake_perf_counter)
+    monkeypatch.setattr(llm, "_http_post_json", fake_post)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    res = generate("profile_update", "events", AttackerProfile)
+    assert res["status"] == "fallback"
+    assert "schema_invalid" in res["error"]
+    assert len(seen_timeouts) == 1
+    assert seen_timeouts[0] == pytest.approx(llm.TASK_TIMEOUTS_S["profile_update"])
+
+
+def test_retry_receives_remaining_deadline_budget(monkeypatch):
+    seen_timeouts: list[float] = []
+    clock = [200.0]
+    valid_profile = {
+        "schema_version": "0.2",
+        "actor_type": "human",
+        "goal": "credential_hunting",
+        "target_keywords": ["aws"],
+        "skill_level": "medium",
+        "domain": "both",
+        "environment": "linux_server",
+        "confidence": 0.72,
+        "events_seen": 4,
+    }
+
+    def fake_perf_counter() -> float:
+        return clock[0]
+
+    def fake_post(url, payload, **kw):
+        seen_timeouts.append(kw["timeout_s"])
+        if len(seen_timeouts) == 1:
+            clock[0] += 1.5
+            return {"message": {"content": json.dumps({"actor_type": "human"})}}
+        return {"message": {"content": json.dumps(valid_profile)}}
+
+    monkeypatch.setattr(llm.time, "perf_counter", fake_perf_counter)
+    monkeypatch.setattr(llm, "_http_post_json", fake_post)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    res = generate("profile_update", "events", AttackerProfile)
+    assert res["status"] == "ok"
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[0] == pytest.approx(4.0)
+    assert seen_timeouts[1] == pytest.approx(2.5)
 
 
 def test_cache_hits_across_different_random_nonce_boundaries(monkeypatch):

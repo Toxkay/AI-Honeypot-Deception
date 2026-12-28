@@ -14,6 +14,8 @@ from brain.contracts import (
     GeneratedArtifact,
     ProfileMessage,
     ProposedAction,
+    SocSummary,
+    UnlabelledReasoning,
 )
 from brain.llm_stub import TASKS, generate
 
@@ -59,6 +61,35 @@ def test_artifact_fixtures_match_the_contract():
     for scenario in ["default", "honeytoken"]:
         data = generate("generate_artifact", "test", scenario)["data"]
         GeneratedArtifact.model_validate(data)
+
+
+def test_unlabelled_and_soc_summary_fixtures_and_validators():
+    unlabelled = generate("reason_unlabelled", "test")["data"]
+    UnlabelledReasoning.model_validate(unlabelled)
+    UnlabelledReasoning(
+        technique_id="T1552.001", goal_hint="credential_hunting", confidence=0.8
+    )
+    UnlabelledReasoning(technique_id=None, goal_hint="unknown", confidence=0.0)
+    with pytest.raises(ValidationError):
+        UnlabelledReasoning(
+            technique_id="not-a-mitre-id", goal_hint="unknown", confidence=0.5
+        )
+    with pytest.raises(ValidationError):
+        UnlabelledReasoning(technique_id="T1083", goal_hint="unknown", confidence=1.5)
+
+    summary = generate("soc_summary", "test")["data"]
+    SocSummary.model_validate(summary)
+    with pytest.raises(ValidationError):
+        SocSummary(headline="", goal="unknown", key_events=[], severity="low")
+    with pytest.raises(ValidationError):
+        SocSummary(
+            headline="Too many events",
+            goal="unknown",
+            key_events=[f"e{i}" for i in range(16)],
+            severity="low",
+        )
+    with pytest.raises(ValidationError):
+        SocSummary.model_validate({**summary, "extra_field": "nope"})
 
 
 def test_profile_rejects_confidence_above_one():
@@ -110,6 +141,27 @@ def test_flag_for_soc_rejects_artifact_type():
         )
 
 
+def test_plant_honeytoken_rejects_non_credential_artifact_types():
+    with pytest.raises(ValidationError):
+        ProposedAction(
+            action="plant_honeytoken",
+            artifact_type=ArtifactType.INTERNAL_NOTE,
+            rationale="cannot plant token in internal_note",
+        )
+    with pytest.raises(ValidationError):
+        ProposedAction(
+            action="add_file",
+            artifact_type=ArtifactType.INTERNAL_NOTE,
+            rationale="   ",
+        )
+    with pytest.raises(ValidationError):
+        ProposedAction(
+            action="add_file",
+            artifact_type=ArtifactType.INTERNAL_NOTE,
+            rationale="bad\nrationale",
+        )
+
+
 def test_generated_artifact_rejects_bad_paths_and_modes():
     base = generate("generate_artifact")["data"]
     with pytest.raises(ValidationError):
@@ -119,15 +171,61 @@ def test_generated_artifact_rejects_bad_paths_and_modes():
             {**base, "target_path": "/home/deploy/../etc/passwd"}
         )
     with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate(
+            {**base, "target_path": "/home/deploy/bad\npath.txt"}
+        )
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate(
+            {**base, "target_path": "/home/deploy/bad\x00path.txt"}
+        )
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate(
+            {**base, "target_path": "/home/deploy/.ssh/authorized_keys"}
+        )
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate({**base, "content": ""})
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate({**base, "content": "abc\x00def"})
+    with pytest.raises(ValidationError):
         GeneratedArtifact.model_validate({**base, "mode": "4755"})
     with pytest.raises(ValidationError):
         GeneratedArtifact.model_validate({**base, "owner": "nobody"})
 
 
-def test_generated_artifact_requires_honeytoken_placeholder():
+def test_generated_artifact_honeytoken_placeholder_rules():
     base = generate("generate_artifact")["data"]
+    # honeytoken_kind set without placeholder -> rejected
     with pytest.raises(ValidationError):
         GeneratedArtifact.model_validate({**base, "honeytoken_kind": "aws_key"})
+    # stray placeholder when honeytoken_kind is None -> rejected (prevents tell)
+    with pytest.raises(ValidationError):
+        GeneratedArtifact.model_validate(
+            {**base, "content": "AWS_ACCESS_KEY_ID={{HONEYTOKEN}}\n"}
+        )
+    # ssh_key and callback_url kinds are valid when placeholder is present
+    for kind in ("ssh_key", "callback_url"):
+        art = GeneratedArtifact.model_validate(
+            {
+                **base,
+                "honeytoken_kind": kind,
+                "content": "TOKEN={{HONEYTOKEN}}\n",
+            }
+        )
+        assert art.honeytoken_kind.value == kind
+
+
+def test_profile_and_summary_reject_empty_or_control_char_text():
+    profile = generate("profile_update")["data"]
+    with pytest.raises(ValidationError):
+        AttackerProfile.model_validate({**profile, "environment": ""})
+    with pytest.raises(ValidationError):
+        AttackerProfile.model_validate({**profile, "environment": "linux\nserver"})
+
+    summary = generate("soc_summary")["data"]
+    with pytest.raises(ValidationError):
+        SocSummary.model_validate({**summary, "headline": "bad\nheadline"})
+    with pytest.raises(ValidationError):
+        SocSummary.model_validate({**summary, "key_events": ["ok", "bad\x00event"]})
 
 
 def test_messages_carry_session_identity_and_time():
@@ -155,7 +253,7 @@ def test_message_rejects_naive_timestamp():
         )
 
 
-COMPANY = Path(__file__).parents[1] / "decoy" / "universe" / "company.json"
+COMPANY = Path(__file__).resolve().parents[2] / "decoy" / "universe" / "company.json"
 
 
 def test_artifact_fixture_follows_the_universe():

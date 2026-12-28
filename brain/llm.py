@@ -1,16 +1,18 @@
+import atexit
 import copy
 import hashlib
 import json
 import logging
 import os
 import re
+import threading
 import time
 from collections import OrderedDict
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from brain.events import emit_llm_call
+from brain.events import classify_error_kind, emit_llm_call
 from brain.llm_stub import MODELS, TASKS
 from brain.llm_stub import generate as stub_generate
 
@@ -20,12 +22,15 @@ DEFAULT_PROMPT_VERSION = "0.1"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "qwen3:8b"
 DEFAULT_OLLAMA_KEEP_ALIVE = "10m"
+# Fits real build_universe_slice() + build_world_state_slice() (~16K chars) +
+# attacker_data + 768 output tokens while staying inside 8 GB VRAM on H1 (qwen3:8b).
+DEFAULT_OLLAMA_NUM_CTX = 8192
 DEFAULT_API_URL = "https://api.openai.com/v1/chat/completions"
 DEFAULT_TIMEOUT_S = 30.0
 PROVIDERS = ("stub", "ollama", "api")
 
 # Per-task timeouts (seconds), tuned from warm H1 (qwen3:8b, think=false, v1 prompts + slim schemas)
-# measurements in brain/MODEL_TESTING.md (~2x headroom for live tasks, ~3x/15s floor for post-session summary).
+# measurements in brain/docs/MODEL_TESTING.md (~2x headroom for live tasks, ~3x/15s floor for post-session summary).
 TASK_TIMEOUTS_S: dict[str, float] = {
     "profile_update": 4.0,
     "propose_action": 4.0,
@@ -44,31 +49,70 @@ TASK_MAX_TOKENS: dict[str, int] = {
     "soc_summary": 512,
 }
 
-# Circuit breaker and cache settings (placeholder values per BRAIN.md / Semester 1 plan).
+# Circuit breaker and cache settings (placeholder values per brain/docs/BRAIN.md / Semester 1 plan).
 CIRCUIT_FAILURE_THRESHOLD = 3
 CIRCUIT_COOLDOWN_S = 60.0
 MAX_CACHE_SIZE = 256
+# Minimum remaining seconds in the shared deadline budget required to attempt a schema retry.
+MIN_RETRY_BUDGET_S = 0.5
 
-# In-memory bounded response cache and per-provider circuit breaker state.
+# In-memory bounded response cache and per-provider circuit breaker state
+# (guarded by _STATE_LOCK so Redis consumer and HTTP handlers can share one process).
+_STATE_LOCK = threading.Lock()
 _CACHE: OrderedDict[tuple[str, ...], tuple[dict, str]] = OrderedDict()
 _CIRCUIT_STATE: dict[str, dict[str, float | int]] = {}
+_HTTP_CLIENT: httpx.Client | None = None
 _NONCE_MARKER_RE = re.compile(r"<<<(END_)?UNTRUSTED_DATA_[0-9a-f]{16}>>>")
+
+
+def _get_http_client() -> httpx.Client:
+    global _HTTP_CLIENT
+    with _STATE_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.Client()
+        return _HTTP_CLIENT
+
+
+def _close_http_client() -> None:
+    global _HTTP_CLIENT
+    with _STATE_LOCK:
+        client = _HTTP_CLIENT
+        _HTTP_CLIENT = None
+    if client is not None and not client.is_closed:
+        client.close()
+
+
+atexit.register(_close_http_client)
 
 
 def clear_cache() -> None:
     """Clear the in-memory LLM response cache."""
-    _CACHE.clear()
+    with _STATE_LOCK:
+        _CACHE.clear()
 
 
 def reset_circuit_breaker() -> None:
     """Reset failure counts and open-circuit timers for all providers."""
-    _CIRCUIT_STATE.clear()
+    with _STATE_LOCK:
+        _CIRCUIT_STATE.clear()
 
 
 def reset_runtime_state() -> None:
-    """Reset both cache and circuit breaker state (useful in tests)."""
+    """Reset cache, circuit breaker, and pooled HTTP client (useful in tests)."""
     clear_cache()
     reset_circuit_breaker()
+    _close_http_client()
+
+
+def _resolve_ollama_num_ctx() -> int:
+    raw = os.environ.get("OLLAMA_NUM_CTX", "").strip()
+    if not raw:
+        return DEFAULT_OLLAMA_NUM_CTX
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_OLLAMA_NUM_CTX
+    return value if value > 0 else DEFAULT_OLLAMA_NUM_CTX
 
 
 def _normalize_prompt_for_cache(prompt: str) -> str:
@@ -76,7 +120,14 @@ def _normalize_prompt_for_cache(prompt: str) -> str:
     return _NONCE_MARKER_RE.sub(r"<<<\1UNTRUSTED_DATA>>>", prompt)
 
 
-def _resolve_model_id(provider: str) -> str:
+def resolve_provider() -> str:
+    return (
+        os.environ.get("LLM_PROVIDER", DEFAULT_PROVIDER).strip().lower()
+        or DEFAULT_PROVIDER
+    )
+
+
+def resolve_model_id(provider: str) -> str:
     if provider == "ollama":
         return (
             os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
@@ -104,11 +155,21 @@ def _cache_key(
     return (provider, model_id, task, prompt_version, schema_name, prompt_hash)
 
 
+def _cache_get(key: tuple[str, ...]) -> tuple[dict, str] | None:
+    with _STATE_LOCK:
+        cached = _CACHE.get(key)
+        if cached is None:
+            return None
+        _CACHE.move_to_end(key)
+        return copy.deepcopy(cached[0]), cached[1]
+
+
 def _cache_set(key: tuple[str, ...], value: tuple[dict, str]) -> None:
-    _CACHE[key] = value
-    _CACHE.move_to_end(key)
-    while len(_CACHE) > MAX_CACHE_SIZE:
-        _CACHE.popitem(last=False)
+    with _STATE_LOCK:
+        _CACHE[key] = value
+        _CACHE.move_to_end(key)
+        while len(_CACHE) > MAX_CACHE_SIZE:
+            _CACHE.popitem(last=False)
 
 
 def _get_timeout_s(task: str) -> float:
@@ -120,29 +181,33 @@ def _get_max_tokens(task: str) -> int:
 
 
 def _is_circuit_open(provider: str) -> bool:
-    state = _CIRCUIT_STATE.get(provider)
-    if not state:
-        return False
-    open_until = float(state.get("open_until", 0.0))
-    if open_until <= 0.0:
-        return False
-    if time.monotonic() >= open_until:
-        # Cooldown elapsed: allow a probe call (half-open).
-        state["open_until"] = 0.0
-        return False
-    return True
+    with _STATE_LOCK:
+        state = _CIRCUIT_STATE.get(provider)
+        if not state:
+            return False
+        open_until = float(state.get("open_until", 0.0))
+        if open_until <= 0.0:
+            return False
+        now = time.monotonic()
+        if now >= open_until:
+            # Reserve a single half-open probe slot so concurrent callers fail fast.
+            state["open_until"] = now + CIRCUIT_COOLDOWN_S
+            return False
+        return True
 
 
 def _record_success(provider: str) -> None:
-    _CIRCUIT_STATE.pop(provider, None)
+    with _STATE_LOCK:
+        _CIRCUIT_STATE.pop(provider, None)
 
 
 def _record_failure(provider: str) -> None:
-    state = _CIRCUIT_STATE.setdefault(provider, {"failures": 0, "open_until": 0.0})
-    failures = int(state["failures"]) + 1
-    state["failures"] = failures
-    if failures >= CIRCUIT_FAILURE_THRESHOLD:
-        state["open_until"] = time.monotonic() + CIRCUIT_COOLDOWN_S
+    with _STATE_LOCK:
+        state = _CIRCUIT_STATE.setdefault(provider, {"failures": 0, "open_until": 0.0})
+        failures = int(state["failures"]) + 1
+        state["failures"] = failures
+        if failures >= CIRCUIT_FAILURE_THRESHOLD:
+            state["open_until"] = time.monotonic() + CIRCUIT_COOLDOWN_S
 
 
 def make_result(
@@ -188,7 +253,11 @@ def _validate_fixture(
     if schema is None or data is None:
         return data, None
     full_model = MODELS.get(task)
-    if full_model is not None and issubclass(full_model, schema):
+    if (
+        full_model is not None
+        and bool(schema.model_fields)
+        and set(schema.model_fields).issubset(full_model.model_fields)
+    ):
         full_valid, full_err = _validate_schema(data, full_model)
         if full_err is not None or full_valid is None:
             return None, full_err
@@ -289,11 +358,17 @@ def _http_post_json(
     timeout_s: float = DEFAULT_TIMEOUT_S,
     transport: httpx.BaseTransport | None = None,
 ) -> dict:
-    # Send a JSON POST request through httpx and return the decoded response body.
-    with httpx.Client(timeout=timeout_s, transport=transport) as client:
-        resp = client.post(url, json=payload, headers=headers)
-        resp.raise_for_status()
-        return resp.json()
+    # Reuse a pooled httpx.Client in production; use an ephemeral client for injected transports.
+    if transport is not None:
+        with httpx.Client(timeout=timeout_s, transport=transport) as client:
+            resp = client.post(url, json=payload, headers=headers)
+            resp.raise_for_status()
+            return resp.json()
+    resp = _get_http_client().post(
+        url, json=payload, headers=headers, timeout=timeout_s
+    )
+    resp.raise_for_status()
+    return resp.json()
 
 
 def _parse_and_validate(
@@ -327,18 +402,24 @@ def _call_with_retry(
     model_id: str,
     prompt_version: str,
     start: float,
+    timeout_s: float,
     system_prompt: str | None = None,
 ) -> dict:
-    # Send initial prompt; on invalid JSON or schema error, retry once with feedback.
+    # Send initial prompt; on invalid JSON or schema error, retry once within one shared deadline.
     messages: list[dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
     last_error = "provider_error: no response"
+    deadline = start + timeout_s
 
     for attempt in range(2):
+        remaining = deadline - time.perf_counter()
+        if attempt == 1 and remaining < MIN_RETRY_BUDGET_S:
+            break
+        attempt_timeout_s = max(remaining, 0.1) if attempt == 0 else remaining
         try:
-            raw_content = send_messages(messages)
+            raw_content = send_messages(messages, attempt_timeout_s)
         except httpx.TimeoutException as e:
             _record_failure(source)
             return _fallback_result(
@@ -426,10 +507,7 @@ def _call_ollama(
     base_url = (
         os.environ.get("OLLAMA_URL", DEFAULT_OLLAMA_URL).strip() or DEFAULT_OLLAMA_URL
     )
-    model_id = (
-        os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
-        or DEFAULT_OLLAMA_MODEL
-    )
+    model_id = resolve_model_id("ollama")
     keep_alive = (
         os.environ.get("OLLAMA_KEEP_ALIVE", DEFAULT_OLLAMA_KEEP_ALIVE).strip()
         or DEFAULT_OLLAMA_KEEP_ALIVE
@@ -437,7 +515,7 @@ def _call_ollama(
     url = f"{base_url.rstrip('/')}/api/chat"
     timeout_s = _get_timeout_s(task)
 
-    def send_messages(messages: list[dict[str, str]]) -> str:
+    def send_messages(messages: list[dict[str, str]], attempt_timeout_s: float) -> str:
         payload: dict = {
             "model": model_id,
             "messages": messages,
@@ -446,12 +524,15 @@ def _call_ollama(
             "keep_alive": keep_alive,
             "options": {
                 "temperature": 0.1,
+                "num_ctx": _resolve_ollama_num_ctx(),
                 "num_predict": _get_max_tokens(task),
                 "repeat_penalty": 1.15,
             },
         }
         payload["format"] = schema.model_json_schema() if schema is not None else "json"
-        body = _http_post_json(url, payload, timeout_s=timeout_s, transport=transport)
+        body = _http_post_json(
+            url, payload, timeout_s=attempt_timeout_s, transport=transport
+        )
         return (body.get("message") or {}).get("content") or ""
 
     return _call_with_retry(
@@ -464,6 +545,7 @@ def _call_ollama(
         model_id=model_id,
         prompt_version=prompt_version,
         start=start,
+        timeout_s=timeout_s,
         system_prompt=system_prompt,
     )
 
@@ -482,7 +564,7 @@ def _call_api(
     # Call an OpenAI-compatible hosted chat completions endpoint.
     api_url = os.environ.get("API_URL", DEFAULT_API_URL).strip() or DEFAULT_API_URL
     api_key = os.environ.get("API_KEY", "").strip()
-    model_id = os.environ.get("API_MODEL", "").strip() or "unconfigured"
+    model_id = resolve_model_id("api")
     timeout_s = _get_timeout_s(task)
 
     if not api_key:
@@ -515,7 +597,7 @@ def _call_api(
         "Content-Type": "application/json",
     }
 
-    def send_messages(messages: list[dict[str, str]]) -> str:
+    def send_messages(messages: list[dict[str, str]], attempt_timeout_s: float) -> str:
         payload = {
             "model": model_id,
             "messages": messages,
@@ -527,7 +609,7 @@ def _call_api(
             api_url,
             payload,
             headers=headers,
-            timeout_s=timeout_s,
+            timeout_s=attempt_timeout_s,
             transport=transport,
         )
         choices = body.get("choices") or []
@@ -544,6 +626,7 @@ def _call_api(
         model_id=model_id,
         prompt_version=prompt_version,
         start=start,
+        timeout_s=timeout_s,
         system_prompt=system_prompt,
     )
 
@@ -595,9 +678,8 @@ def _run_generate(
     # Use the caller's schema, or fall back to the default contract for this task.
     effective_schema = schema if schema is not None else MODELS.get(task)
 
-    # For real providers, check response cache and circuit breaker first.
     if provider != "stub":
-        model_id = _resolve_model_id(provider)
+        model_id = resolve_model_id(provider)
         cache_key = _cache_key(
             task,
             prompt,
@@ -607,15 +689,14 @@ def _run_generate(
             provider=provider,
             model_id=model_id,
         )
-        cached = _CACHE.get(cache_key)
+        cached = _cache_get(cache_key)
         if cached is not None:
-            _CACHE.move_to_end(cache_key)
             cached_data, cached_model = cached
             validated, val_err = _validate_schema(cached_data, effective_schema)
             if val_err is None:
                 return make_result(
                     "ok",
-                    copy.deepcopy(validated),
+                    validated,
                     None,
                     source="cache",
                     model_id=cached_model,
@@ -658,11 +739,8 @@ def generate(
     identity_id: str | None = None,
 ) -> dict:
     """Run an LLM task through the configured provider. Never raises."""
-    # Start the latency timer and read which provider to use (default: stub).
     start = time.perf_counter()
-    provider = os.environ.get("LLM_PROVIDER", DEFAULT_PROVIDER).strip().lower()
-    if not provider:
-        provider = DEFAULT_PROVIDER
+    provider = resolve_provider()
 
     try:
         result = _run_generate(
@@ -696,4 +774,14 @@ def generate(
         )
     except Exception as exc:  # noqa: BLE001 - generate must never raise
         logging.getLogger("brain.llm").warning("emit_llm_call failed: %s", exc)
+    if result["status"] != "ok" and result["source"] != "stub":
+        logging.getLogger("brain.llm").warning(
+            "llm %s %s (source=%s model=%s error_kind=%s latency_ms=%.1f)",
+            task,
+            result["status"],
+            result["source"],
+            result["model_id"],
+            classify_error_kind(result.get("error")),
+            result["latency_ms"],
+        )
     return result

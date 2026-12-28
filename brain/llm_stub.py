@@ -1,17 +1,22 @@
-import json
+import copy
 import time
 from pathlib import Path
 
 from pydantic import ValidationError
 
-from brain.contracts import AttackerProfile, GeneratedArtifact, ProposedAction
+from brain.contracts import (
+    AttackerProfile,
+    GeneratedArtifact,
+    ProposedAction,
+    SocSummary,
+    UnlabelledReasoning,
+)
 from brain.fallbacks import (
-    ACTIVE_FILE_ARTIFACT_TYPES,
+    ACTIVE_FILE_ARTIFACT_TYPE_VALUES,
     get_fallback_artifact,
     load_fallback_artifacts,
+    load_json_cached,
 )
-
-_ACTIVE_TYPE_VALUES = frozenset(t.value for t in ACTIVE_FILE_ARTIFACT_TYPES)
 
 # LLM stub for Phase 0.
 # With LLM_PROVIDER=stub there is no model call, generate() just returns the
@@ -19,6 +24,7 @@ _ACTIVE_TYPE_VALUES = frozenset(t.value for t in ACTIVE_FILE_ARTIFACT_TYPES)
 # return the same shape of result so the rest of the system does not change.
 
 FIXTURES_FILE = Path(__file__).parent / "fixtures.json"
+
 
 # the five tasks the brain can ask the LLM to do
 TASKS = [
@@ -34,6 +40,8 @@ MODELS = {
     "profile_update": AttackerProfile,
     "propose_action": ProposedAction,
     "generate_artifact": GeneratedArtifact,
+    "reason_unlabelled": UnlabelledReasoning,
+    "soc_summary": SocSummary,
 }
 
 
@@ -60,18 +68,18 @@ def generate(task, prompt="", scenario="default"):
         if task not in TASKS:
             return make_result("error", None, "unknown task " + task, start)
 
-        fixtures = json.loads(FIXTURES_FILE.read_text(encoding="utf-8"))
+        fixtures = load_json_cached(FIXTURES_FILE)
         options = fixtures[task]
 
         # use the requested scenario if it exists; for generate_artifact also support
         # per-type static runtime fallbacks ("<type>" or "<type>:honeytoken").
         if scenario in options:
-            data = options[scenario]
+            data = copy.deepcopy(options[scenario])
         elif task == "generate_artifact" and scenario.endswith(":honeytoken"):
             prefix = scenario[: -len(":honeytoken")]
             variant = (
                 load_fallback_artifacts().get(prefix, {}).get("honeytoken")
-                if prefix in _ACTIVE_TYPE_VALUES
+                if prefix in ACTIVE_FILE_ARTIFACT_TYPE_VALUES
                 else None
             )
             if variant is not None:
@@ -79,11 +87,13 @@ def generate(task, prompt="", scenario="default"):
                     prefix, honeytoken_kind=variant["honeytoken_kind"]
                 )
             else:
-                data = options.get("honeytoken", options["default"])
-        elif task == "generate_artifact" and scenario in _ACTIVE_TYPE_VALUES:
+                data = copy.deepcopy(options.get("honeytoken", options["default"]))
+        elif (
+            task == "generate_artifact" and scenario in ACTIVE_FILE_ARTIFACT_TYPE_VALUES
+        ):
             data = get_fallback_artifact(scenario)
         else:
-            data = options["default"]
+            data = copy.deepcopy(options["default"])
 
         # check the answer with the pydantic model (only for tasks that have one)
         if task in MODELS:
@@ -92,11 +102,12 @@ def generate(task, prompt="", scenario="default"):
             except ValidationError as e:
                 # the fixture is broken, so use the default one as a fallback,
                 # but only if the default itself passes the contract
+                default_data = copy.deepcopy(options["default"])
                 try:
-                    MODELS[task].model_validate(options["default"])
+                    MODELS[task].model_validate(default_data)
                 except ValidationError:
                     return make_result("error", None, str(e), start)
-                return make_result("fallback", options["default"], str(e), start)
+                return make_result("fallback", default_data, str(e), start)
 
         return make_result("ok", data, None, start)
     except Exception as e:  # noqa: BLE001 (generate must never raise)
