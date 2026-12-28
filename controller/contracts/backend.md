@@ -1,5 +1,5 @@
 Owner: B (Karen). Called by: A (gate, proxies), C (injector), D (events, debugging).
-Version: **v0.4**. Includes A's answers from `edge/skeleton` (`edge/CONTRACTS.md`, `edge/gate.yaml`, `registry/API.md`).
+Version: **v0.5**. Includes A's answers from `edge/skeleton` (`edge/CONTRACTS.md`, `edge/gate.yaml`, `registry/API.md`) and Phase 2 controller completions.
 Items marked **OPEN** still need a person's answer.
 
 ## 1. Purpose and rules
@@ -210,3 +210,4 @@ Without `REDIS_URL`, events are only logged. A Redis failure never fails the req
 | 0.2 | 2026-12-06 | Added `list` and `health`; `mtime_set`; spike results (overwrite check, parent folders, mtime/ctime); stricter path and mode rules; `list_failed`; events aligned to D's envelope (Q5, Q7); `/healthz` in "reachable"; Debian 12; Q8 added |
 | 0.3 | 2026-12-06 | A's answers (Q1, Q2, Q6, container cap 2, 15 s timeout, gate fails closed on any error); Q9 and Q10 added |
 | 0.4 | 2026-12-10 | Incus backend implemented and passing the contract tests; event fixes done; `user.*` verified; added `invalid_request`, settings and diff method; Q9 built |
+| 0.5 | 2026-12-28 | Phase 2 complete: `credentials` in `POST /allocate` (Q1, fail-closed `chpasswd` over stdin), `container_error` and `container_resources` events, `sync_status.json` refresh (Q8/L9), multiline base64 fix & real-`golden-base` inject hardening, host-side `zfs diff -H -F -t` overlay evidence (with modified-dir filter and 4-digit octal unescaping), recovery tests, and Phase 3 `soak_test.py`, `cage_test.sh`, and `kill_switch.sh` scripts |
