@@ -5,6 +5,7 @@ session/container caps, the Registry (/auth/check), and optional Controller
 allocation (/allocate). Failed logins never trigger container allocation.
 """
 
+import inspect
 import ipaddress
 import threading
 from collections import deque
@@ -30,6 +31,19 @@ from registry.policy import GatePolicy, load_gate_policy
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+_CONTROLLER_SSH_USERS = frozenset({"deploy", "admin", "backup"})
+_MAX_CONTROLLER_PASSWORD_LEN = 128
+
+
+class AllocateCredential(BaseModel):
+    """Per-session credential passed to Controller POST /allocate (B's Q1)."""
+
+    username: str
+    password: str = Field(
+        min_length=1, max_length=_MAX_CONTROLLER_PASSWORD_LEN, repr=False
+    )
 
 
 class AllocationResult(BaseModel):
@@ -79,7 +93,10 @@ class GateDecision(BaseModel):
 AuthCheckFn = Callable[[AuthCheckRequest], AuthCheckResponse]
 IssueCredentialFn = Callable[[IssueCredentialRequest], IssueCredentialResponse]
 RecordSignalsFn = Callable[[str, RecordSignalsRequest], RecordSignalsResponse]
-AllocateFn = Callable[[str], AllocationResult]
+AllocateFn = (
+    Callable[[str], AllocationResult]
+    | Callable[[str, list[AllocateCredential] | None], AllocationResult]
+)
 DestroyFn = Callable[[str], DestroyResult]
 ExpireIdentityFn = Callable[[str], ExpireIdentityResponse]
 
@@ -140,8 +157,15 @@ class HttpControllerAllocator:
         self._owns_client = client is None
         self._client = client or httpx.Client(base_url=base_url, timeout=timeout_s)
 
-    def __call__(self, identity_id: str) -> AllocationResult:
-        resp = self._client.post("/allocate", json={"identity_id": identity_id})
+    def __call__(
+        self,
+        identity_id: str,
+        credentials: list[AllocateCredential] | None = None,
+    ) -> AllocationResult:
+        body: dict[str, object] = {"identity_id": identity_id}
+        if credentials:
+            body["credentials"] = [c.model_dump() for c in credentials]
+        resp = self._client.post("/allocate", json=body)
         resp.raise_for_status()
         return AllocationResult.model_validate(resp.json())
 
@@ -154,6 +178,48 @@ class HttpControllerAllocator:
     def close(self) -> None:
         if self._owns_client:
             self._client.close()
+
+
+def _build_allocate_credentials(
+    username: str, password: str
+) -> list[AllocateCredential] | None:
+    """Build Controller Q1 credentials list for allowed SSH bait users."""
+    if username not in _CONTROLLER_SSH_USERS:
+        return None
+    if not (1 <= len(password) <= _MAX_CONTROLLER_PASSWORD_LEN):
+        return None
+    if any(ch in password for ch in ("\n", "\r", "\x00")):
+        return None
+    return [AllocateCredential(username=username, password=password)]
+
+
+def _invoke_allocator(
+    allocator: AllocateFn,
+    identity_id: str,
+    credentials: list[AllocateCredential] | None,
+) -> AllocationResult:
+    """Call allocator with credentials when supported, else fall back to 1-arg."""
+    params = inspect.signature(allocator).parameters
+    if "credentials" in params:
+        return allocator(identity_id, credentials=credentials)  # type: ignore[call-arg]
+    param_list = list(params.values())
+    if any(
+        p.kind in (inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+        for p in param_list
+    ):
+        return allocator(identity_id, credentials)  # type: ignore[call-arg]
+    positional = [
+        p
+        for p in param_list
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    if len(positional) >= 2:
+        return allocator(identity_id, credentials)  # type: ignore[call-arg]
+    return allocator(identity_id)  # type: ignore[call-arg]
 
 
 def _parse_exempt_entries(
@@ -396,7 +462,8 @@ class Gate:
         container: AllocationResult | None = None
         if self._allocator is not None:
             try:
-                container = self._allocator(auth.identity_id)
+                creds = _build_allocate_credentials(username, password)
+                container = _invoke_allocator(self._allocator, auth.identity_id, creds)
             except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
                 # Fail-safe rule (backend.md §5): if allocate fails, gate never opens.
                 error_code = "allocate_failed"

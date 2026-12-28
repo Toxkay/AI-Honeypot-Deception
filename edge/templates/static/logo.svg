@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="40" height="40" role="img" aria-label="Vessara Logistics">
+  <rect width="40" height="40" rx="8" fill="#0f2744"/>
+  <path d="M9 12 L20 29 L31 12 L26.5 12 L20 22.5 L13.5 12 Z" fill="#e2b714"/>
+  <rect x="9" y="29" width="22" height="2.5" rx="1.25" fill="#9fb3c8"/>
+</svg>

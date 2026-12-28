@@ -1,4 +1,4 @@
-# Edge Open Requests & Handoff Status (v0.3, owner: Sonosy)
+# Edge Open Requests & Handoff Status (v0.4, owner: Sonosy)
 
 Integration status and open requests from Security A (`edge/`, `registry/`) to
 Security D (`common/`, `observability/`), Security C (`decoy/`), Security B
@@ -10,124 +10,102 @@ Security D (`common/`, `observability/`), Security C (`decoy/`), Security B
 
 Reference: `common/events.py`, `common/EVENTS.md`, and `observability/`.
 
-### Resolved (`9df5855`, `92edded`, `ae60315` on `main`)
+### Resolved (Phase 0–2 Complete on `main`)
 
 - **Five Edge `EventType`s added and wired:** `session_started`,
-  `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked`.
-- **`common/EVENTS.md` (`ae60315`) updated with both answers:**
-  1. `ssh_auth_attempt` logs every SSH-door login attempt (`door: "ssh"`), while
-     `gate_decision` records the unified Gate verdict across both `ssh` and `web`
-     after rate-limit, root check, Registry authentication, and capacity checks.
-  2. `cwd` on `ssh_command` is confirmed **optional** because the SSH proxy
-     relays raw PTY bytes outside the container and cannot reliably track `cd`,
-     subshells, or symlinks.
-- **`observability/` compatibility verified (`92edded` on `main`):**
-  - `observability/ingest.py` reads Redis Stream `events` field `"data"` and
-    validates via `common.events.Event`, matching `edge/events.py` (`EVENTS_STREAM = "events"`).
-  - `observability/seen.py` extracts `SeenItem` rows using `method`, `path`,
-    `query`, `status_code`, and `redirect_location` on `web_request`, and
-    `command` (plus optional `cwd`) on `ssh_command` — all emitted by Edge.
-  - **`src_ip` `(proposal)` keys confirmed:** Edge already emits `src_ip` on both
-    `ssh_auth_attempt` and `web_request`.
-  - **Note on `observability/README.md`'s Phase 1 limit (`identity_id` required
-    for seen-ledger):** Edge attaches `identity_id` on every `ssh_command`,
-    `GET /.env`, accepted `POST /login`, and authenticated `web_request`.
-    Pre-auth probes and redirects intentionally keep `identity_id: null` so
-    unauthenticated scans do not allocate identities or containers.
+  `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked` (`9df5855`).
+- **`common/EVENTS.md` (`ae60315`, `a7ca97e`) finalized:**
+  - `ssh_auth_attempt` vs `gate_decision` distinction and optional `cwd`
+    documented.
+  - All Phase 2 additive Tier 0 optional `payload` keys (`hassh`,
+    `client_version`, `offered_pubkey_fingerprints`, `likely_bot`,
+    `is_returner`, `mode`, `interval_ms`, `tls_fingerprint`) confirmed.
+  - Pre-auth probes and redirects intentionally keeping `identity_id: null`
+    confirmed.
+- **PRs #20–#23 (`observability/`) compatibility verified:**
+  - `observability/ingest.py` reads Redis Stream `events` field `"data"` via
+    `common.events.Event`, matching `edge/events.py`.
+  - `observability/seen.py` reads `method`, `path`, `query`, `status_code`,
+    `redirect_location` on `web_request`, and `command` (optional `cwd`) on
+    `ssh_command`.
+  - `ingest` automatically registers generated `/.env` credentials from
+    `credential_issued` and raises an alert when `gate_decision` allows a
+    `generated` credential.
 
-### Open / Pending Confirmation from D
+### Remaining (Phase 3/4 Joint Verification)
 
-- **Confirm Phase 2 additive Tier 0 optional `payload` keys in `common/EVENTS.md`:**
-
-| Event `type` | Additional optional `payload` keys emitted by Edge |
-| --- | --- |
-| `ssh_auth_attempt` | `hassh`, `client_version`, `offered_pubkey_fingerprints`, `likely_bot`, `is_returner` |
-| `ssh_command` | `mode` (`"exec"` \| `"shell"`), `interval_ms` |
-| `web_request` | `tls_fingerprint` (when `X-TLS-JA3`/`X-JA3-Fingerprint`/`X-JA4` header or TLS `ssl_object` is present) |
-| `session_started` | `hassh` (SSH) or `tls_fingerprint` (Web), `is_returner`, `likely_bot` |
-| `session_ended` | `likely_bot` (SSH) |
-
-- **Phase 3 joint verification:** run a live Redis → `observability/ingest.py`
-  (`sessions.db`) check alongside Edge's front-door red-team suite
-  (`edge/tests/test_redteam.py`).
+- Live Redis → `observability/ingest.py` (`sessions.db`) check alongside Edge's
+  front-door red-team suite (`edge/tests/test_redteam.py`).
 
 ---
 
 ## 2. Security C (`@El-basel`) — Byte-Identical Templates & Decoy Auth
 
-Reference: `decoy/app/routes.md`, `decoy/universe/company.json` (`07a275b`), and
-C's branch `feat/phase1-decoy` (`6fdd8b3`).
+Reference: `decoy/app/routes.md`, `decoy/app/app.py`, and
+`decoy/universe/company.json`.
 
-*(Resolved: `decoy/universe/company.json` `07a275b` now aligns `deploy`, `admin`,
-and `backup` with `edge/gate.yaml` and B's `golden-base`.)*
+### Resolved (Phase 0–2 Complete on `main`)
 
-### Delivered on `feat/phase1-decoy` (`6fdd8b3`, awaiting merge to `main`)
-
-- `decoy/app/templates/login.html` — static HTML (`username`/`password` inputs,
-  no CSRF/nonce/timestamp), referencing `/static/style.css` and `/static/logo.svg`.
-- `decoy/app/templates/404.html` — static HTML referencing `/static/style.css`
-  and `/static/logo.svg`.
-- `decoy/image/.env.template` — matches `alex-app01` with `{username}` and
-  `{password}` placeholders for Registry substitution.
-- `decoy/image/robots.txt` — exact `Disallow` rules (`/admin`, `/customers`,
-  `/orders`, `/invoices`), matching `edge/templates/robots.txt`.
-- `decoy/app/static/style.css` and `decoy/app/static/logo.svg` —
-  `edge/web_proxy.py` already supports pre-auth `/static/*` via `WEB_STATIC_DIR`.
-
-Once `feat/phase1-decoy` merges to `main`, A will replace the placeholder files in
-`edge/templates/` with C's files and wire the static assets so pre-auth and
-post-auth pages are byte-identical.
-
-### Still Open from C
-
-1. **Merge `feat/phase1-decoy` to `main`** (and notify A when `decoy/app/`
-   Flask routes are ready).
-2. **`POST /login` portal alignment:**
-   - Confirm seeded `admin` / `admin123` works on Flask `POST /login` when Edge
-     forwards the raw login POST after Gate passes.
-   - Confirm whether generated `deploy` credentials from `/.env` stay SSH-only
-     (per `company.json`'s `"no portal users row"`) or also authenticate on the
-     Flask portal (and if so, agree on a trusted header or lookup mechanism
-     since Flask's SQLite DB is read-only).
-3. **Confirm pre-auth protected prefixes:** before container allocation,
-   `edge/web_proxy.py` redirects `/` and `/customers*`, `/orders*`, `/invoices*`,
-   `/admin*`, `/logout` (`302 -> /login`) and returns `404` for unmatched paths.
+- **PR #19 (`feat/phase1-decoy`) & PR #26 (`feat/phase2-decoy`) merged.**
+- **Byte-identical assets synced into `edge/templates/`:**
+  - `decoy/app/templates/login.html` → `edge/templates/login.html`
+  - `decoy/app/templates/404.html` → `edge/templates/404.html`
+  - `decoy/image/.env.template` → `edge/templates/env.tmpl`
+  - `decoy/image/robots.txt` → `edge/templates/robots.txt`
+  - `decoy/app/static/style.css` → `edge/templates/static/style.css`
+  - `decoy/app/static/logo.svg` → `edge/templates/static/logo.svg`
+- **`edge/web_proxy.py` default `static_dir` updated** to serve the bundled
+  `edge/templates/static/` directory pre-auth with zero allocations. Byte parity
+  is enforced by `test_edge_templates_match_decoy_bytes` in
+  `edge/tests/test_web_proxy.py`.
+- **`POST /login` portal alignment confirmed:** in `decoy/app/app.py`, Flask
+  verifies passwords against the SQLite `users` table (`admin`/`admin123` works
+  on Flask; `deploy` remains SSH-only per `company.json`'s `"no portal users row"`).
+- **Pre-auth protected prefixes aligned:** `/`, `/customers*`, `/orders*`,
+  `/invoices*`, `/admin*`, and `/logout` redirect `302 -> /login`; unmatched
+  paths return `404`.
 
 *(Note for Phase 2 `plant_honeytoken`: generated credentials issued via
 `POST /credentials/issue` use username `deploy` and a 14-character
 `[A-Za-z0-9]` password; see `registry/API.md`.)*
 
+### Remaining (Phase 3/4 Joint Verification)
+
+- Live Web proxy → real Flask decoy container end-to-end check.
+
 ---
 
 ## 3. Security B (`@Toxkay`) — Controller Integration
 
-- **Resolved (Phase 1 `Q9` & `Q10`):** `PROXY_PUBLIC_KEY` SSH re-origination
-  and `DELETE /containers/{id}` → `POST /identities/{id}/expire` verified live
-  on `decoy-host` (`BACKEND=incus`).
+### Resolved (Phase 0–2 Complete on `main`)
 
-### Open Items Needed from B
+- **Phase 1 `Q9` & `Q10`:** `PROXY_PUBLIC_KEY` SSH re-origination and
+  `DELETE /containers/{id}` → `POST /identities/{id}/expire` verified live on
+  `decoy-host` (`BACKEND=incus`).
+- **Phase 2 `Q1` (`9158436`):** Controller `POST /allocate` now supports
+  optional `credentials: list[Credential]` for `deploy`, `admin`, and `backup`.
+  `edge/gate.py` (`HttpControllerAllocator` + `Gate.evaluate`) now forwards the
+  authenticated/generated credential on `POST /allocate` (covered by unit tests
+  in `edge/tests/test_gate.py`).
+- **Debian 12 `golden-base` `backup` user bug (`95b4fec`):** fixed in
+  `deploy/REBUILD.md` (`/home/backup` + `/bin/bash`, without `-m` on
+  `usermod`).
 
-1. **Debian 12 `golden-base` `backup` user bug:** Debian 12 ships a built-in
-   system user `backup` (`backup:x:34:34:backup:/var/backups:/usr/sbin/nologin`),
-   so `useradd -m -s /bin/bash backup` in `deploy/REBUILD.md` leaves `backup`
-   with home `/var/backups` and shell `/usr/sbin/nologin`, while
-   `incus_backend.py::_install_proxy_key` writes
-   `/home/backup/.ssh/authorized_keys` — causing second-hop SSH pubkey auth for
-   `backup` to fail (while `admin` and `deploy` succeed). Fix via
-   `usermod -d /home/backup -m -s /bin/bash backup` in `deploy/REBUILD.md`.
-2. **Phase 2 (`Q1`):** notify A once `POST /allocate` adds support for the
-   optional `credentials` list (`[{"username": "...", "password": "..."}]`) so
-   `HttpControllerAllocator` can pass per-session passwords at allocation.
+### Remaining (Phase 3/4 Joint Verification)
+
+- Live re-test of `Q1` per-session password injection and `backup` SSH login on
+  the rebuilt `golden-base` image.
 
 ---
 
 ## 4. AI (`@xelafares`) — Brain Health Endpoint (Phase 3)
 
-- `edge/brain_guard.py` (`BrainHealthMonitor`, configured via
-  `BRAIN_HEALTH_URL`) polls the Brain HTTP health endpoint and tears down active
-  sessions cleanly (`session_ended(reason="brain_error")`) after consecutive
-  failures.
-- **Open Item Needed from AI:** confirm the Brain HTTP health endpoint URL/path
-  (e.g. `GET /health` returning `200 OK`) once the Brain service is added to
-  `docker-compose.yml` (until then `BRAIN_HEALTH_URL` remains unset and the
-  guard stays inert).
+### Resolved (`55d4b4f`, PR #27 on `main`)
+
+- The `brain` service is in `docker-compose.yml` and exposes `GET /health` on
+  port `8100` (`BRAIN_HEALTH_URL=http://brain:8100/health`).
+
+### Remaining (Phase 3/4 Joint Verification)
+
+- Live `brain_error` teardown check with `edge/brain_guard.py` polling the
+  running `brain` container (`BRAIN_HEALTH_URL=http://brain:8100/health`).
