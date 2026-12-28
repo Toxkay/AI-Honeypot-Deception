@@ -248,3 +248,43 @@ def test_emit_llm_call_clamps_unknown_provider_source_to_valid_enum(monkeypatch)
     ev = Event.model_validate_json(captured[0])
     assert ev.payload["source"] in events.VALID_SOURCES
     assert ev.payload["error_kind"] == "provider_error"
+
+
+def test_default_redis_url_used_when_env_unset_and_reset_clears_it(monkeypatch):
+    urls_connected: list[str] = []
+    sent: list[tuple[str, dict[str, str]]] = []
+
+    class FakeClient:
+        def xadd(self, stream: str, fields: dict[str, str]) -> str:
+            sent.append((stream, fields))
+            return "1-0"
+
+        def close(self) -> None:
+            pass
+
+    def fake_from_url(url: str, **kwargs):
+        urls_connected.append(url)
+        return FakeClient()
+
+    import redis
+
+    monkeypatch.setattr(redis.Redis, "from_url", staticmethod(fake_from_url))
+    monkeypatch.setenv("LLM_PROVIDER", "stub")
+
+    events.set_default_redis_url("redis://localhost:6379/0")
+    llm.generate("profile_update", "test", AttackerProfile, session_id="s-default")
+    assert urls_connected == ["redis://localhost:6379/0"]
+    assert len(sent) == 1
+
+    # Explicit REDIS_URL env var overrides the default.
+    monkeypatch.setenv("REDIS_URL", "redis://override:6379/1")
+    llm.generate("profile_update", "test", AttackerProfile, session_id="s-override")
+    assert urls_connected == ["redis://localhost:6379/0", "redis://override:6379/1"]
+    assert len(sent) == 2
+
+    # reset_redis() clears the default back to silent no-op when REDIS_URL is unset.
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    events.reset_redis()
+    llm.generate("profile_update", "test", AttackerProfile, session_id="s-noop")
+    assert len(urls_connected) == 2
+    assert len(sent) == 2

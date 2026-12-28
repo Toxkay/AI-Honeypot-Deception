@@ -12,7 +12,7 @@ from collections import OrderedDict
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from brain.events import emit_llm_call
+from brain.events import classify_error_kind, emit_llm_call
 from brain.llm_stub import MODELS, TASKS
 from brain.llm_stub import generate as stub_generate
 
@@ -774,4 +774,14 @@ def generate(
         )
     except Exception as exc:  # noqa: BLE001 - generate must never raise
         logging.getLogger("brain.llm").warning("emit_llm_call failed: %s", exc)
+    if result["status"] != "ok" and result["source"] != "stub":
+        logging.getLogger("brain.llm").warning(
+            "llm %s %s (source=%s model=%s error_kind=%s latency_ms=%.1f)",
+            task,
+            result["status"],
+            result["source"],
+            result["model_id"],
+            classify_error_kind(result.get("error")),
+            result["latency_ms"],
+        )
     return result

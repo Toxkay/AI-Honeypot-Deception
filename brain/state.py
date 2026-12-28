@@ -130,6 +130,7 @@ class BrainEngine:
         self._session_to_identity: dict[str, str] = {}
         self._tokens: OrderedDict[str, tuple[str | None, str]] = OrderedDict()
         self._seen_honeytoken_events: OrderedDict[str, None] = OrderedDict()
+        self._ended_profiles: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     @property
     def active_session_count(self) -> int:
@@ -259,6 +260,16 @@ class BrainEngine:
                 identity_id = tok_ident
 
             state = self._get_or_create(identity_id, session_id)
+            if state.current_profile is None:
+                ended = self._ended_profiles.get(identity_id)
+                if ended is not None:
+                    state.current_profile = dict(ended["profile"])
+                    state.doors_seen.update(ended["doors_seen"])
+                    state.login_user = ended["login_user"]
+                    state.flagged_for_soc = bool(ended["flagged_for_soc"])
+                    # Treat the restored ended session as already attempted so only
+                    # unflagged honeytoken bypasses trigger a post-session action.
+                    state.last_action_attempt_count = 0
             if event.door in (Door.SSH, Door.WEB):
                 state.doors_seen.add(event.door.value)
             state.honeytoken_triggered = True
@@ -284,6 +295,8 @@ class BrainEngine:
                 if self._should_propose_action(state)
                 else None
             )
+            if state.flagged_for_soc and identity_id in self._ended_profiles:
+                self._ended_profiles[identity_id]["flagged_for_soc"] = True
             return BrainOutputs(
                 profile_message=profile_msg,
                 action_message=action_msg,
@@ -300,6 +313,18 @@ class BrainEngine:
                 if state is not None:
                     state.active_sessions.discard(event.session_id)
                     if not state.active_sessions:
+                        if state.current_profile is not None:
+                            _bounded_remember(
+                                self._ended_profiles,
+                                event.identity_id,
+                                {
+                                    "profile": dict(state.current_profile),
+                                    "doors_seen": set(state.doors_seen),
+                                    "login_user": state.login_user,
+                                    "flagged_for_soc": state.flagged_for_soc,
+                                },
+                                self.max_tracked_tokens,
+                            )
                         self._identities.pop(event.identity_id, None)
                     elif state.session_id == event.session_id:
                         state.session_id = next(iter(state.active_sessions))

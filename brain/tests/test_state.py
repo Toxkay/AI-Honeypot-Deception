@@ -586,3 +586,201 @@ def test_blank_unlabelled_events_do_not_consume_reasoning_budget():
     )
     assert non_blank.unlabelled_reasoning is not None
     assert engine.get_session("s1").reasoned_unlabelled_count == 1
+
+
+def test_honeytoken_used_after_session_ended_preserves_last_profile_without_overwriting(
+    monkeypatch,
+):
+    seen_prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        user_msg = body["messages"][1]["content"]
+        seen_prompts.append(user_msg)
+        if "action" in json.dumps(body.get("format", {})):
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "action": "flag_for_soc",
+                                "severity": "high",
+                                "rationale": "Stolen key used after disconnect.",
+                            }
+                        )
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "actor_type": "human",
+                            "goal": "credential_hunting",
+                            "target_keywords": ["aws"],
+                            "skill_level": "medium",
+                            "domain": "network",
+                            "environment": "linux_server",
+                            "confidence": 0.85,
+                        }
+                    )
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    orig_post = llm._http_post_json
+    monkeypatch.setattr(
+        llm,
+        "_http_post_json",
+        lambda url, payload, **kw: orig_post(
+            url, payload, **{**kw, "transport": transport}
+        ),
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+
+    engine = BrainEngine()
+    engine.process_event(
+        Event(
+            door=Door.SSH,
+            type=EventType.SESSION_STARTED,
+            session_id="s1",
+            identity_id="id1",
+            payload={"username": "deploy", "credential_kind": "generated"},
+        )
+    )
+    for i in range(3):
+        engine.process_event(
+            _labelled_event(
+                source_event_id=f"c-{i}",
+                rule_confidence=0.2,
+            )
+        )
+    engine.process_event(
+        Event(
+            door=Door.INTERNAL,
+            type=EventType.HONEYTOKEN_PLANTED,
+            session_id="s1",
+            identity_id="id1",
+            payload={"token_id": "tok-post-1", "kind": "aws_key", "path": "/opt/k"},
+        )
+    )
+    engine.process_event(
+        Event(
+            door=Door.SSH,
+            type=EventType.SESSION_ENDED,
+            session_id="s1",
+            identity_id="id1",
+            payload={"reason": "client_disconnect", "duration_s": 120},
+        )
+    )
+    assert engine.get_session("s1") is None
+
+    seen_prompts.clear()
+    out = engine.process_event(
+        Event(
+            event_id="cb-after-end-1",
+            door=Door.WEB,
+            type=EventType.HONEYTOKEN_USED,
+            session_id=None,
+            identity_id=None,
+            payload={
+                "token_id": "tok-post-1",
+                "source": "callback",
+                "src_ip": "1.2.3.4",
+            },
+        )
+    )
+    assert out.profile_message is None
+    assert out.action_message is not None
+    assert out.action_message.proposal.action.value == "flag_for_soc"
+    assert len(seen_prompts) == 1
+    assert '"credential_hunting"' in seen_prompts[0]
+    assert '"goal": "unknown"' not in seen_prompts[0]
+
+    # A second callback after already flagging must not re-flag even after eviction.
+    engine.process_event(
+        Event(
+            door=Door.SSH,
+            type=EventType.SESSION_ENDED,
+            session_id="s1",
+            identity_id="id1",
+            payload={"reason": "client_disconnect", "duration_s": 120},
+        )
+    )
+    out_repeat = engine.process_event(
+        Event(
+            event_id="cb-after-end-1b",
+            door=Door.WEB,
+            type=EventType.HONEYTOKEN_USED,
+            session_id=None,
+            identity_id=None,
+            payload={
+                "token_id": "tok-post-1",
+                "source": "callback",
+                "src_ip": "1.2.3.4",
+            },
+        )
+    )
+    assert out_repeat.profile_message is None
+    assert out_repeat.action_message is None
+
+    # Same flow when Ollama is down: does not emit an empty unknown profile.
+    llm.reset_runtime_state()
+    _fail_ollama(monkeypatch)
+    engine_down = BrainEngine()
+    engine_down.process_event(
+        Event(
+            door=Door.SSH,
+            type=EventType.SESSION_STARTED,
+            session_id="s2",
+            identity_id="id2",
+            payload={"username": "deploy", "credential_kind": "generated"},
+        )
+    )
+    for i in range(3):
+        engine_down.process_event(
+            _labelled_event(
+                session_id="s2",
+                identity_id="id2",
+                source_event_id=f"d-{i}",
+                rule_confidence=0.5,
+            )
+        )
+    engine_down.process_event(
+        Event(
+            door=Door.INTERNAL,
+            type=EventType.HONEYTOKEN_PLANTED,
+            session_id="s2",
+            identity_id="id2",
+            payload={"token_id": "tok-post-2", "kind": "aws_key", "path": "/opt/k"},
+        )
+    )
+    engine_down.process_event(
+        Event(
+            door=Door.SSH,
+            type=EventType.SESSION_ENDED,
+            session_id="s2",
+            identity_id="id2",
+            payload={"reason": "client_disconnect", "duration_s": 120},
+        )
+    )
+    out_down = engine_down.process_event(
+        Event(
+            event_id="cb-after-end-2",
+            door=Door.WEB,
+            type=EventType.HONEYTOKEN_USED,
+            session_id=None,
+            identity_id=None,
+            payload={
+                "token_id": "tok-post-2",
+                "source": "callback",
+                "src_ip": "1.2.3.4",
+            },
+        )
+    )
+    assert out_down.profile_message is None
+    assert out_down.action_message is None

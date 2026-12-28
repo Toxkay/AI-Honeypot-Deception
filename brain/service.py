@@ -22,6 +22,7 @@ import redis
 import uvicorn
 from pydantic import ValidationError
 
+from brain import events
 from brain.api import create_app
 from brain.state import BrainEngine, BrainOutputs
 from common.events import Event
@@ -64,8 +65,23 @@ def handle_message(
     outputs = engine.process_event(event)
     if outputs.profile_message is not None:
         r.xadd(profiles_stream, {"data": outputs.profile_message.model_dump_json()})
+        p = outputs.profile_message.profile
+        log.info(
+            "published profile: session=%s goal=%s confidence=%.2f events=%d",
+            outputs.profile_message.session_id,
+            p.goal.value,
+            p.confidence,
+            p.events_seen,
+        )
     if outputs.action_message is not None:
         r.xadd(actions_stream, {"data": outputs.action_message.model_dump_json()})
+        prop = outputs.action_message.proposal
+        log.info(
+            "published action: session=%s action=%s severity=%s",
+            outputs.action_message.session_id,
+            prop.action.value,
+            prop.severity.value if prop.severity else "none",
+        )
     return outputs
 
 
@@ -214,6 +230,7 @@ def create_service_app(redis_url: str | None = None):
 
     @asynccontextmanager
     async def lifespan(_app):
+        events.set_default_redis_url(url)
         worker = threading.Thread(
             target=_consumer_worker,
             args=(url, stop_event, health_state),
@@ -227,6 +244,7 @@ def create_service_app(redis_url: str | None = None):
         finally:
             stop_event.set()
             worker.join(timeout=5.0)
+            events.reset_redis()
 
     return create_app(lifespan=lifespan, health_check=is_healthy)
 

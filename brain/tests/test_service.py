@@ -396,3 +396,17 @@ def test_generate_artifact_validates_login_user_and_strips_table_max_pks(monkeyp
     resp = client.post("/generate-artifact", json=req)
     assert resp.status_code == 200
     assert "table_max_pks" not in json.dumps(seen_prompt["body"])
+
+
+def test_create_service_app_wires_and_resets_default_redis_url(monkeypatch):
+    from brain import events, service
+
+    monkeypatch.setattr(service, "_consumer_worker", lambda *args, **kwargs: None)
+    app = service.create_service_app(redis_url="redis://example:6379/0")
+    events.reset_redis()
+    assert events._default_redis_url is None
+
+    with TestClient(app):
+        assert events._default_redis_url == "redis://example:6379/0"
+
+    assert events._default_redis_url is None
