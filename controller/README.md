@@ -225,6 +225,8 @@ sudo ls /var/lib/decoy-evidence/
 sudo grep -E 'proof.txt|notes.txt' /var/lib/decoy-evidence/$CID.diff.json
 ```
 
+For an emergency teardown bypassing the API, use `./deploy/kill_switch.sh <decoy-xxxxxxxx>` or `./deploy/kill_switch.sh --all`. It runs `incus delete -f` directly, so it **skips saving the diff** (evidence for a killed session is lost), and `--all` also deletes warm pool containers (which the controller refills automatically).
+
 ### 2-hour backstop (Incus)
 
 The controller destroys any allocated container older than `MAX_SESSION_SECONDS` (default 7200) on its own, without any API call. A thread checks every 60 seconds. It also retries destroys that failed earlier (containers stuck in `destroying`). The allocation time is stored on the container, so this survives a controller restart.
