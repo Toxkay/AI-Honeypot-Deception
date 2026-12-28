@@ -47,6 +47,7 @@ from registry.policy import load_gate_policy
 logger = logging.getLogger(__name__)
 
 DEFAULT_TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+DEFAULT_STATIC_DIR = DEFAULT_TEMPLATES_DIR / "static"
 VISITOR_COOKIE_NAME = "vessara_vid"
 SESSION_COOKIE_NAME = "vessara_edge_sid"
 DEFAULT_SERVER_HEADER = "nginx/1.22.1"
@@ -101,7 +102,7 @@ class WebProxyConfig:
     host: str = "0.0.0.0"
     port: int = 8080
     templates_dir: Path = DEFAULT_TEMPLATES_DIR
-    static_dir: Path | None = None
+    static_dir: Path | None = DEFAULT_STATIC_DIR
     container_http_port: int = 80
     server_header: str = DEFAULT_SERVER_HEADER
     upstream_timeout_s: float = 10.0
@@ -935,7 +936,7 @@ def main() -> None:
         host=os.getenv("WEB_PROXY_HOST", "0.0.0.0"),
         port=int(os.getenv("WEB_PROXY_PORT", "8080")),
         templates_dir=Path(os.getenv("WEB_TEMPLATES_DIR", str(DEFAULT_TEMPLATES_DIR))),
-        static_dir=Path(static_env) if static_env else None,
+        static_dir=Path(static_env) if static_env else DEFAULT_STATIC_DIR,
         container_http_port=int(os.getenv("CONTAINER_HTTP_PORT", "80")),
         server_header=os.getenv("WEB_SERVER_HEADER", DEFAULT_SERVER_HEADER),
         brain_health_url=os.getenv("BRAIN_HEALTH_URL"),

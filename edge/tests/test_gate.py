@@ -1,14 +1,17 @@
 """Unit tests for edge/gate.py."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 from fastapi.testclient import TestClient
 
 from controller.app.backends.docker_backend import DockerBackend
 from controller.app.main import create_app as create_controller_app
 from controller.tests.fakes import FakeClient
 from edge.gate import (
+    AllocateCredential,
     AllocationResult,
     Gate,
     HttpControllerAllocator,
@@ -276,3 +279,116 @@ def test_http_allocate_destroy_and_registry_expire_end_to_end(tmp_path: Path) ->
         assert teardown_again.destroyed is True
         assert teardown_again.diff_saved is False
         assert teardown_again.expired_count == 0
+
+
+def test_http_controller_allocator_q1_credentials_payload() -> None:
+    """Verify HttpControllerAllocator sends credentials when provided and omits when None."""
+    seen: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "container_id": "decoy-00000001",
+                "ip": "10.77.0.2",
+                "ssh_port": 22,
+                "reused": False,
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(base_url="http://controller.test", transport=transport) as client:
+        allocator = HttpControllerAllocator(client=client)
+        allocator("id-no-creds")
+        cred = AllocateCredential(username="deploy", password="secret-password-1")
+        assert "secret-password-1" not in repr(cred)
+        allocator("id-with-creds", credentials=[cred])
+
+    assert seen == [
+        {"identity_id": "id-no-creds"},
+        {
+            "identity_id": "id-with-creds",
+            "credentials": [{"username": "deploy", "password": "secret-password-1"}],
+        },
+    ]
+
+
+def test_gate_passes_q1_credentials_to_allocator_and_keeps_legacy_compat(
+    tmp_path: Path,
+) -> None:
+    """Gate forwards generated and bait_fixed credentials to POST /allocate."""
+    seen: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content.decode("utf-8")))
+        idx = len(seen)
+        return httpx.Response(
+            200,
+            json={
+                "container_id": f"decoy-{idx:08x}",
+                "ip": f"10.77.0.{10 + idx}",
+                "ssh_port": 22,
+                "reused": False,
+            },
+        )
+
+    policy = load_gate_policy()
+    store = RegistryStore(tmp_path / "registry.db", policy)
+    transport = httpx.MockTransport(handler)
+    try:
+        with httpx.Client(
+            base_url="http://controller.test", transport=transport
+        ) as client:
+            allocator = HttpControllerAllocator(client=client)
+            gate = Gate(
+                policy=policy,
+                auth_check=store.check_auth,
+                allocator=allocator,
+            )
+
+            # Failed login never calls allocator
+            bad = check_gate(gate, "admin", "wrong", "ssh", "198.51.100.30")
+            assert bad.allowed is False
+            assert seen == []
+
+            # Generated /.env credential is passed to POST /allocate
+            issued = store.issue_credential(
+                IssueCredentialRequest(visitor_key="v-q1", source_ip="198.51.100.30")
+            )
+            gen = check_gate(
+                gate, issued.username, issued.password, "ssh", "198.51.100.30"
+            )
+            assert gen.allowed is True
+            assert gen.kind == "generated"
+
+            # bait_fixed credential is also passed to POST /allocate
+            bait = check_gate(gate, "backup", "backup", "ssh", "198.51.100.31")
+            assert bait.allowed is True
+            assert bait.kind == "bait_fixed"
+
+        assert seen == [
+            {
+                "identity_id": issued.identity_id,
+                "credentials": [
+                    {"username": issued.username, "password": issued.password}
+                ],
+            },
+            {
+                "identity_id": bait.identity_id,
+                "credentials": [{"username": "backup", "password": "backup"}],
+            },
+        ]
+
+        # Legacy 1-arg allocator continues to work seamlessly
+        legacy_spy = SpyAllocator()
+        legacy_gate = Gate(
+            policy=policy,
+            auth_check=store.check_auth,
+            allocator=legacy_spy,
+        )
+        legacy = check_gate(legacy_gate, "admin", "admin123", "ssh", "198.51.100.32")
+        assert legacy.allowed is True
+        assert legacy_spy.calls == [legacy.identity_id]
+    finally:
+        store.close()
