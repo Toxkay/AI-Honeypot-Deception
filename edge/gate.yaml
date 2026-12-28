@@ -25,7 +25,7 @@ bait_fixed:
 
 generated_credentials:
   username: deploy
-  doors: [ssh, web]
+  doors: [ssh]
   password_length: 14
   unused_ttl_s: 86400   # 24 hours if never used
   links_identity: true

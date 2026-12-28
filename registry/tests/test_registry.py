@@ -102,22 +102,33 @@ def test_generated_credential_links_web_and_ssh(tmp_path: Path) -> None:
             json={"visitor_key": "cookie-1", "source_ip": "198.51.100.5"},
         ).json()
 
-        for door in ("ssh", "web"):
-            check = client.post(
-                "/auth/check",
-                json={
-                    "username": issued["username"],
-                    "password": issued["password"],
-                    "door": door,
-                    "source_ip": "198.51.100.5",
-                },
-            )
-            assert check.status_code == 200
-            body = check.json()
-            assert body["allowed"] is True
-            assert body["kind"] == "generated"
-            assert body["links_identity"] is True
-            assert body["identity_id"] == issued["identity_id"]
+        ssh_check = client.post(
+            "/auth/check",
+            json={
+                "username": issued["username"],
+                "password": issued["password"],
+                "door": "ssh",
+                "source_ip": "198.51.100.5",
+            },
+        )
+        assert ssh_check.status_code == 200
+        body = ssh_check.json()
+        assert body["allowed"] is True
+        assert body["kind"] == "generated"
+        assert body["links_identity"] is True
+        assert body["identity_id"] == issued["identity_id"]
+
+        web_check = client.post(
+            "/auth/check",
+            json={
+                "username": issued["username"],
+                "password": issued["password"],
+                "door": "web",
+                "source_ip": "198.51.100.5",
+            },
+        )
+        assert web_check.status_code == 200
+        assert web_check.json()["allowed"] is False
 
 
 def test_root_is_always_denied_and_bait_fixed_never_merges(tmp_path: Path) -> None:

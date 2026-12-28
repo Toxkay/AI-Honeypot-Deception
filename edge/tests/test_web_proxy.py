@@ -17,6 +17,7 @@ from edge.web_proxy import (
     WebProxyConfig,
     build_web_app,
 )
+from registry.models import AuthCheckRequest
 from registry.policy import load_gate_policy
 from registry.store import RegistryStore
 
@@ -656,6 +657,38 @@ def test_web_proxy_records_tls_signals_and_flags_returner_on_login(
                         "User-Agent": "ReturnerTest/1.0",
                     },
                     allow_redirects=False,
+                ) as deploy_login_resp:
+                    assert deploy_login_resp.status == 401
+                    assert SESSION_COOKIE_NAME not in deploy_login_resp.cookies
+                assert controller.allocate_calls == []
+
+                # Generated deploy credential still works on SSH and retains /.env signals
+                ssh_auth = store.check_auth(
+                    AuthCheckRequest(
+                        username="deploy",
+                        password=password,
+                        door="ssh",
+                        source_ip="127.0.0.1",
+                    )
+                )
+                assert ssh_auth.allowed is True
+                assert ssh_auth.is_returner is True
+                deploy_ident = store.get_identity(ssh_auth.identity_id)
+                assert deploy_ident is not None
+                deploy_signals = {
+                    (s.signal_kind, s.signal_value) for s in deploy_ident.signals
+                }
+                assert ("tls_fingerprint", "ja3-demo-fp") in deploy_signals
+                assert ("user_agent", "ReturnerTest/1.0") in deploy_signals
+
+                async with client.post(
+                    f"{base}/login",
+                    data={"username": "admin", "password": "admin123"},
+                    headers={
+                        "X-TLS-JA3": "ja3-demo-fp",
+                        "User-Agent": "ReturnerTest/1.0",
+                    },
+                    allow_redirects=False,
                 ) as login_resp:
                     assert login_resp.status == 302
         finally:
@@ -667,7 +700,6 @@ def test_web_proxy_records_tls_signals_and_flags_returner_on_login(
         started = [e for e in publisher.events if e.type == EventType.SESSION_STARTED]
         assert len(started) == 1
         assert started[0].payload["tls_fingerprint"] == "ja3-demo-fp"
-        assert started[0].payload["is_returner"] is True
 
         ident = store.get_identity(started[0].identity_id)
         assert ident is not None
@@ -729,6 +761,72 @@ def test_default_web_proxy_serves_bundled_static_assets_preauth(tmp_path: Path) 
             assert controller.allocate_calls == []
         finally:
             await proxy_runner.cleanup()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
+def test_web_login_upstream_401_does_not_persist_session_or_cookie(
+    tmp_path: Path,
+) -> None:
+    """Upstream >= 400 on POST /login must not set session cookie or leak container."""
+    policy = load_gate_policy()
+    store = RegistryStore(tmp_path / "registry.db", policy)
+    publisher = AsyncInMemoryEventPublisher()
+
+    async def reject_login(_: web.Request) -> web.Response:
+        return web.Response(status=401, text="Unauthorized")
+
+    async def scenario() -> None:
+        upstream_app = web.Application()
+        upstream_app.router.add_post("/login", reject_login)
+        upstream_runner = web.AppRunner(upstream_app)
+        await upstream_runner.setup()
+        upstream_site = web.TCPSite(upstream_runner, "127.0.0.1", 0)
+        await upstream_site.start()
+        upstream_port = int(upstream_site._server.sockets[0].getsockname()[1])
+
+        controller = SpyController(http_port=upstream_port)
+        gate = Gate(
+            policy=policy,
+            auth_check=store.check_auth,
+            allocator=controller.allocate,
+            destroyer=controller.destroy,
+            expire_identity=store.expire_identity,
+        )
+        proxy_runner, proxy_port = await _start_edge_web(
+            gate,
+            store,
+            WebProxyConfig(container_http_port=upstream_port),
+            publisher,
+        )
+        base = f"http://127.0.0.1:{proxy_port}"
+        try:
+            async with ClientSession(cookie_jar=CookieJar(unsafe=True)) as client:
+                async with client.post(
+                    f"{base}/login",
+                    data={"username": "admin", "password": "admin123"},
+                    allow_redirects=False,
+                ) as login_resp:
+                    assert login_resp.status == 401
+                    assert SESSION_COOKIE_NAME not in login_resp.cookies
+
+                async with client.get(
+                    f"{base}/customers", allow_redirects=False
+                ) as cust_resp:
+                    assert cust_resp.status == 302
+                    assert cust_resp.headers["Location"] == "/login"
+
+            assert len(controller.allocate_calls) == 1
+            assert len(controller.destroy_calls) == 1
+            assert not any(
+                e.type == EventType.SESSION_STARTED for e in publisher.events
+            )
+        finally:
+            await proxy_runner.cleanup()
+            await upstream_runner.cleanup()
 
     try:
         asyncio.run(scenario())

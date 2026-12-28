@@ -478,7 +478,6 @@ async def start_ssh_proxy(
                     payload={
                         "src_ip": source_ip,
                         "username": username,
-                        "password": password,
                         "allowed": allowed,
                         "reason": reason,
                         "credential_kind": decision.kind,
