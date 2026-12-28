@@ -666,9 +666,6 @@ def build_web_app(
                 if cfg.hard_cap_override_s is not None
                 else (decision.hard_cap_s or 1800)
             )
-            gate.register_session(
-                sid, source_ip, decision.identity_id, decision.container.container_id
-            )
             session = _WebSession(
                 session_id=sid,
                 identity_id=decision.identity_id,
@@ -679,26 +676,7 @@ def build_web_app(
                 idle_timeout_s=idle_s,
                 hard_cap_s=hard_s,
             )
-            sessions[sid] = session
             new_session = True
-            await safe_publish(
-                publisher,
-                Event(
-                    session_id=sid,
-                    identity_id=decision.identity_id,
-                    door=Door.WEB,
-                    type=EventType.SESSION_STARTED,
-                    payload={
-                        "src_ip": source_ip,
-                        "username": username,
-                        "credential_kind": decision.kind,
-                        "container_id": decision.container.container_id,
-                        "tls_fingerprint": tier0.tls_fingerprint,
-                        "is_returner": decision.is_returner,
-                        "likely_bot": timing.likely_bot,
-                    },
-                ),
-            )
 
         try:
             resp = await _forward_to_container(request, session, raw_body, source_ip)
@@ -708,11 +686,25 @@ def build_web_app(
                 session.container.container_id,
                 exc,
             )
-            if new_session:
-                sessions.pop(session.session_id, None)
-                await _teardown_web_session(
-                    session, gate, publisher=publisher, reason="proxy_error"
-                )
+            if new_session and not session.container.reused:
+                try:
+                    await asyncio.to_thread(
+                        gate.end_session,
+                        session.session_id,
+                        session.container.container_id,
+                        session.identity_id,
+                    )
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                ) as cleanup_exc:
+                    logger.warning(
+                        "Failed to clean up container %s after login forward error: %s",
+                        session.container.container_id,
+                        cleanup_exc,
+                    )
             resp = _response_with_server_header(
                 cfg.server_header,
                 status=502,
@@ -730,7 +722,65 @@ def build_web_app(
             )
             return resp
 
+        if new_session and resp.status >= 400:
+            if not session.container.reused:
+                try:
+                    await asyncio.to_thread(
+                        gate.end_session,
+                        session.session_id,
+                        session.container.container_id,
+                        session.identity_id,
+                    )
+                except (
+                    httpx.HTTPError,
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                ) as cleanup_exc:
+                    logger.warning(
+                        "Failed to clean up container %s after rejected login (%s): %s",
+                        session.container.container_id,
+                        resp.status,
+                        cleanup_exc,
+                    )
+            await _emit_web_request(
+                request,
+                status_code=resp.status,
+                source_ip=source_ip,
+                proxied=True,
+                session_id=None,
+                identity_id=session.identity_id,
+                redirect_location=resp.headers.get("Location"),
+                extra={"gate_allowed": True, "gate_reason": gate_reason},
+            )
+            return resp
+
         if new_session:
+            gate.register_session(
+                session.session_id,
+                source_ip,
+                session.identity_id,
+                session.container.container_id,
+            )
+            sessions[session.session_id] = session
+            await safe_publish(
+                publisher,
+                Event(
+                    session_id=session.session_id,
+                    identity_id=session.identity_id,
+                    door=Door.WEB,
+                    type=EventType.SESSION_STARTED,
+                    payload={
+                        "src_ip": source_ip,
+                        "username": username,
+                        "credential_kind": decision.kind,
+                        "container_id": session.container.container_id,
+                        "tls_fingerprint": tier0.tls_fingerprint,
+                        "is_returner": decision.is_returner,
+                        "likely_bot": timing.likely_bot,
+                    },
+                ),
+            )
             resp.set_cookie(
                 SESSION_COOKIE_NAME,
                 session.session_id,

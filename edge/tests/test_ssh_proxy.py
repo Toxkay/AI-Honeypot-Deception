@@ -681,6 +681,7 @@ def test_ssh_proxy_captures_hassh_and_offered_pubkey_merges_returner(
             e for e in publisher.events if e.type == EventType.SSH_AUTH_ATTEMPT
         ]
         assert len(auth_events) == 2
+        assert all("password" not in e.payload for e in auth_events)
         assert auth_events[0].identity_id is not None
         assert auth_events[1].identity_id == auth_events[0].identity_id
         assert len(auth_events[0].payload["hassh"]) == 32

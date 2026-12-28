@@ -29,7 +29,7 @@ class GeneratedCredentialConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     username: str = Field(default="deploy", min_length=1)
-    doors: list[DoorName] = Field(default_factory=lambda: ["ssh", "web"], min_length=1)
+    doors: list[DoorName] = Field(default_factory=lambda: ["ssh"], min_length=1)
     password_length: int = Field(default=14, ge=8, le=64)
     unused_ttl_s: int = Field(default=86400, ge=60)
     links_identity: bool = True
