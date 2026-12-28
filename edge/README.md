@@ -6,7 +6,7 @@ work together with Security B's `BACKEND=incus` controller inside `decoy-host`.
 
 *(For the initial KVM/libvirt Ubuntu 24.04 VM setup and ZFS/Incus baseline, see
 `edge/docs/INCUS_DEV_SETUP.md`. Additional architecture/spike/request notes
-live in `edge/CONTRACTS.md`, `edge/docs/SPIKE.md`, and `edge/docs/REQUESTS.md`.)*
+live in `edge/CONTRACTS.md`, `edge/docs/SPIKE.md`, and `handoffs/sonosy.md`.)*
 
 ---
 
