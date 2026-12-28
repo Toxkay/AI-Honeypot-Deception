@@ -676,3 +676,61 @@ def test_web_proxy_records_tls_signals_and_flags_returner_on_login(
         assert ("user_agent", "ReturnerTest/1.0") in signal_pairs
     finally:
         store.close()
+
+
+def test_edge_templates_match_decoy_bytes() -> None:
+    """Ensure Edge pre-auth templates and static assets are byte-identical to decoy/."""
+    repo_root = Path(__file__).resolve().parents[2]
+    pairs = [
+        ("edge/templates/login.html", "decoy/app/templates/login.html"),
+        ("edge/templates/404.html", "decoy/app/templates/404.html"),
+        ("edge/templates/env.tmpl", "decoy/image/.env.template"),
+        ("edge/templates/robots.txt", "decoy/image/robots.txt"),
+        ("edge/templates/static/style.css", "decoy/app/static/style.css"),
+        ("edge/templates/static/logo.svg", "decoy/app/static/logo.svg"),
+    ]
+    for edge_rel, decoy_rel in pairs:
+        assert (repo_root / edge_rel).read_bytes() == (
+            repo_root / decoy_rel
+        ).read_bytes(), f"{edge_rel} drifted from {decoy_rel}"
+
+
+def test_default_web_proxy_serves_bundled_static_assets_preauth(tmp_path: Path) -> None:
+    """Default WebProxyConfig serves /static/style.css and /static/logo.svg pre-auth."""
+    policy = load_gate_policy()
+    store = RegistryStore(tmp_path / "registry.db", policy)
+    publisher = AsyncInMemoryEventPublisher()
+    controller = SpyController()
+    gate = Gate(
+        policy=policy,
+        auth_check=store.check_auth,
+        allocator=controller.allocate,
+        destroyer=controller.destroy,
+        expire_identity=store.expire_identity,
+    )
+
+    async def scenario() -> None:
+        proxy_runner, proxy_port = await _start_edge_web(
+            gate, store, WebProxyConfig(), publisher
+        )
+        base = f"http://127.0.0.1:{proxy_port}"
+        try:
+            async with ClientSession() as client:
+                async with client.get(f"{base}/static/style.css") as r:
+                    assert r.status == 200
+                    assert r.content_type == "text/css"
+                    assert r.headers["Server"] == DEFAULT_SERVER_HEADER
+
+                async with client.get(f"{base}/static/logo.svg") as r:
+                    assert r.status == 200
+                    assert r.content_type == "image/svg+xml"
+                    assert r.headers["Server"] == DEFAULT_SERVER_HEADER
+
+            assert controller.allocate_calls == []
+        finally:
+            await proxy_runner.cleanup()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        store.close()
