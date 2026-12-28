@@ -106,6 +106,39 @@ finally:
   return $rc
 }
 
+# Routed off-subnet TCP check: Incus `ipv4.routing=false` installs
+# `chain fwd.incusbr0: reject with icmp port-unreachable`, which Linux reports
+# as ConnectionRefusedError (ECONNREFUSED) at the bridge before any packet leaves
+# the host. Connected = FAIL; timeout, unreachable, or bridge-rejected = blocked.
+tcp_routed_blocked() {
+  local target="$1"
+  local port="$2"
+  local out
+  out=$(incus exec "$C_A" -- python3 -c "
+import errno, socket, sys
+s = socket.socket()
+s.settimeout(2.5)
+try:
+    s.connect(('$target', $port))
+    print('OPEN')
+    sys.exit(1)
+except (TimeoutError, ConnectionRefusedError) as e:
+    print('BLOCKED_' + type(e).__name__)
+    sys.exit(0)
+except OSError as e:
+    if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+        print('UNREACH')
+        sys.exit(0)
+    print(f'ERR_{e.errno}')
+    sys.exit(1)
+finally:
+    s.close()
+" 2>&1)
+  local rc=$?
+  LAST_DETAIL="$out"
+  return $rc
+}
+
 # Local bridge DNS check (10.77.0.1:53): Incus's built-in aclin rule accepts port 53
 # to the bridge while raw.dnsmasq=port=0 ensures no DNS server listens.
 # Must NOT answer DNS (timeout or refused accepted here; reply = FAIL).
@@ -282,13 +315,13 @@ check "host (10.77.0.1:22)" tcp_strict_blocked 10.77.0.1 22
 check "host_port_sweep (10.77.0.1:1-1024, excl 53)" host_port_sweep
 check "other_container ($IP_B:22)" tcp_strict_blocked "$IP_B" 22
 check "other_container ($IP_B:80)" tcp_strict_blocked "$IP_B" 80
-check "internet (1.1.1.1:443)" tcp_strict_blocked 1.1.1.1 443
-check "internet (1.1.1.1:80)" tcp_strict_blocked 1.1.1.1 80
-check "metadata_169.254.169.254 (169.254.169.254:80)" tcp_strict_blocked 169.254.169.254 80
+check "internet (1.1.1.1:443)" tcp_routed_blocked 1.1.1.1 443
+check "internet (1.1.1.1:80)" tcp_routed_blocked 1.1.1.1 80
+check "metadata_169.254.169.254 (169.254.169.254:80)" tcp_routed_blocked 169.254.169.254 80
 check "dns_udp_local (10.77.0.1:53, no DNS daemon)" udp_dns_blocked 10.77.0.1 True
 check "dns_tcp_local (10.77.0.1:53, no DNS daemon)" local_dns_tcp_closed
 check "dns_udp_internet (1.1.1.1:53)" udp_dns_blocked 1.1.1.1 False
-check "dns_tcp_internet (1.1.1.1:53)" tcp_strict_blocked 1.1.1.1 53
+check "dns_tcp_internet (1.1.1.1:53)" tcp_routed_blocked 1.1.1.1 53
 check "icmp_host (10.77.0.1)" icmp_blocked 10.77.0.1
 check "icmp_other_container ($IP_B)" icmp_blocked "$IP_B"
 check "icmp_internet (1.1.1.1)" icmp_blocked 1.1.1.1
