@@ -67,6 +67,22 @@ services:
       - "127.0.0.1:8200:8000"
     volumes:
       - sessions-data:/data
-       
+
+  brain:
+    build:
+      context: .
+      dockerfile: brain/Dockerfile
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      LLM_PROVIDER: ${LLM_PROVIDER:-stub}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - redis
+    ports:
+      - "127.0.0.1:8100:8100"
+
 volumes:
   sessions-data:
