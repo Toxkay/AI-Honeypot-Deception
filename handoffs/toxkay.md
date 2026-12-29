@@ -8,6 +8,14 @@ Status: **Phase 2 complete** (`backend.md` v0.5, 150/150 Linux tests passing, 20
 
 ## Updates & Handoffs
 
+### Phase 3 Task 1 — Locked Decisions (2026-12-29)
+- **Session timeouts aligned with `edge/gate.yaml`:**
+  - `idle_timeout_s: 900` (15 min)
+  - `hard_cap_s: 7200` (2 hr — matches controller `MAX_SESSION_SECONDS=7200` backstop)
+  - `bait_fixed_hard_cap_s: 1800` (30 min)
+  - `max_containers: 2` (matches controller `MAX_CONTAINERS=2`)
+- **Manual kill switch:** Included in the base build as `deploy/kill_switch.sh` (`<decoy-xxxxxxxx>` or `--all`, wraps `incus delete -f`, documented in `controller/README.md`).
+
 ### For A — Sonosy (`edge/`, `registry/`)
 - **`golden-base` rebuilt & republished (`7afc3cd5b2b6`)** with C's real Flask portal on Gunicorn, seeded `portal.db` + `sync_status.json`, all 16 `rootfs_manifest.json` files, and the fixed `backup` user (`/home/backup`, `/bin/bash`, `/var/backups` intact).
 - **`deploy/REBUILD.md` updated** with the safe `backup` user setup (no `usermod -m`), real portal steps, Gunicorn `portal.service`, `</dev/null` fix for `incus exec` loops, and Ubuntu 26.04 / kernel 7.0+ AppArmor sysctl note (`kernel.apparmor_restrict_unprivileged_unconfined=0`).
