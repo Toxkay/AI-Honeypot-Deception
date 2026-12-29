@@ -306,6 +306,8 @@ def _build_users(
     admin_password: str,
     last_sync_dt: datetime,
     rng: random.Random,
+    *,
+    skip_password_hashing: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     dept_names = {d["code"]: d["name"] for d in company["departments"]}
     users: list[dict[str, Any]] = []
@@ -325,6 +327,12 @@ def _build_users(
         )
         # Staff passwords are unknown random secrets; never stored or logged.
         random_secret = rng.randbytes(32).hex()
+        if skip_password_hashing:
+            # Draw the exact same 16-byte salt as hash_password() to preserve PRNG parity.
+            rng.randbytes(16)
+            password_hash = ""
+        else:
+            password_hash = hash_password(random_secret, rng)
         users.append(
             {
                 "id": idx,
@@ -336,7 +344,7 @@ def _build_users(
                 "site_code": member["site"],
                 "is_active": 1,
                 "is_admin": 0,
-                "password_hash": hash_password(random_secret, rng),
+                "password_hash": password_hash,
                 "created_at": format_iso_utc(created_dt),
                 "last_login_at": last_login_at,
                 "_created_dt": created_dt,
@@ -360,6 +368,11 @@ def _build_users(
         max(admin_created_dt, last_sync_dt - timedelta(days=7)),
         last_sync_dt,
     )
+    if skip_password_hashing:
+        rng.randbytes(16)
+        admin_password_hash = ""
+    else:
+        admin_password_hash = hash_password(admin_password, rng)
     users.append(
         {
             "id": len(users) + 1,
@@ -371,7 +384,7 @@ def _build_users(
             "site_code": "alex",
             "is_active": 1,
             "is_admin": 1,
-            "password_hash": hash_password(admin_password, rng),
+            "password_hash": admin_password_hash,
             "created_at": format_iso_utc(admin_created_dt),
             "last_login_at": format_iso_utc(admin_login_dt),
             "_created_dt": admin_created_dt,
@@ -1080,6 +1093,44 @@ def _build_manifest(
         ],
         "audit_log_max_ts": audit_log[-1]["ts"],
     }
+
+
+def build_seed_manifest(
+    *,
+    company_path: Path = DEFAULT_COMPANY_PATH,
+    last_sync_at: str | None = None,
+) -> dict[str, Any]:
+    """Build the deterministic seed manifest in memory without disk I/O or PBKDF2 hashing.
+
+    Advances the PRNG in exact lockstep with :func:`build_seed` so the returned
+    manifest dictionary is 100% equal to ``build_seed(...)``.
+    """
+    company = json.loads(company_path.read_text(encoding="utf-8"))
+
+    sync_at = last_sync_at or f"{company['generated_at']}T06:00:00Z"
+    last_sync_dt = parse_iso_utc(sync_at)
+    canonical_sync_at = format_iso_utc(last_sync_dt)
+
+    rng = random.Random(int(company["seed"]))
+
+    users, staff_id_map = _build_users(
+        company,
+        "",
+        last_sync_dt,
+        rng,
+        skip_password_hashing=True,
+    )
+    customers = _build_customers(company, last_sync_dt, rng)
+    orders = _build_orders(company, customers, users, last_sync_dt, rng)
+    invoices = _build_invoices(company, orders, last_sync_dt, rng)
+    api_keys = _build_api_keys(company, staff_id_map, last_sync_dt, rng)
+    audit_log = _build_audit_log(
+        company, users, customers, orders, invoices, api_keys, last_sync_dt, rng
+    )
+    sync_status = _build_sync_status(company, canonical_sync_at)
+    return _build_manifest(
+        company, sync_status, users, customers, orders, invoices, api_keys, audit_log
+    )
 
 
 def build_seed(

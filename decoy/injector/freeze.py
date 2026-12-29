@@ -313,6 +313,15 @@ def is_file_path_frozen(
             if norm.endswith(f"/{clean_suffix}"):
                 return True, f"relative path suffix already read: {clean_suffix}"
 
+    if norm.startswith("/var/www/") and freeze_state.frozen_web_paths:
+        candidates: list[str] = []
+        if norm.startswith("/var/www/html/"):
+            candidates.append(posixpath.normpath(norm[len("/var/www/html") :]))
+        candidates.append(posixpath.normpath(norm[len("/var/www") :]))
+        for web_path in candidates:
+            if web_path in freeze_state.frozen_web_paths:
+                return True, f"web path already observed as 404: {web_path}"
+
     return False, None
 
 
