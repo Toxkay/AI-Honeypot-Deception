@@ -225,7 +225,7 @@ sudo ls /var/lib/decoy-evidence/
 sudo grep -E 'proof.txt|notes.txt' /var/lib/decoy-evidence/$CID.diff.json
 ```
 
-For an emergency teardown bypassing the API, use `./deploy/kill_switch.sh <decoy-xxxxxxxx>` or `./deploy/kill_switch.sh --all`. It runs `incus delete -f` directly, so it **skips saving the diff** (evidence for a killed session is lost), and `--all` also deletes warm pool containers (which the controller refills automatically).
+For an emergency teardown bypassing the API, use `./deploy/kill_decoy.sh <decoy-xxxxxxxx>` or `./deploy/kill_decoy.sh --all`. It runs `incus delete -f` directly, so it **skips saving the diff** (evidence for a killed session is lost), and `--all` also deletes warm pool containers (which the controller refills automatically).
 
 ### 2-hour backstop (Incus)
 

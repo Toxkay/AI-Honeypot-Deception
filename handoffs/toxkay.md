@@ -14,7 +14,7 @@ Status: **Phase 2 complete** (`backend.md` v0.5, 150/150 Linux tests passing, 20
   - `hard_cap_s: 7200` (2 hr — matches controller `MAX_SESSION_SECONDS=7200` backstop)
   - `bait_fixed_hard_cap_s: 1800` (30 min)
   - `max_containers: 2` (matches controller `MAX_CONTAINERS=2`)
-- **Manual kill switch:** Included in the base build as `deploy/kill_switch.sh` (`<decoy-xxxxxxxx>` or `--all`, wraps `incus delete -f`, documented in `controller/README.md`).
+- **Manual kill switch:** Included in the base build as `deploy/kill_decoy.sh` (`<decoy-xxxxxxxx>` or `--all`, wraps `incus delete -f`, documented in `controller/README.md`).
 
 ### For A — Sonosy (`edge/`, `registry/`)
 - **`golden-base` rebuilt & republished (`7afc3cd5b2b6`)** with C's real Flask portal on Gunicorn, seeded `portal.db` + `sync_status.json`, all 16 `rootfs_manifest.json` files, and the fixed `backup` user (`/home/backup`, `/bin/bash`, `/var/backups` intact).
@@ -27,7 +27,7 @@ Status: **Phase 2 complete** (`backend.md` v0.5, 150/150 Linux tests passing, 20
   - Verified live: generated password works for SSH + `sudo -S id`; fixed `deploy2024` is rejected in that container.
 - **`Q9` (`PROXY_PUBLIC_KEY`) & `Q10` (`DELETE` → `expire`)** confirmed.
 - **Warm pool soak & restart recovery verified:** 20 single + 2-concurrent cycles passed with `503 pool_empty` cap enforcement and 0 leaks; mid-session restart recovers allocations from `user.*` keys.
-- **Hardened cage test & kill switch added:** `deploy/cage_test.sh` (16/16 checks blocked with positive control) and `deploy/kill_switch.sh` (emergency `incus delete -f`, skips diff; `--all` also clears warm pool).
+- **Hardened cage test & kill switch added:** `deploy/cage_test.sh` (16/16 checks blocked with positive control) and `deploy/kill_decoy.sh` (emergency `incus delete -f`, skips diff; `--all` also clears warm pool).
 
 ### For C — Mahmoud (`decoy/`)
 - **`golden-base` (`7afc3cd5b2b6`) rebuilt** per `decoy/image/README.md` + `decoy/image/rootfs_manifest.json`.
@@ -63,6 +63,7 @@ Status: **Phase 2 complete** (`backend.md` v0.5, 150/150 Linux tests passing, 20
 ## Open Requests
 
 ### A — Sonosy (`edge/`, `registry/`)
+- [ ] Confirm locking Phase 3 session limits for the demo (`idle_timeout_s: 900`, `hard_cap_s: 7200`, `bait_fixed_hard_cap_s: 1800`, `max_containers: 2`) to match `edge/gate.yaml` and the controller backstop.
 - [ ] Wire `HttpControllerAllocator` to pass optional `credentials` on `POST /allocate` and confirm the end-to-end `/.env` → SSH → `sudo -S` flow works on `Incus-Test`.
 - [ ] Run the joint Phase 1/3 check: bait-pair SSH login reaches a real container with commands logged in `sessions.db`, and scans / failed logins / `/.env` fetches allocate nothing.
 - [ ] Confirm you want `golden-base.tar.gz` exported if you are syncing a local VM copy (`incus image export golden-base ~/golden-base`).

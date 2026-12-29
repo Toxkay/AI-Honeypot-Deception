@@ -138,3 +138,8 @@ See `controller/README.md`, sections 1 (virtualenv) and 2 (Incus). Check with:
 
     curl -s localhost:8000/health
     incus list      # two warm decoys after about a minute
+
+For emergency teardown (skips host-side overlay diff; `--all` also clears warm pool containers):
+
+    ./deploy/kill_decoy.sh <decoy-xxxxxxxx>
+    ./deploy/kill_decoy.sh --all

@@ -2,9 +2,13 @@
 # Manual emergency kill switch for decoy containers.
 # Only ever deletes names matching decoy-[0-9a-f]{8}; never touches golden-build.
 #
+# WARNING: Runs `incus delete -f` directly, which SKIPS host-side `zfs diff` —
+# overlay diff evidence for any killed session is lost. Emergency stop only.
+# Using --all also removes warm pool containers (the controller refills them).
+#
 # Usage:
-#   ./deploy/kill_switch.sh decoy-1a2b3c4d
-#   ./deploy/kill_switch.sh --all
+#   ./deploy/kill_decoy.sh decoy-1a2b3c4d
+#   ./deploy/kill_decoy.sh --all
 
 set -euo pipefail
 
