@@ -6,7 +6,7 @@ work together with Security B's `BACKEND=incus` controller inside `decoy-host`.
 
 *(For the initial KVM/libvirt Ubuntu 24.04 VM setup and ZFS/Incus baseline, see
 `edge/docs/INCUS_DEV_SETUP.md`. Additional architecture/spike/request notes
-live in `edge/CONTRACTS.md`, `edge/docs/SPIKE.md`, and `edge/docs/REQUESTS.md`.)*
+live in `edge/CONTRACTS.md`, `edge/docs/SPIKE.md`, and `handoffs/sonosy.md`.)*
 
 ---
 
@@ -74,6 +74,7 @@ Attacker / Tester
 | Brain Guard | `edge/brain_guard.py` | Optional `BRAIN_HEALTH_URL` monitor; terminates active SSH/Web sessions with `session_ended(reason="brain_error")` after consecutive health-check failures. |
 | Tier 0 & Identity | `edge/tier0.py`, `edge/identity.py` | Captures HASSH, offered SSH pubkeys, Web TLS/JA3 + `User-Agent`, login/command cadence (`likely_bot`), and strong/medium/weak identity matching (`is_returner`). |
 | Event Helpers | `edge/events.py` | Publishes all 10 Edge/Registry event types (`ssh_auth_attempt`, `ssh_command`, `web_request`, `web_post_body`, `credential_issued`, `session_started`, `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked`) to Redis Stream `events`. |
+| Containers | `edge/Dockerfile`, `registry/Dockerfile` | uv-based images matching `observability/Dockerfile`. `registry` exposes `:8001`; `edge` exposes `:2222`/`:8080` and runs `python -m edge.web_proxy` by default (override command with `["python", "-m", "edge.ssh_proxy"]` for the SSH proxy). |
 
 ---
 
@@ -90,6 +91,13 @@ SSH/HTTP backends and an in-memory Redis sink to cover `Gate`, `Registry`, Tier 
 extraction, strong/medium/weak identity matching, `ssh_proxy`, `web_proxy`,
 `Web /.env -> SSH` linking, timeouts, `brain_error` teardown, and front-door
 red-team invariants (`edge/tests/test_redteam.py`).
+
+Cross-component Phase 3 integration tests live in
+`edge/tests/test_integration_phase3.py`, verifying Edge/Registry →
+`observability/ingest.py` (`sessions.db`, `seen_ledger`, honeytoken alerts),
+`edge/brain_guard.py` ↔ `brain/api.py` (`GET /health`), and
+`edge/web_proxy.py` ↔ the real Flask decoy portal (skipped when `flask` is not
+installed locally).
 
 ---
 
