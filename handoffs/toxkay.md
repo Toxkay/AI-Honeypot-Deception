@@ -64,6 +64,7 @@ Status: **Phase 2 complete** (`backend.md` v0.5, 150/150 Linux tests passing, 20
 ## Open Requests
 
 ### A — Sonosy (`edge/`, `registry/`)
+- [ ] Fix `registry/Dockerfile`: `docker compose up registry` crashes with `ModuleNotFoundError: No module named 'edge.events'` (`registry/main.py:12` imports `edge.events`, but `registry/Dockerfile` only copies `edge/gate.yaml` — needs `COPY edge/__init__.py edge/events.py ./edge/`).
 - [ ] Confirm locking Phase 3 session limits for the demo (`idle_timeout_s: 900`, `hard_cap_s: 7200`, `bait_fixed_hard_cap_s: 1800`, `max_containers: 2`) to match `edge/gate.yaml` and the controller backstop.
 - [x] Wire `HttpControllerAllocator` to pass optional `credentials` on `POST /allocate` and confirm the end-to-end `/.env` → SSH → `sudo -S` flow works on `Incus-Test`. *(Confirmed in `handoffs/sonosy.md`, PR #28.)*
 - [x] Run the joint Phase 1/3 check: bait-pair SSH login reaches a real container with commands logged in `sessions.db`, and scans / failed logins / `/.env` fetches allocate nothing. *(Confirmed live on `decoy-host`, 40 events, 0 dead letters.)*
