@@ -84,5 +84,66 @@ services:
     ports:
       - "127.0.0.1:8100:8100"
 
+  registry:
+    build:
+      context: .
+      dockerfile: registry/Dockerfile
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      REGISTRY_DB_PATH: /data/registry.db
+      GATE_YAML_PATH: /srv/edge/gate.yaml
+    depends_on:
+      - redis
+    ports:
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - registry-data:/data
+
+  edge-web:
+    build:
+      context: .
+      dockerfile: edge/Dockerfile
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      REGISTRY_URL: http://registry:8001
+      CONTROLLER_URL: ${CONTROLLER_URL:-http://controller:8000}
+      BRAIN_HEALTH_URL: ${BRAIN_HEALTH_URL:-http://brain:8100/health}
+      WEB_PROXY_HOST: "0.0.0.0"
+      WEB_PROXY_PORT: "8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - redis
+      - registry
+      - brain
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  edge-ssh:
+    build:
+      context: .
+      dockerfile: edge/Dockerfile
+    command: ["python", "-m", "edge.ssh_proxy"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      REGISTRY_URL: http://registry:8001
+      CONTROLLER_URL: ${CONTROLLER_URL:-http://controller:8000}
+      BRAIN_HEALTH_URL: ${BRAIN_HEALTH_URL:-http://brain:8100/health}
+      SSH_PROXY_HOST: "0.0.0.0"
+      SSH_PROXY_PORT: "2222"
+      SSH_HOST_KEY_PATH: /keys/ssh_host_ed25519_key
+      PROXY_CLIENT_KEY_PATH: /keys/proxy_client_ed25519_key
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - redis
+      - registry
+      - brain
+    ports:
+      - "127.0.0.1:2222:2222"
+    volumes:
+      - ${EDGE_KEYS_DIR:-./edge/keys}:/keys
+
 volumes:
   sessions-data:
+  registry-data:

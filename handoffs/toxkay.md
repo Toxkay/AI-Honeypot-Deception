@@ -28,6 +28,7 @@ Status: **Phase 2 complete** (`backend.md` v0.5, 150/150 Linux tests passing, 20
 - **`Q9` (`PROXY_PUBLIC_KEY`) & `Q10` (`DELETE` → `expire`)** confirmed.
 - **Warm pool soak & restart recovery verified:** 20 single + 2-concurrent cycles passed with `503 pool_empty` cap enforcement and 0 leaks; mid-session restart recovers allocations from `user.*` keys.
 - **Hardened cage test & kill switch added:** `deploy/cage_test.sh` (16/16 checks blocked with positive control) and `deploy/kill_decoy.sh` (emergency `incus delete -f`, skips diff; `--all` also clears warm pool).
+- **Compose services added for full-stack runs (your open request):** added `registry` (`:8001`), `edge-web` (`:8080`), and `edge-ssh` (`:2222`) to `docker-compose.yml` (defaults to `CONTROLLER_URL=http://controller:8000`; override to `http://host.docker.internal:8000` for host-side Incus controller, and set `EDGE_KEYS_DIR` for SSH keys).
 
 ### For C — Mahmoud (`decoy/`)
 - **`golden-base` (`7afc3cd5b2b6`) rebuilt** per `decoy/image/README.md` + `decoy/image/rootfs_manifest.json`.
@@ -64,9 +65,9 @@ Status: **Phase 2 complete** (`backend.md` v0.5, 150/150 Linux tests passing, 20
 
 ### A — Sonosy (`edge/`, `registry/`)
 - [ ] Confirm locking Phase 3 session limits for the demo (`idle_timeout_s: 900`, `hard_cap_s: 7200`, `bait_fixed_hard_cap_s: 1800`, `max_containers: 2`) to match `edge/gate.yaml` and the controller backstop.
-- [ ] Wire `HttpControllerAllocator` to pass optional `credentials` on `POST /allocate` and confirm the end-to-end `/.env` → SSH → `sudo -S` flow works on `Incus-Test`.
-- [ ] Run the joint Phase 1/3 check: bait-pair SSH login reaches a real container with commands logged in `sessions.db`, and scans / failed logins / `/.env` fetches allocate nothing.
-- [ ] Confirm you want `golden-base.tar.gz` exported if you are syncing a local VM copy (`incus image export golden-base ~/golden-base`).
+- [x] Wire `HttpControllerAllocator` to pass optional `credentials` on `POST /allocate` and confirm the end-to-end `/.env` → SSH → `sudo -S` flow works on `Incus-Test`. *(Confirmed in `handoffs/sonosy.md`, PR #28.)*
+- [x] Run the joint Phase 1/3 check: bait-pair SSH login reaches a real container with commands logged in `sessions.db`, and scans / failed logins / `/.env` fetches allocate nothing. *(Confirmed live on `decoy-host`, 40 events, 0 dead letters.)*
+- [x] Confirm you want `golden-base.tar.gz` exported if you are syncing a local VM copy (`incus image export golden-base ~/golden-base`). *(Confirmed not needed; rebuilt from `deploy/REBUILD.md`.)*
 
 ### C — Mahmoud (`decoy/`)
 - [ ] Run one full injection test from your injector against the live controller (`POST /containers/{id}/inject`) to confirm Task 5 end-to-end.
