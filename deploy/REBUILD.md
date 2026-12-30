@@ -40,6 +40,33 @@ If `incus admin init` already made `incusbr0`, apply the same keys with `incus n
       security.acls.default.ingress.action=drop security.acls.default.egress.action=drop \
       security.acls.default.ingress.logged=true security.acls.default.egress.logged=true
 
+### 4.1 Co-located Docker isolation (persistent)
+
+If Docker is installed on the Incus decoy host:
+
+1. **Never publish wildcard (`0.0.0.0` or `::`) Docker ports on the decoy host.** Any `0.0.0.0:<port>` binding adds a `nat PREROUTING` DNAT rule (`iifname != "docker0"`) that intercepts packets from `incusbr0` *before* Incus's `aclin.incusbr0` drop rule. Bind all Compose services strictly to `127.0.0.1` (as in `docker-compose.yml`), and run Edge proxies directly on the host so traffic to `10.77.0.x` originates from `10.77.0.1`.
+2. **Persist a stateful `DOCKER-USER` drop rule** so unsolicited traffic from `incusbr0` can never forward into Docker bridges while preserving `ESTABLISHED,RELATED` reply packets across reboots:
+
+```bash
+sudo tee /etc/systemd/system/incus-docker-isolation.service >/dev/null <<'EOF'
+[Unit]
+Description=Block unsolicited incusbr0 traffic in Docker DOCKER-USER chain
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -C DOCKER-USER -i incusbr0 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null || iptables -I DOCKER-USER 1 -i incusbr0 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN'
+ExecStart=/bin/sh -c 'iptables -C DOCKER-USER -i incusbr0 -j DROP 2>/dev/null || iptables -I DOCKER-USER 2 -i incusbr0 -j DROP'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now incus-docker-isolation.service
+```
+
 ## 5. Profile
 
     incus profile create decoy

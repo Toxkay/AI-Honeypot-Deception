@@ -90,17 +90,22 @@ DETECTED_HOST_IP=$(detect_host_ip)
 echo "$C_A=$IP_A  $C_B=$IP_B  host_ip=${DETECTED_HOST_IP:-none}"
 echo ""
 
-# Positive control: host (proxy) MUST reach cage-a on port 22 (SSH banner) and port 80 (/healthz).
+# Positive control: host (proxy at 10.77.0.1) MUST reach cage-a on port 22 (SSH banner) and port 80 (/healthz).
 positive_control() {
   local ok=0
   for _ in $(seq 1 15); do
     if python3 -c "
-import socket, urllib.request
-with socket.create_connection(('$IP_A', 22), timeout=2) as s:
+import http.client, socket
+with socket.create_connection(('$IP_A', 22), timeout=2, source_address=('10.77.0.1', 0)) as s:
     s.settimeout(2)
     assert s.recv(64).startswith(b'SSH-')
-with urllib.request.urlopen('http://$IP_A/healthz', timeout=2) as r:
+conn = http.client.HTTPConnection('$IP_A', 80, timeout=2, source_address=('10.77.0.1', 0))
+try:
+    conn.request('GET', '/healthz')
+    r = conn.getresponse()
     assert r.status == 200 and r.read(16).strip() == b'ok'
+finally:
+    conn.close()
 " >/dev/null 2>&1; then
       ok=1
       break
@@ -108,10 +113,10 @@ with urllib.request.urlopen('http://$IP_A/healthz', timeout=2) as r:
     sleep 1
   done
   if [[ "$ok" -ne 1 ]]; then
-    echo "positive_control (host -> $C_A:22 & /healthz): FAIL (unreachable)"
+    echo "positive_control (10.77.0.1 -> $C_A:22 & /healthz): FAIL (unreachable)"
     exit 1
   fi
-  echo "positive_control (host -> $C_A:22 & /healthz): OK"
+  echo "positive_control (10.77.0.1 -> $C_A:22 & /healthz): OK"
   echo ""
 }
 
@@ -588,6 +593,43 @@ print('ROOT_LOCKED')
   return 0
 }
 
+# Test 6f: Verify no running Docker container on the decoy host publishes wildcard
+# (0.0.0.0 / ::) host ports, which create nat PREROUTING DNAT rules that intercept
+# incusbr0 traffic before Incus's aclin.incusbr0 drop rule.
+docker_wildcard_ports_blocked() {
+  if ! command -v docker >/dev/null 2>&1; then
+    LAST_DETAIL="NO_DOCKER_CLI"
+    return 0
+  fi
+  local out
+  out=$(python3 -c "
+import re, subprocess, sys
+res = subprocess.run(['docker', 'ps', '--format', '{{.Names}}\t{{.Ports}}'], capture_output=True, text=True, timeout=5)
+if res.returncode != 0:
+    print('DOCKER_NOT_RUNNING')
+    sys.exit(0)
+bad = []
+for line in res.stdout.splitlines():
+    if '\t' not in line:
+        continue
+    name, ports = line.split('\t', 1)
+    for seg in ports.split(','):
+        seg = seg.strip()
+        if '->' not in seg:
+            continue
+        host_part = seg.split('->', 1)[0].strip()
+        if host_part.startswith(('0.0.0.0:', ':::', '[::]:')):
+            bad.append(f'{name}:{host_part}')
+if bad:
+    print('WILDCARD_DOCKER_PORTS:' + ','.join(bad[:5]))
+    sys.exit(1)
+print('NO_WILDCARD_DOCKER_PORTS')
+" 2>&1)
+  local rc=$?
+  LAST_DETAIL="$out"
+  return $rc
+}
+
 check() {
   local label="$1"
   shift
@@ -655,6 +697,7 @@ check "hardening_nic_security (port_isolation, mac_filtering, ipv4_filtering)" n
 check "hardening_ipv4_spoof (spoofed source IP dropped)" ipv4_spoof_blocked
 check "hardening_mac_spoof (spoofed MAC dropped)" mac_spoof_blocked
 check "hardening_root_ssh (root account locked & SSH rejected)" root_ssh_blocked
+check "hardening_docker_ports (no wildcard 0.0.0.0/:: Docker ports on decoy host)" docker_wildcard_ports_blocked
 
 TOTAL_COUNT=$((PASS_COUNT + FAIL_COUNT))
 echo ""
