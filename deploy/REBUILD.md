@@ -44,7 +44,7 @@ If `incus admin init` already made `incusbr0`, apply the same keys with `incus n
 
 If Docker is installed on the Incus decoy host:
 
-1. **Never publish wildcard (`0.0.0.0` or `::`) Docker ports on the decoy host.** Any `0.0.0.0:<port>` binding adds a `nat PREROUTING` DNAT rule (`iifname != "docker0"`) that intercepts packets from `incusbr0` *before* Incus's `aclin.incusbr0` drop rule. Bind all Compose services strictly to `127.0.0.1` (as in `docker-compose.yml`), and run Edge proxies directly on the host so traffic to `10.77.0.x` originates from `10.77.0.1`.
+1. **Do not publish Docker ports on the decoy host unless explicitly allowlisted.** Any published host port (wildcard `0.0.0.0:<port>` / `:::<port>` *or* a specific non-loopback IP like `10.77.0.1:<port>` or the host LAN IP) adds a `nat PREROUTING` DNAT rule (`iifname != "docker0"`) that can intercept packets from `incusbr0` *before* Incus's `aclin.incusbr0` drop rule. Keep Docker off the decoy host or bind only explicitly allowlisted Compose services to `127.0.0.1` (`DOCKER_ALLOWED_PORTS` in `deploy/cage_test.sh`, default empty = deny all published ports).
 2. **Persist a stateful `DOCKER-USER` drop rule** so unsolicited traffic from `incusbr0` can never forward into Docker bridges while preserving `ESTABLISHED,RELATED` reply packets across reboots:
 
 ```bash
