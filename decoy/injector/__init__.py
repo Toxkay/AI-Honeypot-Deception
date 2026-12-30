@@ -62,6 +62,10 @@ from decoy.injector.models import (
     ValidationIssue,
     ValidationResult,
 )
+from decoy.injector.smoke import (
+    SmokeTestReport,
+    run_smoke_test,
+)
 from decoy.injector.validator import (
     ALLOWED_CONTAINER_ACCOUNTS,
     ALLOWED_ROOTS,
@@ -107,6 +111,7 @@ __all__ = [
     "RedisEventPublisher",
     "SeenLedgerEntry",
     "SeenLedgerReader",
+    "SmokeTestReport",
     "SqliteSeenLedgerReader",
     "ValidationIssue",
     "ValidationResult",
@@ -125,6 +130,7 @@ __all__ = [
     "plant_file_honeytoken",
     "prepare_api_key_honeytoken_proposal",
     "run_consumer",
+    "run_smoke_test",
     "substitute_honeytoken",
     "validate_db_row_proposal",
     "validate_file_proposal",

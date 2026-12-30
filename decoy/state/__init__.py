@@ -2,6 +2,7 @@
 
 from decoy.state.context import (
     build_world_state_slice,
+    classify_zfs_diff,
     serialize_frozen_paths_for_prompt,
 )
 from decoy.state.world_state import (
@@ -17,5 +18,6 @@ __all__ = [
     "WorldStateCollisionError",
     "WorldStateStore",
     "build_world_state_slice",
+    "classify_zfs_diff",
     "serialize_frozen_paths_for_prompt",
 ]

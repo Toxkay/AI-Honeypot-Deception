@@ -51,6 +51,7 @@ from decoy.injector.models import (
     ValidationIssue,
 )
 from decoy.injector.validator import (
+    ALLOWED_CONTAINER_ACCOUNTS,
     INLINE_ISO_DATE_RE,
     validate_file_proposal,
 )
@@ -164,6 +165,37 @@ def _parse_date_or_iso(raw: Any) -> datetime | None:
         except ValueError:
             return None
     return _parse_aware_iso(text)
+
+
+def _ensure_shared_parent_traversal(
+    proposal: FileArtifactProposal,
+    *,
+    login_user: str,
+) -> FileArtifactProposal:
+    """Prevent ``0750 owner:owner`` missing parents outside ``/home/`` locking out ``login_user``.
+
+    Security B's Incus backend creates missing parent directories with
+    ``install -d -m 0750 -o <owner> -g <group>``. When an artifact outside
+    ``/home/`` is owned by another service account (e.g. ``backup:backup`` at
+    ``/srv/exports/...``) yet intended to be group- or world-readable
+    (``mode & 0o044 != 0``), switching ``group`` to ``login_user`` yields
+    ``0750 <owner>:<login_user>`` so the non-root SSH session can traverse it.
+    """
+    if proposal.target_path.startswith("/home/"):
+        return proposal
+    if proposal.owner == login_user or proposal.group != proposal.owner:
+        return proposal
+    if login_user not in ALLOWED_CONTAINER_ACCOUNTS:
+        return proposal
+    if not isinstance(proposal.mode, str) or not proposal.mode.isdigit():
+        return proposal
+    try:
+        mode_int = int(proposal.mode, 8)
+    except ValueError:
+        return proposal
+    if (mode_int & 0o044) == 0:
+        return proposal
+    return dataclasses.replace(proposal, group=login_user)
 
 
 def _synthesize_coherent_mtime(
@@ -744,6 +776,11 @@ class InjectorEngine:
                 container_id=container_id,
                 used_fallback=brain_res.used_fallback,
             )
+
+        file_proposal = _ensure_shared_parent_traversal(
+            file_proposal,
+            login_user=seen_login_user,
+        )
 
         # 6. Action vs honeytoken_kind consistency.
         if action == "plant_honeytoken" and file_proposal.honeytoken_kind is None:

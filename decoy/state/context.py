@@ -7,10 +7,20 @@ strictly excluding ``world_honeytokens`` and internal bookkeeping fields.
 from __future__ import annotations
 
 import dataclasses
+import posixpath
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from decoy.state.world_state import WorldStateStore
+
+_PROTECTED_TOP_DIRS: frozenset[str] = frozenset(
+    {"/", "/home", "/opt", "/srv", "/tmp", "/var", "/var/www"}
+)
+_ZFS_ADDED_CHANGES: frozenset[str] = frozenset({"+", "added"})
+_ZFS_REMOVED_OR_RENAMED_CHANGES: frozenset[str] = frozenset(
+    {"-", "deleted", "R", "renamed"}
+)
+_ZFS_DIR_TYPES: frozenset[str] = frozenset({"dir", "directory", "/"})
 
 
 def _serialize_db_scope(scope: Any) -> Any:
@@ -189,3 +199,107 @@ def build_world_state_slice(
         result["container_id"] = world["container_id"]
         result["table_max_pks"] = store.get_table_max_pks(identity_id)
     return result
+
+
+def _normalize_diff_path(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    return posixpath.normpath(raw) if raw.startswith("/") else raw
+
+
+def _injected_parent_dirs(injected_file_path: str) -> set[str]:
+    """Return non-top-level parent dirs created beneath allowed roots for an injected file."""
+    parents: set[str] = set()
+    cur = posixpath.dirname(injected_file_path)
+    while cur and cur != "/":
+        if cur in _PROTECTED_TOP_DIRS:
+            break
+        parts = [p for p in cur.split("/") if p]
+        if len(parts) == 2 and parts[0] == "home":
+            # Never classify /home/<user> itself as an injector-created directory.
+            break
+        if (
+            (len(parts) >= 3 and parts[0] == "home")
+            or parts[0] in ("opt", "srv", "tmp")
+            or (len(parts) >= 3 and parts[0] == "var" and parts[1] == "www")
+        ):
+            parents.add(cur)
+        else:
+            break
+        next_cur = posixpath.dirname(cur)
+        if next_cur == cur:
+            break
+        cur = next_cur
+    return parents
+
+
+def classify_zfs_diff(
+    diff_payload: Mapping[str, Any],
+    store: WorldStateStore,
+    identity_id: str,
+) -> dict[str, Any]:
+    """Separate injector-planted ZFS diff entries from attacker filesystem activity.
+
+    Reads ``store.list_files(identity_id)`` (read-only) to identify injected
+    files and their non-top-level parent directories beneath ``/home/<user>``,
+    ``/opt``, ``/var/www``, ``/srv``, and ``/tmp``. Any modification, deletion,
+    or rename of a planted path — as well as an addition later deleted or
+    renamed — stays in ``attacker_entries`` so tampering is never hidden.
+    """
+    injected_files: set[str] = set()
+    injected_parents: set[str] = set()
+    for row in store.list_files(identity_id):
+        if row.get("source") != "injected":
+            continue
+        norm_path = _normalize_diff_path(row.get("path"))
+        if norm_path is None:
+            continue
+        injected_files.add(norm_path)
+        injected_parents.update(_injected_parent_dirs(norm_path))
+
+    raw_entries = diff_payload.get("entries") or ()
+    entries = [dict(e) for e in raw_entries if isinstance(e, Mapping)]
+
+    # Track the last index where each normalized path is deleted or renamed.
+    last_remove_or_rename: dict[str, int] = {}
+    for idx, entry in enumerate(entries):
+        change = entry.get("change")
+        if change in _ZFS_REMOVED_OR_RENAMED_CHANGES:
+            norm_path = _normalize_diff_path(entry.get("path"))
+            if norm_path is not None:
+                last_remove_or_rename[norm_path] = idx
+
+    injected_entries: list[dict[str, Any]] = []
+    attacker_entries: list[dict[str, Any]] = []
+
+    for idx, entry in enumerate(entries):
+        change = entry.get("change")
+        ftype = entry.get("type")
+        norm_path = _normalize_diff_path(entry.get("path"))
+        has_new_path = entry.get("new_path") is not None
+
+        is_added = change in _ZFS_ADDED_CHANGES and not has_new_path
+        is_dir = ftype in _ZFS_DIR_TYPES
+        later_removed_or_renamed = (
+            norm_path is not None and last_remove_or_rename.get(norm_path, -1) > idx
+        )
+
+        if (
+            is_added
+            and norm_path is not None
+            and not later_removed_or_renamed
+            and (
+                (not is_dir and norm_path in injected_files)
+                or (is_dir and norm_path in injected_parents)
+            )
+        ):
+            injected_entries.append(entry)
+        else:
+            attacker_entries.append(entry)
+
+    return {
+        "method": diff_payload.get("method"),
+        "truncated": bool(diff_payload.get("truncated", False)),
+        "injected_entries": injected_entries,
+        "attacker_entries": attacker_entries,
+    }

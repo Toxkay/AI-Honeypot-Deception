@@ -782,6 +782,37 @@ class WorldStateStore:
                 ).fetchall()
         return [str(r["path"]) for r in rows]
 
+    def list_files(
+        self, identity_id: str, *, source: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Return all ``world_files`` rows for ``identity_id`` ordered by path."""
+        with self._lock:
+            if source is not None:
+                if source not in ("baseline", "injected"):
+                    raise ValueError(f"invalid file source: {source!r}")
+                rows = self._conn.execute(
+                    """
+                    SELECT identity_id, path, owner, group_name, mode,
+                           mtime, sha256, source, created_at
+                      FROM world_files
+                     WHERE identity_id = ? AND source = ?
+                     ORDER BY path ASC;
+                    """,
+                    (identity_id, source),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT identity_id, path, owner, group_name, mode,
+                           mtime, sha256, source, created_at
+                      FROM world_files
+                     WHERE identity_id = ?
+                     ORDER BY path ASC;
+                    """,
+                    (identity_id,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_file(self, identity_id: str, path: str) -> dict[str, Any] | None:
         norm_path = posixpath.normpath(path) if path.startswith("/") else path
         with self._lock:
