@@ -30,6 +30,7 @@ NEW_TYPES = [
     "container_resources",
     "event_labelled",
     "honeytoken_planted",
+    "soc_summary",
 ]
 
 

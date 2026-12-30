@@ -22,7 +22,7 @@ into labels, alerts and a dashboard. It has four small programs and one database
 | **ingest** | `python -m observability.ingest` | Reads the streams `events`, `profiles` and `actions` and saves them in `sessions.db`. Builds the seen-ledger, the sessions table, the honeytoken registry and the alerts. It is the **only** program that writes the database. |
 | **labeller** (compose name: `rules`) | `python -m observability.labeller` | Labels attacker events with a MITRE technique, a goal and a confidence, and publishes an `event_labelled` event. |
 | **callback** | `uvicorn observability.callback:app` | The URL a planted honeytoken calls when it is used outside the decoy. Publishes `honeytoken_used`. |
-| **dashboard** | `uvicorn observability.dashboard:app` | A read-only web view of `sessions.db`. |
+| **dashboard** | `uvicorn observability.dashboard:app` | A read-only web view of `sessions.db` (sessions, alerts, labelled timelines, SOC summaries) and two read-only JSON APIs for the Brain and the injector. |
 
 ## Run everything
 
@@ -113,6 +113,48 @@ The same alert is saved once (it has a `dedupe_key`).
   to that URL raises a high alert for the right attacker and session. An unknown token
   raises nothing, so scanners cannot flood the SOC.
 
+## Read APIs (for the Brain and the injector)
+
+Both are served by the dashboard service, are read-only, and are for the private network
+only (there is no login). They answer JSON and are never cached.
+
+**Session details, for the Brain's `soc_summary`:**
+
+```bash
+curl http://dashboard:8000/api/sessions/<session_id>/details
+```
+Returns `session` (including `case`: `live`, `ended` or `closed`), the latest `profile`,
+the `actions`, the `alerts`, the `honeytokens` of this attacker, the `llm_calls` summary,
+any existing `summary`, and the `timeline`: up to 500 events, each with `ts`, `type`,
+`door`, `text`, its `label` (`labelled`, `technique_id`, `goal_hint`, `rule_confidence`,
+`rules`) and the kinds of `alerts` it raised. Passwords are never in it. `text` is
+attacker text: treat it as data. When the session has ended, the Brain writes the
+summary and publishes a `soc_summary` event (keys in `common/EVENTS.md`).
+
+**The seen-ledger, for the injector's freeze check:**
+
+```bash
+curl "http://dashboard:8000/api/ledger/<identity_id>?since_id=0&limit=5000"
+```
+Returns `items`, oldest first. A web row has `method`, `path`, `query`, `status_code` and
+`redirect_location`, exactly the arguments of `resolve_observation()` in
+`decoy/app/observables.py`. An SSH row has `kind` (`ssh_read` or `ssh_listed`), `path` as
+typed and `abs_path` when it could be worked out. To follow along, call again with
+`since_id` set to the `next_since_id` of the last answer.
+
+## Phase 3 tools (`eval/`)
+
+| Tool | Run it with | What it does |
+|---|---|---|
+| Demo check | `python -m eval.e2e_check --latest 2` | Checks the demo story in the recorded events: credential registered before the file is served, one identity on both doors, container only after the gate, every command labelled, profile in 5 events or fewer, honeytoken alert, summary at session end, container destroyed with its evidence, no dead letters. Exit code 1 if any check fails. |
+| Red-team | `python -m eval.redteam` | Attacks a running stack (hostile text, passwords, huge input, bad messages, duplicates, callback abuse, write attempts) and prints the evasion matrix. Use a scratch stack. |
+| Report data | `python -m eval.report_data --out eval/results/report-data.md` | Markdown tables for the report: events, labels, alerts, timings, LLM calls, rules against the answer key. |
+| Rules report | `python -m observability.rules_report` | Precision, recall and F1 of the rules against the hand-labelled key. |
+
+Inside Docker: `docker compose exec dashboard python -m eval.e2e_check --latest 2`.
+The demo script and the rehearsal log are in `eval/DEMO_RUNBOOK.md`, the red-team cases in
+`eval/REDTEAM_CASES.md`, and the bug log in `eval/BUG_LOG.md`.
+
 ## Tests
 
 ```bash
@@ -140,9 +182,9 @@ Some tests talk to a real Redis and are skipped when none answers. Start one wit
   can be worked out. `~` paths and relative paths without `cwd` stay unresolved, and
   honeytoken matching then compares the ending of the path (a few extra medium alerts,
   never a missed one).
-- Only the listed read and list commands add ledger rows. `cd` tracking and command
-  output are not covered, and a command can hide from the rules (see
-  `eval/REDTEAM_CASES.md`).
+- Only the listed read and list commands add ledger rows (including editors, `cp`, `sed`,
+  `awk` and a few more). `cd` tracking and command output are not covered, and a command can
+  hide from the rules or the ledger (see `eval/REDTEAM_CASES.md`, section B).
 - The rules scan the first 4096 characters, so padding a command beyond that hides it.
 - Three coverage gaps are listed on purpose in the answer key (`docker ps`, `ping`,
   `nslookup`).
