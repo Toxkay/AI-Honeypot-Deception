@@ -59,6 +59,11 @@ def attack_scenario() -> Scenario:
 
     events = [
         Event(
+            type=EventType.CREDENTIAL_ISSUED,
+            payload={"username": "deploy", "source_ip": ATTACKER_IP},
+            **web,
+        ),
+        Event(
             type=EventType.WEB_REQUEST,
             payload={
                 "method": "GET",
@@ -66,11 +71,6 @@ def attack_scenario() -> Scenario:
                 "status_code": 200,
                 "src_ip": ATTACKER_IP,
             },
-            **web,
-        ),
-        Event(
-            type=EventType.CREDENTIAL_ISSUED,
-            payload={"username": "deploy", "source_ip": ATTACKER_IP},
             **web,
         ),
         Event(
@@ -150,6 +150,23 @@ def attack_scenario() -> Scenario:
             type=EventType.CONTAINER_DESTROYED,
             payload={"container_id": cid, "diff_saved": True},
             **internal,
+        ),
+        Event(  # the Brain writes the case summary when the session has ended
+            type=EventType.SOC_SUMMARY,
+            payload={
+                "headline": "Credential hunter moved from the web door to SSH and read an AWS key",
+                "goal": "credential_hunting",
+                "key_events": [
+                    "GET /.env",
+                    "SSH login with the issued credential",
+                    "read ~/.aws/credentials",
+                    "searched for private keys and backups",
+                ],
+                "severity": "high",
+            },
+            door=Door.INTERNAL,
+            identity_id=iid,
+            session_id=sid,
         ),
         Event(  # later, the stolen key is used from outside and calls the callback
             type=EventType.HONEYTOKEN_USED,

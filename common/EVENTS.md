@@ -10,7 +10,7 @@ Every event has these fields. Unknown fields are rejected.
 | `session_id` | string or `null` | no | Which attacker session this belongs to. `null` before a session exists. |
 | `identity_id` | string or `null` | no | Which attacker identity this belongs to. `null` until the identity is known. |
 | `door` | one of `ssh`, `web`, `internal` | **yes** | Where the event came from. |
-| `type` | one of `ssh_auth_attempt`, `ssh_command`, `web_request`, `web_post_body`, `credential_issued`, `container_allocated`, `container_destroyed`, `llm_call`, `honeytoken_used`, `session_started`, `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked`, `container_error`, `container_resources`, `event_labelled`, `honeytoken_planted` | **yes** | What kind of event it is. |
+| `type` | one of `ssh_auth_attempt`, `ssh_command`, `web_request`, `web_post_body`, `credential_issued`, `container_allocated`, `container_destroyed`, `llm_call`, `honeytoken_used`, `session_started`, `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked`, `container_error`, `container_resources`, `event_labelled`, `honeytoken_planted`, `soc_summary` | **yes** | What kind of event it is. |
 | `payload` | object (key-value data) | no (defaults to `{}`) | The details of the event. The content depends on `type`. |
 | `schema_version` | string | no (defaults to `"1.0"`) | Which version of this contract the event follows. |
 
@@ -52,13 +52,14 @@ All controller events have `door` = `internal` and `session_id` = `null`. The Ed
 |---|---|---|---|
 | `container_allocated` | After `allocate` succeeds. Also sent again when an existing container is reused (`reused` is `true`), which is not a new container. | `container_id`, `reused` | |
 | `container_destroyed` | After the container is deleted | `container_id`, `diff_saved` | |
-| `container_error` | A destroy or an evidence save failed | `container_id`, `operation`, `message` (proposal) | |
-| `container_resources` | Periodic resource snapshot (Phase 2). Toxkay chooses the interval. | `container_id`, `cpu_pct`, `mem_bytes`, `disk_bytes`, `processes` | |
+| `container_error` | A controller operation failed: a destroy, an evidence save, a pool refill, an injection, a credential change or a status sync | `container_id` (can be `null` when the failure belongs to no container, for example a pool refill), `operation` (`destroy`, `save_diff`, `refill`, `inject`, `credentials` or `sync_status`), `message` (sanitized, at most 200 characters) | |
+| `container_resources` | A resource snapshot of a live container. Every 30 seconds by default (`RESOURCES_INTERVAL_SECONDS` in the controller, minimum 5). | `container_id`, `cpu_pct`, `mem_bytes`, `disk_bytes`, `processes` | |
 
 ### Brain (owner of the producer: Fares)
 | `type` | `door` | When | Required keys | Optional keys |
 |---|---|---|---|---|
 | `llm_call` | `internal` | One event per call to the LLM layer. `session_id` (and `identity_id`) are set when the call belongs to a session. The payload never holds prompt text or attacker text. | `task` (`profile_update`, `propose_action`, `generate_artifact`, `reason_unlabelled` or `soc_summary`), `status` (`ok`, `fallback` or `error`), `source` (`stub`, `ollama`, `api` or `cache`), `model_id`, `prompt_version`, `latency_ms` | `error_kind` (`timeout`, `schema_invalid`, `provider_error`, `circuit_open` or `unknown_task`; never a raw error message) |
+| `soc_summary` | `internal` | The case summary, written when a session ends (by the LLM, or by the template if the LLM is down). `session_id` and `identity_id` are set. The text is written by a model, so the dashboard escapes it. | `headline`, `goal`, `severity`, `key_events` | `source`, `techniques`, `narrative`, `recommendations` |
 
 ### Observability and decoy world (owners of the producers: Karim and Mahmoud)
 | `type` | `door` | Producer | When | Required keys | Optional keys |
@@ -85,6 +86,16 @@ The rules turn raw events into labelled events, so the Brain can profile without
 - **`rules`:** the IDs of the rules that matched, for the dashboard.
 - **`event_id`:** derived from `source_event_id`, so labelling the same event twice gives the same event and ingest stores it once.
 
+**SOC summary keys.** They follow what the Brain's `soc_summary` task returns (`brain/prompts/soc_summary.v1.txt`).
+- `headline`: one sentence for the case list, at most 200 characters.
+- `goal`: one of the goal values below.
+- `severity`: `low`, `medium` or `high`, the seriousness of the case.
+- `key_events`: a list of short plain-English sentences saying what the attacker did, in order, at most 20 items of 200 characters.
+- `source` (optional): `llm`, `template` or `stub`. Shown as a tag when present.
+- `techniques` (optional): MITRE technique IDs. The dashboard already lists the techniques the rules found in the session, so the Brain does not need to send them.
+- `narrative` and `recommendations` (optional): longer free text, at most 3000 and 1000 characters.
+- The Brain gets the facts from `GET /api/sessions/<session_id>/details` (see `observability/README.md`), then publishes this event on the `events` stream after `session_ended`. The dashboard shows the newest `soc_summary` of a session as the case summary.
+
 ## Goal values
 The Brain's profile `goal` and the rules' `goal_hint` (Phase 2) use exactly these values, so a hint can be compared with the profile:
 
@@ -106,6 +117,8 @@ Every message holds one field named `data`, with JSON inside.
 ## Change log
 | Date | Change |
 |---|---|
+| 2026-12-19 | The controller owner confirmed the `container_error` keys and the `container_resources` interval, so their `(proposal)` tags are gone. |
+| 2026-12-18 | Added the type `soc_summary` (Brain) and its keys. The envelope did not change, so the version stays 1.0. |
 | 2026-12-15 | Added the types `event_labelled` (rules) and `honeytoken_planted` (injector). Defined the payload keys of `honeytoken_used`. Described the labels. The envelope did not change, so the version stays 1.0. |
 | 2026-12-14 | Defined `llm_call` (Fares). Added the goal values. Added Sonosy's optional Tier 0 keys. `src_ip`, `query`, `status_code` and `redirect_location` confirmed by Sonosy. Described the `profiles` and `actions` message format. Envelope `type` list now matches the code. The envelope did not change, so the version stays 1.0. |
 | 2026-12-11 | Added the types `session_started`, `session_ended`, `gate_decision`, `capacity_denied`, `ip_blocked` (Sonosy), `container_error`, `container_resources` (Toxkay). Documented payload keys for every type. |

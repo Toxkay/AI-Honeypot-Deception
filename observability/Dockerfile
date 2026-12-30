@@ -5,5 +5,6 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY common ./common
 COPY observability ./observability
+COPY eval ./eval
 ENV PATH=/srv/.venv/bin:$PATH
 CMD ["python", "-m", "observability.ingest"]

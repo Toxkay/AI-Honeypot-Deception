@@ -6,7 +6,30 @@
   <dt>Container</dt><dd>{{ session.container_id or "-" }}</dd>
   <dt>Started</dt><dd>{{ session.started_at|short_ts or "-" }}</dd>
   <dt>State</dt><dd>{% if session.ended_at %}ended {{ session.ended_at|short_ts }} ({{ session.end_reason }}, {{ session.duration_s }} s){% else %}live{% endif %}</dd>
+  <dt>Case</dt><dd><span class="case case-{{ session.case }}">{{ session.case }}</span></dd>
+  {% if llm %}<dt>LLM calls</dt><dd>{{ llm.calls }} (ok {{ llm.ok }}, fallback {{ llm.fallback }}, error {{ llm.error }}){% if llm.median_ms is not none %}, median {{ llm.median_ms }} ms{% endif %}</dd>{% endif %}
 </dl>
+
+<h2>SOC summary</h2>
+{% if summary %}
+<div class="summary">
+  <p class="headline">{{ summary.headline }}
+    {% if summary.severity %}<span class="sev sev-{{ summary.severity }}">{{ summary.severity }}</span>{% endif %}
+    {% if summary.source %}<span class="tag">{{ summary.source }}</span>{% endif %}</p>
+  <dl class="facts">
+    <dt>Goal</dt><dd>{{ summary.goal or "-" }}</dd>
+    <dt>Techniques</dt><dd>{% for t in summary.techniques %}<span class="tag">{{ t }}</span>{% else %}-{% endfor %}</dd>
+    <dt>Written</dt><dd>{{ summary.ts|short_ts }}</dd>
+  </dl>
+  {% if summary.key_events %}<ul class="key-events">{% for k in summary.key_events %}<li>{{ k }}</li>{% endfor %}</ul>{% endif %}
+  {% if summary.narrative %}<p class="narrative">{{ summary.narrative }}</p>{% endif %}
+  {% if summary.recommendations %}<p class="narrative"><strong>Next steps:</strong> {{ summary.recommendations }}</p>{% endif %}
+</div>
+{% elif session.ended_at %}
+<p class="empty">The session has ended. The summary has not arrived yet.</p>
+{% else %}
+<p class="empty">The summary is written when the session ends.</p>
+{% endif %}
 
 <h2>Profile</h2>
 {% if profile %}
@@ -36,11 +59,12 @@
 {{ alert_table(alerts) }}
 
 <h2>Timeline</h2>
+{% if timeline_truncated %}<p class="empty">Only the first 500 events are shown.</p>{% endif %}
 <table>
-  <thead><tr><th>Time</th><th>Event</th><th>Door</th><th>What happened</th><th>Label</th></tr></thead>
+  <thead><tr><th>Time</th><th>Event</th><th>Door</th><th>What happened</th><th>Label</th><th>Alert</th></tr></thead>
   <tbody>
   {% for e in timeline %}
-    <tr>
+    <tr{% if e.alerts %} class="has-alert"{% endif %}>
       <td>{{ e.ts|short_ts }}</td>
       <td>{{ e.type }}</td>
       <td>{{ e.door }}</td>
@@ -54,9 +78,10 @@
           {% endif %}
         {% endif %}
       </td>
+      <td>{% for a in e.alerts %}<span class="sev sev-{{ a.severity }}" title="{{ a.title }}">{{ a.severity }}</span> {% endfor %}</td>
     </tr>
   {% else %}
-    <tr><td colspan="5" class="empty">No events.</td></tr>
+    <tr><td colspan="6" class="empty">No events.</td></tr>
   {% endfor %}
   </tbody>
 </table>

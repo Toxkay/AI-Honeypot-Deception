@@ -33,6 +33,7 @@ class EventType(str, Enum):
     CONTAINER_RESOURCES = "container_resources"
     EVENT_LABELLED = "event_labelled"
     HONEYTOKEN_PLANTED = "honeytoken_planted"
+    SOC_SUMMARY = "soc_summary"
 
 
 class Event(BaseModel):
